@@ -138,7 +138,6 @@ uint64_t mwx_now_us() { return rxBaNowUS; }
 
 static std::vector<int> rxBaCommands;
 static uint32_t rxBaMcuError;
-static bool rxBaQuarantined;
 
 struct MwxAwdlPeerFirmware {
     bool canInstall(uint8_t channel) const { return channel == 157; }
@@ -162,7 +161,6 @@ static int mwx_awdl_ba_send(struct mwx_softc *, struct ieee80211_node *, const u
 static unsigned rxBaFlushes;
 static void mwx_awdl_rx_deliver(struct mwx_softc *, mbuf_t, uint8_t) { ++rxBaFlushes; }
 static void mwx_awdl_peer_error(struct mwx_softc *, Failure) { assert(false); }
-static void mwx_awdl_peer_quarantine(struct mwx_softc *) { rxBaQuarantined = true; }
 
 // BA_ERROR_AND_RX
 
@@ -228,7 +226,7 @@ static void testBaRxDiagnostics()
     rxBaMcuError = EIO;
     mwx_awdl_rx_ba_service(&sc, firmware, 0);
     assert((rxBaCommands == std::vector<int>{1, 2, 4}));
-    assert(!rx.active && counts.peerBaRxRespSent == 0 && !rxBaQuarantined);
+    assert(!rx.active && counts.peerBaRxRespSent == 0 && sc.sc_awdl_peer.active);
     assert(counts.peerBaRxRejectFilter == 3 && counts.peerBaRxRejectResponder == 1);
 
     rxBaMcuError = 0;
@@ -299,6 +297,18 @@ static void testBaRxDiagnostics()
     assert((rxBaCommands == std::vector<int>{2, 1, 3}));
     assert(counts.peerBaRxReconfigs == 4 && sc.sc_awdl_reorder[0].head == 320);
     rxBaNowUS = 2000;
+
+    // 超时只留下本 TID 的待清理记录，后续重试再清理。
+    buildBaRequest(frame, nextMac, firstMac, 12, 400);
+    assert(mwx_awdl_ba_rx(&sc, &packet, 157));
+    rxBaCommands.clear();
+    rxBaMcuError = ETIMEDOUT;
+    mwx_awdl_rx_ba_service(&sc, firmware, 0);
+    assert((rxBaCommands == std::vector<int>{2, 1}) && rx.stopping && rx.firmwareMayExist);
+    assert(!rx.active && sc.sc_awdl_peer.active);
+    rxBaMcuError = 0;
+    mwx_awdl_rx_ba_service(&sc, firmware, 0);
+    assert(!rx.stopping && !rx.firmwareMayExist && rxBaCommands.back() == 2);
 
     sc.sc_awdl_rx_ba_enabled = false;
     assert(mwx_awdl_ba_rx(&sc, &packet, 157));
