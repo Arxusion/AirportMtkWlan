@@ -36,7 +36,7 @@ public:
     IOReturn getSTATE(apple80211_state_data *) override;
     IOReturn getAWDL_SYNC_PARAMS(apple80211_awdl_sync_params *) override;
     IOReturn getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *) override;
-    MTK_AWDL_DIAGNOSTIC(getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS, apple80211_awdl_extension_state_machine_parameter)
+    IOReturn getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211_awdl_extension_state_machine_parameter *) override;
     IOReturn getAWDL_ELECTION_ID(apple80211_awdl_election_id *) override;
     IOReturn getAWDL_ELECTION_METRIC(apple80211_awdl_election_metric *) override;
     IOReturn getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(apple80211_awdl_sync_channel_sequence *) override;
@@ -44,24 +44,24 @@ public:
     IOReturn getAWDL_MASTER_CHANNEL(apple80211_awdl_master_channel *) override;
     IOReturn getAWDL_SYNC_STATE(apple80211_awdl_sync_state *) override;
     IOReturn getAWDL_ELECTION_RSSI_THRESHOLDS(apple80211_awdl_election_rssi_thresholds *) override;
-    MTK_AWDL_DIAGNOSTIC(getAWDL_PRESENCE_MODE, apple80211_awdl_presence_mode)
-    MTK_AWDL_DIAGNOSTIC(getAWDL_ELECTION_PARAMS, apple80211_awdl_election_params)
+    IOReturn getAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *) override;
+    IOReturn getAWDL_ELECTION_PARAMS(apple80211_awdl_election_params *) override;
     MTK_AWDL_DIAGNOSTIC(getAWDL_DEVICE_CAPABILITIES, apple80211_awdl_device_capabilities)
     IOReturn getAWDL_SECONDARY_MASTER_CHANNEL(apple80211_awdl_secondary_master_channel *) override;
-    MTK_AWDL_DIAGNOSTIC(getAWDL_AF_TX_MODE, apple80211_awdl_af_tx_mode)
+    IOReturn getAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *) override;
     IOReturn getAWDL_MIN_RATE(apple80211_awdl_min_rate *) override;
     MTK_AWDL_DIAGNOSTIC(getAWDL_ENCRYPTION_TYPE, apple80211_encrypt)
     MTK_AWDL_DIAGNOSTIC(getAWDL_TXCAL_PERIOD, apple80211_awdl_txcal_period)
     MTK_AWDL_DIAGNOSTIC(getAWDL_DEV_STATS, apple80211_awdl_dev_stats)
     MTK_AWDL_DIAGNOSTIC(getAWDL_DFSP_CONFIG, apple80211_awdl_dfsp_config)
     MTK_AWDL_DIAGNOSTIC(getAWDL_CCA, apple80211_awdl_cca)
-    MTK_AWDL_DIAGNOSTIC(getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES, apple80211_awdl_cap)
+    IOReturn getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES(apple80211_awdl_cap *) override;
     MTK_AWDL_DIAGNOSTIC(getLLW_PARAMS, apple80211_llw_params)
     MTK_AWDL_DIAGNOSTIC(setSSID, apple80211_ssid_data)
     MTK_AWDL_DIAGNOSTIC(setCHANNEL, apple80211_channel_data)
     IOReturn setAWDL_SYNC_PARAMS(apple80211_awdl_sync_params *) override;
     IOReturn setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *) override;
-    MTK_AWDL_DIAGNOSTIC(setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS, apple80211_awdl_extension_state_machine_parameter)
+    IOReturn setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211_awdl_extension_state_machine_parameter *) override;
     IOReturn setAWDL_ELECTION_ID(apple80211_awdl_election_id *) override;
     IOReturn setAWDL_BSSID(apple80211_awdl_bssid *) override;
     IOReturn setAWDL_ELECTION_METRIC(apple80211_awdl_election_metric *) override;
@@ -69,14 +69,14 @@ public:
     IOReturn setAWDL_MASTER_CHANNEL(apple80211_awdl_master_channel *) override;
     IOReturn setAWDL_SYNC_STATE(apple80211_awdl_sync_state *) override;
     IOReturn setAWDL_ELECTION_RSSI_THRESHOLDS(apple80211_awdl_election_rssi_thresholds *) override;
-    MTK_AWDL_DIAGNOSTIC(setAWDL_PRESENCE_MODE, apple80211_awdl_presence_mode)
-    MTK_AWDL_DIAGNOSTIC(setPEER_CACHE_CONTROL, apple80211_peer_cache_control)
+    IOReturn setAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *) override;
+    IOReturn setPEER_CACHE_CONTROL(apple80211_peer_cache_control *) override;
     MTK_AWDL_DIAGNOSTIC(setAWDL_OOB_REQUEST, apple80211_awdl_oob_request)
     IOReturn setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_frame_template *) override;
-    MTK_AWDL_DIAGNOSTIC(setAWDL_ELECTION_PARAMS, apple80211_awdl_election_params)
-    MTK_AWDL_DIAGNOSTIC(setAWDL_PEER_TRAFFIC_REGISTRATION, apple80211_awdl_peer_traffic_registration)
+    IOReturn setAWDL_ELECTION_PARAMS(apple80211_awdl_election_params *) override;
+    IOReturn setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_peer_traffic_registration *) override;
     IOReturn setAWDL_SECONDARY_MASTER_CHANNEL(apple80211_awdl_secondary_master_channel *) override;
-    MTK_AWDL_DIAGNOSTIC(setAWDL_AF_TX_MODE, apple80211_awdl_af_tx_mode)
+    IOReturn setAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *) override;
     IOReturn setAWDL_MIN_RATE(apple80211_awdl_min_rate *) override;
     MTK_AWDL_DIAGNOSTIC(setAWDL_ENCRYPTION_KEYS, apple80211_key)
     MTK_AWDL_DIAGNOSTIC(setAWDL_ENCRYPTION_TYPE, apple80211_encrypt)
@@ -89,7 +89,7 @@ public:
     MTK_AWDL_DIAGNOSTIC(setAWDL_OOB_SEC_PAYLOAD_REQUEST, apple80211_awdl_af_sec_payload_request)
     MTK_AWDL_DIAGNOSTIC(setLLW_PARAMS, apple80211_llw_params)
     MTK_AWDL_DIAGNOSTIC(setTX_RATE, apple80211_tx_rate)
-    MTK_AWDL_DIAGNOSTIC(setP2P_COEX_PROTECTION, apple80211_p2p_coex_protection)
+    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *) override;
     MTK_AWDL_DIAGNOSTIC(setPSF_DWELL, apple80211_awdl_psf_dwell_params)
     MTK_AWDL_DIAGNOSTIC(setAWDL_CONFIG, apple80211_awdl_config_request)
     MTK_AWDL_DIAGNOSTIC(setAWDL_RTG_PEER_STATS_CONFIG, apple80211_rtg_peer_stats_cfg)

@@ -159,6 +159,69 @@ IOReturn MtkAWDLInterface::setAWDL_BSSID(apple80211_awdl_bssid *data)
     return configure(__func__, [&] { return configuration.bssid.set(data); });
 }
 
+IOReturn MtkAWDLInterface::getAWDL_ELECTION_PARAMS(apple80211_awdl_election_params *data)
+{
+    return configure(__func__, [&] { return configuration.electionParams.read(data); });
+}
+
+IOReturn MtkAWDLInterface::setAWDL_ELECTION_PARAMS(apple80211_awdl_election_params *data)
+{
+    return configure(__func__, [&] { return configuration.electionParams.set(data); });
+}
+
+IOReturn MtkAWDLInterface::getAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *data)
+{
+    return configure(__func__, [&] { return configuration.readAfTxMode(data); });
+}
+
+IOReturn MtkAWDLInterface::setAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *data)
+{
+    return configure(__func__, [&] { return configuration.setAfTxMode(data); });
+}
+
+IOReturn MtkAWDLInterface::getAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *data)
+{
+    return configure(__func__, [&] { return configuration.readPresenceMode(data); });
+}
+
+IOReturn MtkAWDLInterface::setAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *data)
+{
+    return configure(__func__, [&] { return configuration.setPresenceMode(data); });
+}
+
+IOReturn MtkAWDLInterface::getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211_awdl_extension_state_machine_parameter *data)
+{
+    return configure(__func__, [&] { return configuration.readExtensionParams(data); });
+}
+
+IOReturn MtkAWDLInterface::setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211_awdl_extension_state_machine_parameter *data)
+{
+    return configure(__func__, [&] { return configuration.setExtensionParams(data); });
+}
+
+IOReturn MtkAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_peer_traffic_registration *data)
+{
+    return configure(__func__, [&] { return configuration.setTraffic(data); });
+}
+
+IOReturn MtkAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *data)
+{
+    return configure(__func__, [&] { return configuration.peerCache.set(data); });
+}
+
+IOReturn MtkAWDLInterface::getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES(apple80211_awdl_cap *data)
+{
+    if (!data) return record(__func__, kIOReturnBadArgument);
+    *data = {APPLE80211_VERSION, 0};
+    return record(__func__, kIOReturnSuccess);
+}
+
+IOReturn MtkAWDLInterface::setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *data)
+{
+    // 25G332 AppleBCMWLANProximityInterface only programs this hint on two Broadcom chip IDs.
+    return record(__func__, data ? kIOReturnSuccess : kIOReturnBadArgument);
+}
+
 IOReturn MtkAWDLInterface::getAWDL_ELECTION_ID(apple80211_awdl_election_id *data)
 {
     return configure(__func__, [&] { return configuration.electionId.read(data); });
