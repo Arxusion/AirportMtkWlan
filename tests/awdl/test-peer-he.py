@@ -16,5 +16,5 @@ with tempfile.TemporaryDirectory(dir=root / "build", prefix="peer-he-") as temp:
                     "-I", str(root / "SimpleMtkWlan/hal_mwx"), str(Path(__file__).with_name("peer-he.cpp")),
                     "-o", str(exe)], check=True)
     wire = subprocess.check_output([str(exe)])
-    # Approved 1ba5905 station request stream across both bands, NSS, widths and WTBL profiles.
-    assert hashlib.sha256(wire).hexdigest() == "e48f450491ac5c03e3ee3f6b6ceb5239c4a3d240755f7537d455a8d8b1c4bbb0"
+    # Approved STBC-free station request stream across both bands, NSS, widths and WTBL profiles.
+    assert hashlib.sha256(wire).hexdigest() == "a28f21b67b9cb98c282a3fbd047267a973506f703c5e44a34a71b95b840e2412"

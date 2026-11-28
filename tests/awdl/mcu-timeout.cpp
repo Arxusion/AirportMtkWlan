@@ -63,12 +63,16 @@ struct mwx_softc {
     uint8_t sc_awdl_peer_requested[6] = {2,1,2,3,4,5};
     uint8_t sc_awdl_peer_requested_channel = 157, sc_awdl_tx_channel = 157;
     MtkAwdl::AnnouncementCompletions sc_awdl_completions{};
+    bool sc_awdl_peer_wtbl_prera_valid = false;
+    uint32_t sc_awdl_peer_wtbl_prera[16]{};
 };
 static constexpr unsigned IEEE80211_C_HE = 0x200000;
 static unsigned sent, failAt, rejectAt, resets;
 static std::vector<std::vector<uint8_t>> requests;
 static uint64_t now;
 static uint64_t mwx_now_us() { return now; }
+static uint32_t mwx_read(mwx_softc *, uint32_t) { return 0; }
+static void mwx_write(mwx_softc *, uint32_t, uint32_t) {}
 static void mwx_reset(mwx_softc *) { ++resets; }
 static void tsleep_nsec(void *, int, const char *, int) {}
 static void m_freem(mbuf_t) {}
