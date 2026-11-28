@@ -24,6 +24,7 @@ public:
     void observeData(mbuf_t, uint32_t);
     void scheduleDataPump();
     void publishCompletions(AirportItlwm *);
+    bool didTerminate(IOService *, IOOptionBits, bool *) override;
     void stop(IOService *) override;
     void free() override;
     IOReturn setMacAddress(ether_addr &) override;
@@ -111,6 +112,16 @@ private:
     IOReturn submitAction(IO80211Controller *, mbuf_t, uint32_t channel, int32_t rssi);
     IOReturn submitNativeAction(IO80211Controller *, const uint8_t *, size_t, uint32_t channel, int32_t rssi);
     void serviceNativeKeepalives(AirportItlwm *, uint64_t now, const MtkAwdl::UnicastAcks &);
+    static void dispatchAwWindow(OSObject *, IOTimerEventSource *);
+    void postAwEnd();
+    IOTimerEventSource *awWindowTimer = nullptr;
+    IOService *endProvider = nullptr;
+    IOOptionBits endOptions = 0;
+    bool windowStopping = false;
+    uint32_t syncDisableGeneration = 0, observedDisableGeneration = 0;
+    uint32_t awStartPosted = 0, awEndPosted = 0;
+    uint64_t openAwEndUS = 0, lastAwStartUS = 0, lastAwPostUS = 0;
+    uint64_t infraElapsedUS = 0, lastWindowSampleUS = 0;
     static void announcementTimerFired(OSObject *, IOTimerEventSource *);
     void sendAnnouncement(AirportItlwm *, uint64_t now, bool master);
     void refreshChannel(AirportItlwm *);

@@ -338,6 +338,7 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
         const IOReturn result = configuration.setSyncEnabled(data);
         if (result == kIOReturnSuccess) {
             if (!data->enabled) {
+                ++syncDisableGeneration;
                 masterIndicationLength = 0;
                 masterIndicationHasAirDropPtr = false;
                 setProperty("MtkAwdlMIAirDropPTR", UInt64(0), 32);
@@ -968,6 +969,128 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
     setProperty("MtkAwdlWindowCompletionLastUS", UInt64(0), 32);
     setProperty("MtkAwdlWindowCompletionMaxUS", UInt64(0), 32);
     IOLog("MTK AWDL: associated primary channel=%u, AWDL transmit channel=%u\n", channel, next);
+}
+
+void MtkAWDLInterface::postAwEnd()
+{
+    if (!openAwEndUS) return;
+    struct AwEnd { uint32_t reserved, endTsfBE, flags, beacons, tail[6]; } event{};
+    static_assert(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_EXTENSIONS_END == 43 && sizeof(event) == 40 &&
+        __builtin_offsetof(AwEnd, beacons) == 12, "Tahoe AW end layout");
+    event.endTsfBE = htonl(uint32_t(openAwEndUS));
+    event.beacons = uint32_t(infraElapsedUS / 102400);
+    openAwEndUS = 0;
+    setProperty("MtkAwdlAwEndPosted", ++awEndPosted, 32);
+    postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_EXTENSIONS_END, &event, sizeof(event), true);
+}
+
+bool MtkAWDLInterface::didTerminate(IOService *provider, IOOptionBits options, bool *defer)
+{
+    if (workLoop && awWindowTimer && provider && defer) {
+        struct Request { IOService *provider; IOOptionBits options; bool *defer; } request{provider, options, defer};
+        workLoop->runAction([](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<MtkAWDLInterface *>(owner);
+            auto &r = *static_cast<Request *>(arg);
+            self->windowStopping = true;
+            if (self->endProvider == r.provider) {
+                *r.defer = true;
+                return kIOReturnSuccess;
+            }
+            if (!self->openAwEndUS) return kIOReturnSuccess;
+            if (!self->workLoop->onThread()) {
+                self->postAwEnd();
+            } else if (!self->endProvider && self->awWindowTimer->setTimeoutUS(0) == kIOReturnSuccess) {
+                self->retain();
+                r.provider->retain();
+                self->endProvider = r.provider;
+                self->endOptions = r.options;
+                *r.defer = true;
+            }
+            return kIOReturnSuccess;
+        }, this, &request);
+        if (*defer) return true;
+    }
+    return IO80211AWDLProtocol::didTerminate(provider, options, defer);
+}
+
+void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *source)
+{
+    auto *self = static_cast<MtkAWDLInterface *>(owner);
+    if (self->endProvider && source == self->awWindowTimer && self->workLoop &&
+        self->workLoop->inGate() && !self->workLoop->onThread()) {
+        auto *provider = self->endProvider;
+        self->endProvider = nullptr;
+        self->postAwEnd();
+        bool defer = false;
+        self->IO80211AWDLProtocol::didTerminate(provider, self->endOptions, &defer);
+        provider->release();
+        self->release();
+        return;
+    }
+    if (self->windowStopping || !self->nativeStarted || self->isInactive() ||
+        source != self->awWindowTimer || !self->workLoop || !self->workLoop->inGate() ||
+        self->workLoop->onThread()) return;
+    constexpr uint64_t period = 65536;
+    constexpr uint64_t minimumInterval = period - 10240;
+    const uint64_t now = clockUS();
+    const uint64_t start = now - now % period;
+    source->setTimeoutUS(unsigned(start + period - now));
+    if (self->infraChannel && self->lastWindowSampleUS)
+        self->infraElapsedUS += now - self->lastWindowSampleUS;
+    self->lastWindowSampleUS = now;
+    if (!self->configurationLock || !IOLockTryLock(self->configurationLock)) {
+        source->setTimeoutUS(1000);
+        return;
+    }
+    apple80211_awdl_sync_enabled enabled{};
+    apple80211_awdl_sync_state sync{};
+    apple80211_awdl_election_params election{};
+    self->configuration.readSyncEnabled(&enabled);
+    self->configuration.readSyncState(&sync);
+    self->configuration.electionParams.read(&election);
+    const auto generation = self->syncDisableGeneration;
+    IOLockUnlock(self->configurationLock);
+    const bool ready = enabled.enabled && self->activeChannel && self->hardwareMacActive;
+    if (self->openAwEndUS && (!ready || now >= self->openAwEndUS ||
+                              generation != self->observedDisableGeneration))
+        self->postAwEnd();
+    self->observedDisableGeneration = generation;
+    if (!ready || self->windowStopping || !self->nativeStarted || self->isInactive()) return;
+    if (self->awStartPosted && start == self->lastAwStartUS) return;
+    if (self->awStartPosted && now - self->lastAwPostUS < minimumInterval) {
+        source->setTimeoutUS(unsigned(self->lastAwPostUS + minimumInterval - now));
+        return;
+    }
+    const uint8_t channel = self->activeChannel;
+    const uint16_t number = uint16_t((start / period) * 4);
+    struct AwStart {
+        uint32_t number, state;
+        uint8_t master[6], topMaster[6];
+        uint32_t startTsfBE;
+        apple80211_channel channel;
+    } event = {};
+    static_assert(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START == 41 && sizeof(AwStart) == 36 &&
+        __builtin_offsetof(AwStart, topMaster) == 14 && __builtin_offsetof(AwStart, startTsfBE) == 20 &&
+        __builtin_offsetof(AwStart, channel) == 24, "25G332 AW start event layout");
+    constexpr uint8_t zero[6] = {};
+    auto valid = [&](const uint8_t *mac) { return !(mac[0] & 1) && memcmp(mac, zero, 6); };
+    const auto *local = reinterpret_cast<const uint8_t *>(&self->appliedHardwareMac);
+    memcpy(event.master, valid(sync.address) ? sync.address : local, 6);
+    memcpy(event.topMaster, valid(election.top_master) ? election.top_master : event.master, 6);
+    event.number = number;
+    event.state = 2;
+    event.channel.version = APPLE80211_VERSION;
+    event.channel.channel = channel;
+    event.channel.flags = APPLE80211_C_FLAG_20MHZ |
+        (channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ);
+    event.startTsfBE = htonl(uint32_t(start));
+    self->openAwEndUS = start + period;
+    self->lastAwStartUS = start;
+    self->setProperty("MtkAwdlAwStartPosted", ++self->awStartPosted, 32);
+    self->retain();
+    self->lastAwPostUS = clockUS();
+    self->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, &event, sizeof(event), true);
+    self->release();
 }
 
 void MtkAWDLInterface::announcementTimerFired(OSObject *owner, IOTimerEventSource *timer)
@@ -1785,6 +1908,17 @@ void MtkAWDLInterface::releaseNetwork()
         workLoop->removeEventSource(announcementTimer);
         OSSafeReleaseNULL(announcementTimer);
     }
+    if (awWindowTimer) {
+        workLoop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<MtkAWDLInterface *>(owner);
+            if (!self->workLoop->onThread()) self->postAwEnd();
+            return kIOReturnSuccess;
+        }, this);
+        awWindowTimer->disable();
+        awWindowTimer->cancelTimeout();
+        workLoop->removeEventSource(awWindowTimer);
+        OSSafeReleaseNULL(awWindowTimer);
+    }
     neighbors.destroy();
     if (workLoop) {
         workLoop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
@@ -2001,6 +2135,14 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         peerFirmwareBaseline = lastCompletions.verifiedServiceSent;
     }
     setRunningState(false);
+    setProperty("MtkAwdlAwStartPosted", awStartPosted, 32);
+    setProperty("MtkAwdlAwEndPosted", awEndPosted, 32);
+    awWindowTimer = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityKernel,
+        this, dispatchAwWindow);
+    if (awWindowTimer && workLoop->addEventSource(awWindowTimer) == kIOReturnSuccess)
+        awWindowTimer->setTimeoutUS(1);
+    else
+        OSSafeReleaseNULL(awWindowTimer);
     announcementTimer = IOTimerEventSource::timerEventSource(this, announcementTimerFired);
     if (announcementTimer && workLoop->addEventSource(announcementTimer) == kIOReturnSuccess) {
         announcementTimer->setTimeoutMS(113);
