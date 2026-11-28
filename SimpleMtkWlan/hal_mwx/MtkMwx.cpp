@@ -720,6 +720,11 @@ struct mwx_softc {
 	uint32_t		sc_rx_pkt_normal;
 	uint32_t		sc_rx_pkt_unknown;
 	uint32_t		sc_rx_fill_fail;
+	struct {
+		uint32_t hdrTrans, fcs, icv, shortFrame, band;
+		uint32_t amsduErr, maxLen, tkip, amsduNoQos, amsduShort, amsduSublen;
+	} sc_rx_drops;
+	uint32_t sc_rx_published_drops;
 	uint32_t		sc_rx_delivered;
 	uint32_t		sc_scan_done_count;
 	uint32_t		sc_scan_last_ieee80211_nodes;
@@ -7816,6 +7821,25 @@ mt7921_mcu_set_tx(struct mwx_softc *sc, struct mwx_vif *mvif)
 	return rv;
 }
 
+static int mwx_split_msdu_offset(const uint8_t *p, size_t size, const uint8_t *receiver)
+{
+    int best = -1;
+    size_t trailing = size;
+    for (int offset = 0; offset <= 2; offset += 2) {
+        if (size < size_t(offset + 14)) continue;
+        const size_t n = (unsigned(p[offset + 12]) << 8) | p[offset + 13];
+        const size_t available = size - offset - 14;
+        if (!n || n > available) continue;
+        const size_t extra = available - n;
+        if (extra > 3) continue;
+        if (extra < trailing || (extra == trailing && !memcmp(p + offset, receiver, 6))) {
+            best = offset;
+            trailing = extra;
+        }
+    }
+    return best;
+}
+
 int
 mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
     struct ieee80211_rxinfo *rxi)
@@ -7831,6 +7855,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 //	bool insert_ccmp_hdr = false;
 
 	if (mbuf_len(m) < num_rxd * sizeof(uint32_t)) {
+		++sc->sc_rx_drops.shortFrame;
 		if (sc->sc_rx_fill_fail < 64) {
 			MWX_DEV_LOG(sc,
 			    "rx drop reason=short-rxd len=%zu need=%zu\n",
@@ -7847,18 +7872,21 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 	rxd4 = le32toh(rxd[4]);
 
 	if (rxd1 & MT_RXD1_NORMAL_BAND_IDX) {
+		++sc->sc_rx_drops.band;
 		MWX_RX_DROP_LOG(sc, "band-idx", -1, rxd0, rxd1, rxd2,
 		    rxd3, rxd4);
 		return -1;
 	}
 
 	if (rxd2 & MT_RXD2_NORMAL_AMSDU_ERR) {
+		++sc->sc_rx_drops.amsduErr;
 		MWX_RX_DROP_LOG(sc, "amsdu-err", -1, rxd0, rxd1, rxd2,
 		    rxd3, rxd4);
 		return -1;
 	}
 
 	if (rxd2 & MT_RXD2_NORMAL_HDR_TRANS) {
+		++sc->sc_rx_drops.hdrTrans;
 		MWX_RX_DROP_LOG(sc, "hdr-trans", -1, rxd0, rxd1, rxd2,
 		    rxd3, rxd4);
 		return -1;
@@ -7866,6 +7894,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 
 	/* ICV error or CCMP/BIP/WPI MIC error */
 	if (rxd1 & MT_RXD1_NORMAL_ICV_ERR) {
+		++sc->sc_rx_drops.icv;
 		MWX_RX_DROP_LOG(sc, "icv", -1, rxd0, rxd1, rxd2, rxd3,
 		    rxd4);
 		ic->ic_stats.is_rx_decryptcrc++;
@@ -7873,6 +7902,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 	}
 
 	if (rxd1 & MT_RXD1_NORMAL_FCS_ERR) {
+		++sc->sc_rx_drops.fcs;
 		MWX_RX_DROP_LOG(sc, "fcs", -1, rxd0, rxd1, rxd2, rxd3,
 		    rxd4);
 		return -1;
@@ -7880,6 +7910,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 
 	if (rxd1 & MT_RXD1_NORMAL_TKIP_MIC_ERR) {
 		/* report MIC failures to net80211 for TKIP */
+		++sc->sc_rx_drops.tkip;
 		MWX_RX_DROP_LOG(sc, "tkip-mic", -1, rxd0, rxd1, rxd2,
 		    rxd3, rxd4);
 		ic->ic_stats.is_rx_locmicfail++;
@@ -7938,23 +7969,36 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 	    MT_RXD2_NORMAL_HDR_OFFSET_SHIFT;
 
 	if (rxd2 & MT_RXD2_NORMAL_MAX_LEN_ERROR) {
+		++sc->sc_rx_drops.maxLen;
 		MWX_RX_DROP_LOG(sc, "max-len", -EINVAL, rxd0, rxd1, rxd2,
 		    rxd3, rxd4);
 		return -EINVAL;
 	}
 
+    num_rxd += (rxd1 & MT_RXD1_NORMAL_GROUP_4 ? 4 : 0) + (rxd1 & MT_RXD1_NORMAL_GROUP_1 ? 4 : 0) +
+               (rxd1 & MT_RXD1_NORMAL_GROUP_2 ? 2 : 0);
+    if (rxd1 & MT_RXD1_NORMAL_GROUP_3)
+        num_rxd += (rxd1 & MT_RXD1_NORMAL_GROUP_5) ? 20 : 2;
+	if (mbuf_len(m) < num_rxd * sizeof(uint32_t)) {
+		++sc->sc_rx_drops.shortFrame;
+		if (sc->sc_rx_fill_fail < 64) {
+			MWX_DEV_LOG(sc,
+			    "rx drop reason=short-groups len=%zu need=%zu rxd=%08x/%08x/%08x/%08x/%08x\n",
+			    mbuf_len(m), num_rxd * sizeof(uint32_t),
+			    rxd0, rxd1, rxd2, rxd3, rxd4);
+		}
+		return -1;
+	}
+
 	rxd += 6;
 
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_4) {
-		num_rxd += 4;
 		rxd += 4;
 	}
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_1) {
-		num_rxd += 4;
 		rxd += 4;
 	}
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_2) {
-		num_rxd += 2;
 		rxd += 2;
 	}
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_3) {	
@@ -7962,7 +8006,6 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		int8_t chain[4], signal;
 
 		rxv = rxd;
-		num_rxd += 2;
 		rxd += 2;
 
 		v0 = le32toh(rxv[0]); /* XXX not implemented yet */ 
@@ -7971,7 +8014,6 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 			mwx_rx_rate_account(v0);
 
 		if (rxd1 & MT_RXD1_NORMAL_GROUP_5) {
-			num_rxd += 18;
 			rxd += 6;
 			rxv = rxd;
 			v1 = le32toh(rxv[0]); 
@@ -7994,16 +8036,6 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		}
 		rxi->rxi_rssi = signal;
 		}
-
-	if (mbuf_len(m) < num_rxd * sizeof(uint32_t)) {
-		if (sc->sc_rx_fill_fail < 64) {
-			MWX_DEV_LOG(sc,
-			    "rx drop reason=short-groups len=%zu need=%zu rxd=%08x/%08x/%08x/%08x/%08x\n",
-			    mbuf_len(m), num_rxd * sizeof(uint32_t),
-			    rxd0, rxd1, rxd2, rxd3, rxd4);
-		}
-		return -1;
-	}
 
 #if 0
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_4) {
@@ -8185,6 +8217,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 
 	hdr_gap = num_rxd * sizeof(uint32_t) + 2 * remove_pad;
 	if (mbuf_len(m) < hdr_gap + sizeof(struct ieee80211_frame_min)) {
+		++sc->sc_rx_drops.shortFrame;
 		if (sc->sc_rx_fill_fail < 64) {
 			MWX_DEV_LOG(sc,
 			    "rx drop reason=short-80211 len=%zu hdr_gap=%u rxd=%08x/%08x/%08x/%08x/%08x\n",
@@ -8237,13 +8270,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
 	}
 
-	/*
-	 * RX A-MSDU: the hardware A-MSDU splitter (MDP_DCR0_DAMSDU_EN)
-	 * hands over every subframe as its own buffer: the 802.11 header
-	 * (A-MSDU bit set in QoS), 2 pad bytes, then one subframe (DA, SA, length, payload).
-	 * Drop the 2 pad bytes and tag with MWX_RXI_AMSDU_MASK so mwx_rx joins
-	 * them back into a single MPDU for net80211 decap.
-	 */
+	/* 硬件逐个上交 A-MSDU 子帧，长度字段不含帧头后的可选填充。 */
 	if ((rxd4 & MT_RXD4_NORMAL_PAYLOAD_FORMAT) != 0) {
 		struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
 		uint8_t *d = mtod(m, uint8_t *);
@@ -8252,17 +8279,20 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		u_int off, sublen;
 		int fmt = rxd4 & MT_RXD4_NORMAL_PAYLOAD_FORMAT;
 
-		if (!ieee80211_has_qos(wh) || plen < hdrlen + 14)
+		if (!ieee80211_has_qos(wh)) {
+			++sc->sc_rx_drops.amsduNoQos;
 			return -1;
-
-		if (plen >= hdrlen + 2 + 14 &&
-		    memcmp(d + hdrlen + 2, wh->i_addr1, IEEE80211_ADDR_LEN) == 0)
-			off = 2;
-		else if (memcmp(d + hdrlen, wh->i_addr1, IEEE80211_ADDR_LEN) == 0)
-			off = 0;
-		else
-			off = 2;
-
+		}
+		if (plen < hdrlen + 14) {
+			++sc->sc_rx_drops.amsduShort;
+			return -1;
+		}
+		const int detected = mwx_split_msdu_offset(d + hdrlen, plen - hdrlen, wh->i_addr1);
+		if (detected < 0) {
+			++sc->sc_rx_drops.amsduSublen;
+			return -1;
+		}
+		off = detected;
 		if (off) {
 			memmove(d + off, d, hdrlen);
 			m_adj(m, off);
@@ -8271,8 +8301,6 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 			plen = mbuf_len(m);
 		}
 		sublen = ((u_int)d[hdrlen + 12] << 8) | d[hdrlen + 13];
-		if (hdrlen + 14 + sublen > plen)
-			return -1;
 		if (plen > hdrlen + 14 + sublen)
 			m_adj(m, -(int)(plen - (hdrlen + 14 + sublen)));
 		{
@@ -10474,6 +10502,18 @@ MtkMwx::publishHealthDiagnostics()
 	mwxController()->setProperty("MTKWiFiRxNormalPackets", com->sc_rx_pkt_normal, 32);
 	mwxController()->setProperty("MTKWiFiRxNormalMCUPackets", com->sc_rx_pkt_normal_mcu, 32);
 	mwxController()->setProperty("MTKWiFiRxFillFail", com->sc_rx_fill_fail, 32);
+    if (com->sc_rx_fill_fail != com->sc_rx_published_drops) {
+        const auto &d = com->sc_rx_drops;
+        char detail[256];
+        const auto known = d.hdrTrans + d.fcs + d.icv + d.shortFrame + d.band + d.amsduErr +
+            d.maxLen + d.tkip + d.amsduNoQos + d.amsduShort + d.amsduSublen;
+        snprintf(detail, sizeof(detail), "hdr-trans=%u fcs=%u icv=%u short=%u band=%u amsduErr=%u "
+                 "maxLen=%u tkip=%u amsduNoQos=%u amsduShort=%u amsduSublen=%u other=%u",
+                 d.hdrTrans, d.fcs, d.icv, d.shortFrame, d.band, d.amsduErr, d.maxLen, d.tkip,
+                 d.amsduNoQos, d.amsduShort, d.amsduSublen, com->sc_rx_fill_fail - known);
+        mwxController()->setProperty("MTKWiFiRxFillFailDetail", detail);
+        com->sc_rx_published_drops = com->sc_rx_fill_fail;
+    }
 	mwxController()->setProperty("MTKWiFiMCUTimeouts", com->sc_mcu_timeouts, 32);
 	mwxController()->setProperty("MTKWiFiLastMCUCmd", com->sc_last_mcu_cmd, 32);
 	mwxController()->setProperty("MTKWiFiAutoResetEnabled",
