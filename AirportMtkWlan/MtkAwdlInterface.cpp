@@ -1298,6 +1298,9 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
          counts.peerTuneGen == lastCompletions.peerTuneGen &&
          counts.peerBaRxRejectFilter == lastCompletions.peerBaRxRejectFilter &&
          counts.peerBaRxRejectResponder == lastCompletions.peerBaRxRejectResponder &&
+         counts.bssHeReady == lastCompletions.bssHeReady &&
+         counts.peerHeSeen == lastCompletions.peerHeSeen &&
+         counts.peerHeActive == lastCompletions.peerHeActive &&
          counts.peerFixedBa == lastCompletions.peerFixedBa &&
          counts.peerRxBaEnabled == lastCompletions.peerRxBaEnabled &&
          counts.peerBaRxTidMask == lastCompletions.peerBaRxTidMask &&
@@ -1332,6 +1335,9 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     setProperty("MtkAwdlPeerAggTxFailed", counts.peerAggTxFailed, 32);
     setProperty("MtkAwdlPeerAggLastStatus", counts.peerAggLastStatus, 32);
     setProperty("MtkAwdlBgScanDeferred", counts.bgScanDeferred, 32);
+    setProperty("MtkAwdlBssHeReady", counts.bssHeReady);
+    setProperty("MtkAwdlPeerHeSeen", counts.peerHeSeen);
+    setProperty("MtkAwdlPeerHeActive", counts.peerHeActive);
     setProperty("MtkAwdlPeerWtblProfile", counts.peerWtblProfile, 32);
     setProperty("MtkAwdlPeerMaxBw", counts.peerMaxBw, 32);
     setProperty("MtkAwdlPeerCapMask", counts.peerCapMask, 32);
@@ -2131,6 +2137,9 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
 
     if (auto *airport = OSDynamicCast(AirportItlwm, controller)) {
         airport->readAwdlAnnouncementCompletions(lastCompletions);
+        setProperty("MtkAwdlBssHeReady", lastCompletions.bssHeReady);
+        setProperty("MtkAwdlPeerHeSeen", lastCompletions.peerHeSeen);
+        setProperty("MtkAwdlPeerHeActive", lastCompletions.peerHeActive);
         setProperty("MtkAwdlPeerWtblProfile", lastCompletions.peerWtblProfile, 32);
         peerFirmwareBaseline = lastCompletions.verifiedServiceSent;
     }

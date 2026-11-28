@@ -18,6 +18,7 @@ fn_rate_fb = extract_fn(mwx_src, "\nmwx_awdl_rate_feedback(")
 
 harness = r"""
 #include <cassert>
+#include <initializer_list>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +26,7 @@ harness = r"""
 #define MT_PHY_TYPE_OFDM 1
 #define MT_PHY_TYPE_HT   2
 #define MT_PHY_TYPE_VHT  4
+#define MT_PHY_TYPE_HE_SU 8
 #define MT_TX_RATE_MODE_SHIFT 6
 #define MT_TX_RATE_NSS_SHIFT  10
 
@@ -113,6 +115,20 @@ int main()
     mwx_awdl_rate_feedback(&wide, false, false);
     assert(wide.sc_awdl_rate_idx == 10);
 
+    for (bool wideBw : {false,true}) {
+        auto he = sc;
+        const unsigned lastVht = wideBw ? 11 : 10;
+        he.sc_awdl_rate_idx = lastVht;
+        for (unsigned i = 8; i <= 11; ++i) {
+            for (int ack = 0; ack < 8; ++ack) mwx_awdl_rate_feedback(&he, false, wideBw, 11);
+            assert(mwx_awdl_rate_val(&he,true,wideBw,11) ==
+                ((1u << 10) | (8u << 6) | i));
+        }
+        assert((mwx_awdl_rate_val(&he,true,wideBw,9) & 63) == 9);
+        for (unsigned i = 0; i < 12; ++i) mwx_awdl_rate_feedback(&he,true,wideBw,11);
+        assert(he.sc_awdl_rate_idx == lastVht);
+        assert(mwx_awdl_rate_val(&he,true,wideBw,11) == expected_vht(1,wideBw ? 9 : 8));
+    }
     // 2.4 GHz (useHt=false) must cap at 54 Mbps OFDM even if idx==10.
     assert(mwx_awdl_rate_val(&sc, false) == expected_ofdm(12));
 

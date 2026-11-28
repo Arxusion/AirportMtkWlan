@@ -560,6 +560,7 @@ struct mwx_softc {
 	bool sc_awdl_rx_ba_enabled, sc_awdl_fixed_ba;
 	MwxAwdlPeer::WtblProfile sc_awdl_wtbl_profile;
 	MwxAwdlPeer::StationConfig sc_awdl_station_config;
+	MwxAwdlPeer::HeLink sc_awdl_he;
 	uint32_t sc_awdl_tune_gen;
 	uint32_t sc_awdl_txs_sampling;
 	uint8_t sc_awdl_ba_token;
@@ -1000,8 +1001,9 @@ static bool mwx_awdl_retry_pending(struct mwx_softc *sc)
 {
 	return sc->sc_awdl_waiting_retry && mwx_now_us() < sc->sc_awdl_peer_retry_us;
 }
-static uint32_t	mwx_awdl_send_command(struct mwx_softc *, uint32_t, void *, size_t, const char *);
+static uint32_t	mwx_awdl_send_command(struct mwx_softc *, uint32_t, void *, size_t, const char *, bool *rejected = nullptr);
 static void	mwx_awdl_peer_task(void *);
+static void mwx_awdl_observe_he(struct mwx_softc *, struct mbuf *, uint8_t);
 static void	mwx_awdl_ba_task(void *);
 static void	mwx_awdl_ba_error(struct mwx_softc *, uint32_t, bool, bool = false);
 static bool	mwx_awdl_ba_rx(struct mwx_softc *, mbuf_t, uint8_t);
@@ -1271,6 +1273,9 @@ mwx_init_hw(struct ifnet *ifp)
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 	sc->sc_awdl_dev_active = false;
 	if (!sc->sc_awdl_tune_gen) {
+		int he = 1;
+		PE_parse_boot_argn("amtk_awdl_he", &he, sizeof(he));
+		sc->sc_awdl_he.configure(he != 0, ic->ic_caps & IEEE80211_C_HE);
 		int awdlBa = 1;
 		PE_parse_boot_argn("amtk_awdl_ba", &awdlBa, sizeof(awdlBa));
 		sc->sc_awdl_ba_enabled = awdlBa != 0;
@@ -2379,7 +2384,7 @@ mwx_tx_linearize(struct mbuf *m)
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 static uint32_t
-mwx_awdl_rate_val(struct mwx_softc *sc, bool useHt, bool wide = false)
+mwx_awdl_rate_val(struct mwx_softc *sc, bool useHt, bool wide = false, uint8_t heMcs = 0)
 {
 	int rateKnob = 1;
 	PE_parse_boot_argn("amtk_awdl_rate", &rateKnob, sizeof(rateKnob));
@@ -2407,18 +2412,21 @@ mwx_awdl_rate_val(struct mwx_softc *sc, bool useHt, bool wide = false)
 	uint8_t maxIdx = 5;
 	if (useHt && htKnob != 0)
 		maxIdx = (vhtKnob != 0) ? (wide ? 11 : 10) : 6;
-	uint8_t idx = sc->sc_awdl_rate_idx;
-	if (idx > maxIdx)
-		idx = maxIdx;
-	return kRungs[idx];
+	const uint8_t idx = sc->sc_awdl_rate_idx;
+	if (heMcs >= 8 && idx > maxIdx && useHt && htKnob && vhtKnob) {
+		const uint8_t mcs = 7 + idx - maxIdx;
+		return (1U << MT_TX_RATE_NSS_SHIFT) | (MT_PHY_TYPE_HE_SU << MT_TX_RATE_MODE_SHIFT) |
+		    (mcs < heMcs ? mcs : heMcs);
+	}
+	return kRungs[idx > maxIdx ? maxIdx : idx];
 }
 
 static void
-mwx_awdl_rate_feedback(struct mwx_softc *sc, bool failed, bool wide = false)
+mwx_awdl_rate_feedback(struct mwx_softc *sc, bool failed, bool wide = false, uint8_t heMcs = 0)
 {
 	if (!sc)
 		return;
-	const uint8_t maxRung = wide ? 11 : 10;
+	const uint8_t maxRung = (wide ? 11 : 10) + (heMcs >= 8 ? heMcs - 7 : 0);
 	if (sc->sc_awdl_rate_idx > maxRung)
 		sc->sc_awdl_rate_idx = maxRung;
 	if (!failed) {
@@ -2507,7 +2515,8 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 			txd3 &= ~MT_TXD3_NO_ACK;
 			const MwxAwdlPeer::ChannelWidth width = dedicated ? peer.width : MwxAwdlPeer::ChannelWidth{};
 			const uint32_t rateVal = mwx_awdl_rate_val(sc, sc->sc_awdl_tx_channel >= 36,
-			    width.code == CMD_CBW_80MHZ && sc->sc_capa.num_streams >= 2);
+			    width.code == CMD_CBW_80MHZ && sc->sc_capa.num_streams >= 2,
+			    dedicated ? sc->sc_awdl_he.fixedMcs : 0);
 			const uint32_t mode = (rateVal & MT_TX_RATE_MODE_MASK) >> MT_TX_RATE_MODE_SHIFT;
 			txd3 = MwxAwdlPeer::dataBaFlags(txd3, dedicated, peer.ba, qosTidZero, mode, sc->sc_awdl_fixed_ba);
 			if (MwxAwdlPeer::fixedBaRate(txd3, sc->sc_awdl_fixed_ba)) {
@@ -2998,6 +3007,7 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 				if (count <= 8 || (count && (count & (count - 1)) == 0))
 					MWX_DEV_LOG(sc, "AWDL diag: action RX count=%u subtype=%u channel=%u rssi=%d\n",
 					    count, action[6], rxi.rxi_chan, rxi.rxi_rssi);
+				mwx_awdl_observe_he(sc, m, rxi.rxi_chan);
 				mtkAwdlObserveAction(sc->sc_awdl_controller, m, rxi.rxi_chan, rxi.rxi_rssi);
 			}
 		}
@@ -6049,6 +6059,7 @@ mwx_init_hardware(struct mwx_softc *sc)
 	sc->sc_awdl_late_seq = 0;
 	sc->sc_awdl_peer_quarantined = false;
 	sc->sc_awdl_peer = {};
+	sc->sc_awdl_he = {sc->sc_awdl_he.enabled};
 	sc->sc_awdl_peer_requested_channel = 0;
 	sc->sc_awdl_dev_active = false;
 #endif
@@ -8756,7 +8767,8 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 					if (status != 0)
 						counts.unicastLastFailStatus = status;
 					mwx_awdl_rate_feedback(sc, status != 0, mt->mt_awdl_peer &&
-					    sc->sc_awdl_completions.peerBw == 80 && sc->sc_capa.num_streams >= 2);
+					    sc->sc_awdl_completions.peerBw == 80 && sc->sc_capa.num_streams >= 2,
+					    mt->mt_awdl_peer && sc->sc_awdl_peer.active ? sc->sc_awdl_he.fixedMcs : 0);
 				}
 			} else if (status == 0) {
 				if (verified && mt->mt_awdl_epoch == sc->sc_awdl_channel_epoch) {
@@ -9760,7 +9772,7 @@ static int mwx_send_assoc_status(struct mwx_softc *sc, uint32_t cmd, void *data,
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 static uint32_t
-mwx_awdl_send_command(struct mwx_softc *sc, uint32_t cmd, void *data, size_t len, const char *step)
+mwx_awdl_send_command(struct mwx_softc *sc, uint32_t cmd, void *data, size_t len, const char *step, bool *rejected)
 {
 	int seq;
 	uint32_t status = 0;
@@ -9781,6 +9793,7 @@ mwx_awdl_send_command(struct mwx_softc *sc, uint32_t cmd, void *data, size_t len
 			sc->sc_awdl_controller->setProperty("MtkAwdlMcuLastTimeoutStep", step);
 		}
 	}
+	if (rejected) *rejected = !error && status != 0;
 	return error ? uint32_t(error) : status;
 }
 #endif
@@ -9809,6 +9822,67 @@ yy_he_mcs_and(uint16_t a, uint16_t b)
 }
 
 static void
+mwx_fill_sta_he_caps(struct sta_rec_he *he, const uint8_t *mac, const uint8_t *phy)
+{
+	uint32_t cap = 0;
+	if (mac[0] & IEEE80211_HE_MAC_CAP0_HTC_HE)
+		cap |= STA_REC_HE_CAP_HTC;
+	if (mac[2] & IEEE80211_HE_MAC_CAP2_BSR)
+		cap |= STA_REC_HE_CAP_BSR;
+	if (mac[3] & IEEE80211_HE_MAC_CAP3_OMI_CONTROL)
+		cap |= STA_REC_HE_CAP_OM;
+	if (mac[4] & IEEE80211_HE_MAC_CAP4_AMDSU_IN_AMPDU)
+		cap |= STA_REC_HE_CAP_AMSDU_IN_AMPDU;
+	if (mac[4] & IEEE80211_HE_MAC_CAP4_BQR)
+		cap |= STA_REC_HE_CAP_BQR;
+	if (phy[0] &
+	    (IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G |
+	     IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_5G))
+		cap |= STA_REC_HE_CAP_BW20_RU242_SUPPORT;
+	if (phy[1] & IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD)
+		cap |= STA_REC_HE_CAP_LDPC;
+	if (phy[1] & IEEE80211_HE_PHY_CAP1_HE_LTF_AND_GI_FOR_HE_PPDUS_0_8US)
+		cap |= STA_REC_HE_CAP_SU_PPDU_1LTF_8US_GI;
+	if (phy[2] & IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US)
+		cap |= STA_REC_HE_CAP_NDP_4LTF_3DOT2MS_GI;
+	if (phy[2] & IEEE80211_HE_PHY_CAP2_STBC_TX_UNDER_80MHZ)
+		cap |= STA_REC_HE_CAP_LE_EQ_80M_TX_STBC;
+	if (phy[2] & IEEE80211_HE_PHY_CAP2_STBC_RX_UNDER_80MHZ)
+		cap |= STA_REC_HE_CAP_LE_EQ_80M_RX_STBC;
+	if (phy[6] & IEEE80211_HE_PHY_CAP6_PARTIAL_BW_EXT_RANGE)
+		cap |= STA_REC_HE_CAP_PARTIAL_BW_EXT_RANGE;
+	if (phy[7] & IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI)
+		cap |= STA_REC_HE_CAP_SU_MU_PPDU_4LTF_8US_GI;
+	if (phy[7] & IEEE80211_HE_PHY_CAP7_STBC_TX_ABOVE_80MHZ)
+		cap |= STA_REC_HE_CAP_GT_80M_TX_STBC;
+	if (phy[7] & IEEE80211_HE_PHY_CAP7_STBC_RX_ABOVE_80MHZ)
+		cap |= STA_REC_HE_CAP_GT_80M_RX_STBC;
+	if (phy[8] & IEEE80211_HE_PHY_CAP8_HE_ER_SU_PPDU_4XLTF_AND_08_US_GI)
+		cap |= STA_REC_HE_CAP_ER_SU_PPDU_4LTF_8US_GI;
+	if (phy[8] & IEEE80211_HE_PHY_CAP8_HE_ER_SU_1XLTF_AND_08_US_GI)
+		cap |= STA_REC_HE_CAP_ER_SU_PPDU_1LTF_8US_GI;
+	if (phy[9] & IEEE80211_HE_PHY_CAP9_NON_TRIGGERED_CQI_FEEDBACK)
+		cap |= STA_REC_HE_CAP_TRIG_CQI_FK;
+	if (phy[9] & IEEE80211_HE_PHY_CAP9_TX_1024_QAM_LESS_THAN_242_TONE_RU)
+		cap |= STA_REC_HE_CAP_TX_1024QAM_UNDER_RU242;
+	if (phy[9] & IEEE80211_HE_PHY_CAP9_RX_1024_QAM_LESS_THAN_242_TONE_RU)
+		cap |= STA_REC_HE_CAP_RX_1024QAM_UNDER_RU242;
+
+	he->he_cap = htole32(cap);
+	he->t_frame_dur = yy_he_bits(mac[1], IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_MASK);
+	he->max_ampdu_exp = yy_he_bits(mac[3], IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK);
+	he->bw_set = yy_he_bits(phy[0], IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_MASK);
+	he->device_class = yy_he_bits(phy[1], IEEE80211_HE_PHY_CAP1_DEVICE_CLASS_A);
+	he->punc_pream_rx = yy_he_bits(phy[1], IEEE80211_HE_PHY_CAP1_PREAMBLE_PUNC_RX_MASK);
+	he->dcm_tx_mode = yy_he_bits(phy[3], IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_TX_MASK);
+	he->dcm_tx_max_nss = yy_he_bits(phy[3], IEEE80211_HE_PHY_CAP3_DCM_MAX_TX_NSS_2);
+	he->dcm_rx_mode = yy_he_bits(phy[3], IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_RX_MASK);
+	he->dcm_rx_max_nss = yy_he_bits(phy[3], IEEE80211_HE_PHY_CAP3_DCM_MAX_RX_NSS_2);
+	he->dcm_max_ru = yy_he_bits(phy[8], IEEE80211_HE_PHY_CAP8_DCM_MAX_RU_MASK);
+	he->pkt_ext = 2;
+}
+
+static void
 mwx_yy_sta_he_tlv(struct mbuf *m, uint16_t *tlvnum, struct ieee80211com *ic,
     struct ieee80211_node *ni)
 {
@@ -9817,7 +9891,6 @@ mwx_yy_sta_he_tlv(struct mbuf *m, uint16_t *tlvnum, struct ieee80211com *ic,
 	struct sta_rec_he *he;
 	struct sta_rec_he_v2 *he2;
 	uint16_t mcs80;
-	uint32_t cap = 0;
 
 	mcs80 = yy_he_mcs_and(le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80),
 	    le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80));
@@ -9825,65 +9898,11 @@ mwx_yy_sta_he_tlv(struct mbuf *m, uint16_t *tlvnum, struct ieee80211com *ic,
 	    yy_he_mcs_and(le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160),
 	    le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160)) : 0;
 
-	if (e->mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_HTC_HE)
-		cap |= STA_REC_HE_CAP_HTC;
-	if (e->mac_cap_info[2] & IEEE80211_HE_MAC_CAP2_BSR)
-		cap |= STA_REC_HE_CAP_BSR;
-	if (e->mac_cap_info[3] & IEEE80211_HE_MAC_CAP3_OMI_CONTROL)
-		cap |= STA_REC_HE_CAP_OM;
-	if (e->mac_cap_info[4] & IEEE80211_HE_MAC_CAP4_AMDSU_IN_AMPDU)
-		cap |= STA_REC_HE_CAP_AMSDU_IN_AMPDU;
-	if (e->mac_cap_info[4] & IEEE80211_HE_MAC_CAP4_BQR)
-		cap |= STA_REC_HE_CAP_BQR;
-	if (e->phy_cap_info[0] &
-	    (IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G |
-	     IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_5G))
-		cap |= STA_REC_HE_CAP_BW20_RU242_SUPPORT;
-	if (e->phy_cap_info[1] & IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD)
-		cap |= STA_REC_HE_CAP_LDPC;
-	if (e->phy_cap_info[1] & IEEE80211_HE_PHY_CAP1_HE_LTF_AND_GI_FOR_HE_PPDUS_0_8US)
-		cap |= STA_REC_HE_CAP_SU_PPDU_1LTF_8US_GI;
-	if (e->phy_cap_info[2] & IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US)
-		cap |= STA_REC_HE_CAP_NDP_4LTF_3DOT2MS_GI;
-	if (e->phy_cap_info[2] & IEEE80211_HE_PHY_CAP2_STBC_TX_UNDER_80MHZ)
-		cap |= STA_REC_HE_CAP_LE_EQ_80M_TX_STBC;
-	if (e->phy_cap_info[2] & IEEE80211_HE_PHY_CAP2_STBC_RX_UNDER_80MHZ)
-		cap |= STA_REC_HE_CAP_LE_EQ_80M_RX_STBC;
-	if (e->phy_cap_info[6] & IEEE80211_HE_PHY_CAP6_PARTIAL_BW_EXT_RANGE)
-		cap |= STA_REC_HE_CAP_PARTIAL_BW_EXT_RANGE;
-	if (e->phy_cap_info[7] & IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI)
-		cap |= STA_REC_HE_CAP_SU_MU_PPDU_4LTF_8US_GI;
-	if (e->phy_cap_info[7] & IEEE80211_HE_PHY_CAP7_STBC_TX_ABOVE_80MHZ)
-		cap |= STA_REC_HE_CAP_GT_80M_TX_STBC;
-	if (e->phy_cap_info[7] & IEEE80211_HE_PHY_CAP7_STBC_RX_ABOVE_80MHZ)
-		cap |= STA_REC_HE_CAP_GT_80M_RX_STBC;
-	if (e->phy_cap_info[8] & IEEE80211_HE_PHY_CAP8_HE_ER_SU_PPDU_4XLTF_AND_08_US_GI)
-		cap |= STA_REC_HE_CAP_ER_SU_PPDU_4LTF_8US_GI;
-	if (e->phy_cap_info[8] & IEEE80211_HE_PHY_CAP8_HE_ER_SU_1XLTF_AND_08_US_GI)
-		cap |= STA_REC_HE_CAP_ER_SU_PPDU_1LTF_8US_GI;
-	if (e->phy_cap_info[9] & IEEE80211_HE_PHY_CAP9_NON_TRIGGERED_CQI_FEEDBACK)
-		cap |= STA_REC_HE_CAP_TRIG_CQI_FK;
-	if (e->phy_cap_info[9] & IEEE80211_HE_PHY_CAP9_TX_1024_QAM_LESS_THAN_242_TONE_RU)
-		cap |= STA_REC_HE_CAP_TX_1024QAM_UNDER_RU242;
-	if (e->phy_cap_info[9] & IEEE80211_HE_PHY_CAP9_RX_1024_QAM_LESS_THAN_242_TONE_RU)
-		cap |= STA_REC_HE_CAP_RX_1024QAM_UNDER_RU242;
-
 	he = (struct sta_rec_he *)mwx_append_tlv(m, tlvnum, STA_REC_HE, sizeof(*he));
-	he->he_cap = htole32(cap);
+	mwx_fill_sta_he_caps(he, e->mac_cap_info, e->phy_cap_info);
 	he->max_nss_mcs[CMD_HE_MCS_BW80] = htole16(mcs80);
 	if (mcs160)
 		he->max_nss_mcs[CMD_HE_MCS_BW160] = htole16(mcs160);
-	he->t_frame_dur = yy_he_bits(e->mac_cap_info[1], IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_MASK);
-	he->max_ampdu_exp = yy_he_bits(e->mac_cap_info[3], IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK);
-	he->bw_set = yy_he_bits(e->phy_cap_info[0], IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_MASK);
-	he->device_class = yy_he_bits(e->phy_cap_info[1], IEEE80211_HE_PHY_CAP1_DEVICE_CLASS_A);
-	he->punc_pream_rx = yy_he_bits(e->phy_cap_info[1], IEEE80211_HE_PHY_CAP1_PREAMBLE_PUNC_RX_MASK);
-	he->dcm_tx_mode = yy_he_bits(e->phy_cap_info[3], IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_TX_MASK);
-	he->dcm_tx_max_nss = yy_he_bits(e->phy_cap_info[3], IEEE80211_HE_PHY_CAP3_DCM_MAX_TX_NSS_2);
-	he->dcm_rx_mode = yy_he_bits(e->phy_cap_info[3], IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_RX_MASK);
-	he->dcm_rx_max_nss = yy_he_bits(e->phy_cap_info[3], IEEE80211_HE_PHY_CAP3_DCM_MAX_RX_NSS_2);
-	he->dcm_max_ru = yy_he_bits(e->phy_cap_info[8], IEEE80211_HE_PHY_CAP8_DCM_MAX_RU_MASK);
-	he->pkt_ext = 2;
 
 	he2 = (struct sta_rec_he_v2 *)mwx_append_tlv(m, tlvnum, STA_REC_HE_V2, sizeof(*he2));
 	memcpy(he2->he_phy_cap, e->phy_cap_info, sizeof(he2->he_phy_cap));
@@ -9894,7 +9913,7 @@ mwx_yy_sta_he_tlv(struct mbuf *m, uint16_t *tlvnum, struct ieee80211com *ic,
 	he2->pkt_ext = IEEE80211_HE_PHY_CAP9_NOMIMAL_PKT_PADDING_16US;
 
 	MWX_DEV_LOG(sc, "assoc_peer HE cap=0x%06x mcs80=0x%04x mcs160=0x%04x (ap 0x%04x) bw_set=0x%x\n",
-	    cap, mcs80, mcs160, le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80), he->bw_set);
+	    le32toh(he->he_cap), mcs80, mcs160, le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80), he->bw_set);
 }
 
 /* Publish the associated peer without resetting WTBL or key state. */
@@ -10629,6 +10648,42 @@ mwx_awdl_peer_radio_ready(struct mwx_softc *sc)
 	return sc->sc_fw_loaded && sc->sc_memh && !sc->sc_suspended;
 }
 
+static bool
+mwx_awdl_he_station(const MwxAwdlPeer::HeCapabilities &caps, uint8_t ch, MwxAwdlPeer::ChannelWidth width,
+    uint8_t streams, uint16_t localTxMcs, MwxAwdlPeer::HeStation &records, uint8_t &fixedMcs)
+{
+	const bool twoStreams = streams >= 2;
+	const uint16_t mcs = yy_he_mcs_and(caps.rxMcs, localTxMcs)
+	    | (twoStreams ? 0xfff0 : 0xfffc);
+	if ((mcs & 3) == 3) return false;
+	auto &v1 = records.v1;
+	auto &v2 = records.v2;
+	v1.tag = htole16(STA_REC_HE);
+	v1.len = htole16(sizeof(v1));
+	v2.tag = htole16(STA_REC_HE_V2);
+	v2.len = htole16(sizeof(v2));
+	memcpy(v2.he_mac_cap, caps.mac, sizeof(v2.he_mac_cap));
+	memcpy(v2.he_phy_cap, caps.phy, sizeof(v2.he_phy_cap));
+	const uint8_t wideBit = ch >= 36 ? IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G :
+	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+	const uint8_t ru = ch >= 36 ? IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_5G :
+	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G;
+	v2.he_phy_cap[0] &= ru | (width.code ? wideBit : 0);
+	v2.he_phy_cap[7] &= ~(IEEE80211_HE_PHY_CAP7_STBC_TX_ABOVE_80MHZ |
+	    IEEE80211_HE_PHY_CAP7_STBC_RX_ABOVE_80MHZ);
+	mwx_fill_sta_he_caps(&v1, v2.he_mac_cap, v2.he_phy_cap);
+	v2.pkt_ext = v1.pkt_ext;
+	v1.max_nss_mcs[0] = v2.max_nss_mcs[0] = htole16(mcs);
+	for (unsigned i = 1; i < CMD_HE_MCS_BW_NUM; ++i)
+		v1.max_nss_mcs[i] = v2.max_nss_mcs[i] = htole16(0xffff);
+	const uint8_t bw = v2.he_phy_cap[0] & wideBit ? width.code : CMD_CBW_20MHZ;
+	const uint8_t nss2 = (mcs >> 2) & 3;
+	records.opmode = bw | (nss2 != 3 ? 0x10 : 0);
+	fixedMcs = ch >= 36 && bw == width.code && (le32toh(v1.he_cap) & STA_REC_HE_CAP_LDPC) &&
+	    (nss2 == 1 || nss2 == 2) ? (nss2 == 2 ? 11 : 9) : 0;
+	return true;
+}
+
 struct MwxAwdlPeerFirmware {
 	struct mwx_softc *sc;
 
@@ -10660,12 +10715,41 @@ struct MwxAwdlPeerFirmware {
 		return mwx_awdl_send_command(sc, MCU_UNI_CMD_STA_REC_UPDATE, request, len, step);
 	}
 
+	void declineHe(const uint8_t *mac, uint8_t channel, const char *step, uint32_t error, bool once = false) const {
+		auto &he = sc->sc_awdl_he;
+		if (!he.fallback(mac, channel))
+			IOLog("MTK AWDL: HE %s failed on channel %u (0x%x), using legacy peer profile\n",
+			    step, channel, error);
+		memcpy(he.fallbackMac, mac, sizeof(he.fallbackMac));
+		he.fallbackChannel = channel;
+		he.fallbackOnce = once;
+	}
+
 	uint32_t bss(const uint8_t *mac, uint8_t channel, bool enable) const {
 		if (!mwx_awdl_peer_radio_ready(sc))
 			return EIO;
-		auto request = MwxAwdlPeer::makeBssRequest(mac, channel, sc->sc_vif.wmm_idx, enable);
-		return mwx_awdl_send_command(sc, MCU_UNI_CMD_BSS_INFO_UPDATE, &request, sizeof(request),
-		    enable ? "bss-add" : "bss-remove");
+		auto &he = sc->sc_awdl_he;
+		he.active = he.ready = he.requested = false;
+		he.fixedMcs = 0;
+		const bool ax = enable && he.enabled && (sc->sc_ic.ic_caps & IEEE80211_C_HE) &&
+		    !he.fallback(mac, channel);
+		if (enable && he.fallbackOnce && he.fallback(mac, channel)) {
+			he.fallbackChannel = 0;
+			he.fallbackOnce = false;
+		}
+		auto request = MwxAwdlPeer::makeBssRequest(mac, channel, sc->sc_vif.wmm_idx, enable, ax);
+		bool rejected;
+		const auto error = mwx_awdl_send_command(sc, MCU_UNI_CMD_BSS_INFO_UPDATE, &request, sizeof(request),
+		    enable ? "bss-add" : "bss-remove", &rejected);
+		if (ax && (rejected || error == ETIMEDOUT)) {
+			declineHe(mac, channel, "basic", error, !rejected);
+			if (rejected && canInstall(channel)) {
+				request = MwxAwdlPeer::makeBssRequest(mac, channel, sc->sc_vif.wmm_idx, true);
+				return mwx_awdl_send_command(sc, MCU_UNI_CMD_BSS_INFO_UPDATE, &request, sizeof(request), "bss-add");
+			}
+		}
+		he.requested = ax && !error;
+		return error;
 	}
 
 	uint32_t rlm(uint8_t channel, MwxAwdlPeer::ChannelWidth width) const {
@@ -10673,8 +10757,60 @@ struct MwxAwdlPeerFirmware {
 			return EIO;
 		auto request = MwxAwdlPeer::makeRlmRequest(channel,
 		    sc->sc_capa.num_streams, sc->sc_capa.antenna_mask, width, sc->sc_awdl_station_config);
-		return mwx_awdl_send_command(sc, MCU_UNI_CMD_BSS_INFO_UPDATE, &request, sizeof(request), "bss-rlm");
+		auto error = mwx_awdl_send_command(sc, MCU_UNI_CMD_BSS_INFO_UPDATE, &request, sizeof(request), "bss-rlm");
+		auto &he = sc->sc_awdl_he;
+		if (error || !he.requested || !canInstall(channel)) return error;
+		auto basic = MwxAwdlPeer::makeHeBss(sc->sc_ic.ic_he_mcs_nss_supp.tx_mcs_80);
+		const char *step = "bss-he";
+		bool rejected;
+		error = mwx_awdl_send_command(sc, MCU_UNI_CMD_BSS_INFO_UPDATE, &basic, sizeof(basic), step, &rejected);
+		if (!error && canInstall(channel)) {
+			auto color = MwxAwdlPeer::makeHeColor();
+			step = "bss-color";
+			error = mwx_awdl_send_command(sc, MCU_UNI_CMD_BSS_INFO_UPDATE, &color, sizeof(color), step, &rejected);
+			he.ready = !error;
+		}
+		if (error && (rejected || error == ETIMEDOUT)) {
+			const auto *mac = sc->sc_awdl_peer.mac;
+			declineHe(mac, channel, step, error, !rejected);
+			if (rejected && canInstall(channel)) {
+				error = bss(mac, channel, true);
+				if (!error && canInstall(channel))
+					error = mwx_awdl_send_command(sc, MCU_UNI_CMD_BSS_INFO_UPDATE, &request,
+					    sizeof(request), "bss-rlm");
+			}
+		}
+		return error;
 	}
+	// Update the associated WCID in place so existing BA sessions survive a late HE advertisement.
+	void upgradeHe() const {
+		auto &he = sc->sc_awdl_he;
+		const auto &peer = sc->sc_awdl_peer;
+		const auto ch = peer.channel;
+		if (!he.enabled || !he.ready || he.active || !peer.active || !canInstall(ch) ||
+		    !he.seen(peer.mac, ch) || he.fallback(peer.mac, ch))
+			return;
+		MwxAwdlPeer::HeStation records{};
+		uint8_t fixedMcs;
+		if (!mwx_awdl_he_station(he.caps, ch, peer.width, sc->sc_capa.num_streams,
+		    le16toh(sc->sc_ic.ic_he_mcs_nss_supp.tx_mcs_80), records, fixedMcs)) return;
+		uint8_t request[MwxAwdlPeer::staRequestMax];
+		const size_t len = MwxAwdlPeer::buildStationRequest(request, peer.mac, ch, sc->sc_capa.num_streams >= 2,
+		    MwxAwdlPeer::StationUpdate::Associate, peer.width, sc->sc_awdl_station_config, &records);
+		bool rejected;
+		const auto error = mwx_awdl_send_command(sc, MCU_UNI_CMD_STA_REC_UPDATE, request, len, "sta-he", &rejected);
+		if (!peer.active || !canInstall(ch)) return;
+		if (error) {
+			if (rejected) {
+				declineHe(peer.mac, ch, "station", error);
+				(void)station(peer.mac, ch, MwxAwdlPeer::StationUpdate::Associate, peer.width);
+			}
+			return;
+		}
+		he.active = true;
+		he.fixedMcs = fixedMcs;
+	}
+
 	uint32_t programBa(MwxAwdlPeer::TxBa &ba, bool enable) const {
 		if (!mwx_awdl_peer_radio_ready(sc))
 			return EIO;
@@ -10778,6 +10914,34 @@ mwx_awdl_peer_error(struct mwx_softc *sc, MwxAwdlPeer::Failure failure)
 }
 
 static void
+mwx_awdl_observe_he(struct mwx_softc *sc, struct mbuf *m, uint8_t ch)
+{
+	if (!ch || ch != sc->sc_awdl_tx_channel || mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) < 40)
+		return;
+	auto &he = sc->sc_awdl_he;
+	const auto &peer = sc->sc_awdl_peer;
+	const uint8_t *frame = mtod(m, const uint8_t *);
+	const uint8_t *mac = frame + 10;
+	if (!MwxAwdlPeer::validPeerMac(mac) || !memcmp(mac, sc->sc_awdl_mac, 6)) return;
+	if ((peer.active || (sc->sc_awdl_peer_busy && peer.bssMayExist)) &&
+	    (peer.channel != ch || memcmp(mac, peer.mac, 6))) return;
+	if (sc->sc_awdl_peer_requested_channel && memcmp(mac, sc->sc_awdl_peer_requested, 6)) return;
+	if (!he.seen(mac, ch)) {
+		MwxAwdlPeer::HeCapabilities caps{};
+		if (!MwxAwdlPeer::readHeCapabilities(frame, mbuf_len(m), caps)) return;
+		memcpy(he.observedMac, mac, 6);
+		he.observedChannel = ch;
+		he.caps = caps;
+	}
+	if (he.ready && !he.active && peer.matches(mac, ch) && !he.fallback(mac, ch) &&
+	    !sc->sc_awdl_peer_busy && !mwx_awdl_retry_pending(sc)) {
+		memcpy(sc->sc_awdl_peer_requested, mac, 6);
+		sc->sc_awdl_peer_requested_channel = ch;
+		task_add(sc->sc_nswq, &sc->sc_awdl_peer_task);
+	}
+}
+
+static void
 mwx_awdl_request_peer(struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
 {
 	MwxAwdlPeerFirmware firmware{sc};
@@ -10824,17 +10988,21 @@ mwx_awdl_peer_task(void *arg)
 		memcpy(mac, sc->sc_awdl_peer_requested, sizeof(mac));
 		sc->sc_awdl_peer_requested_channel = 0;
 		auto &slot = sc->sc_awdl_peer;
-		if (channel && slot.matches(mac, channel))
-			return kIOReturnSuccess;
-
-		sc->sc_awdl_peer_busy = true;
 		MwxAwdlPeerFirmware firmware{sc};
+		sc->sc_awdl_peer_busy = true;
+		if (channel && slot.matches(mac, channel)) {
+			firmware.upgradeHe();
+			mwx_awdl_peer_unlock(sc);
+			return kIOReturnSuccess;
+		}
 		auto failure = slot.replace(firmware, mac, channel, sc->sc_awdl_width);
 		if (failure.step == MwxAwdlPeer::FailStep::BssRlm && failure.code != ETIMEDOUT &&
 		    slot.width.code != CMD_CBW_20MHZ && firmware.canInstall(channel)) {
 			IOLog("MTK AWDL: wide RLM failed (0x%x); trying 20 MHz\n", failure.code);
 			failure = slot.replace(firmware, mac, channel, {CMD_CBW_20MHZ, channel});
 		}
+		if (!failure && slot.active)
+			firmware.upgradeHe();
 		sc->sc_awdl_completions.peerBw = slot.active ? slot.width.mhz() : 20;
 		if (failure)
 			mwx_awdl_peer_error(sc, failure);
@@ -11342,6 +11510,8 @@ uint8_t MtkMwx::getAwdlChannel(bool &allowed)
 	const uint8_t txChannel = allowed ? channel : 0;
 	const auto width = mwx_awdl_associated_width(sc, node, txChannel);
 	if (sc->sc_awdl_tx_channel != txChannel || sc->sc_awdl_width != width) {
+		if (sc->sc_awdl_tx_channel != txChannel)
+			sc->sc_awdl_he.observedChannel = 0;
 		sc->sc_awdl_tx_channel = txChannel;
 		sc->sc_awdl_width = width;
 		sc->sc_awdl_completions.peerBw = 20;
@@ -11452,6 +11622,11 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 			if (peer.rxBa[tid].active)
 				counts.peerBaRxActiveTidMask |= 1u << tid;
 	}
+	const auto &he = com->sc_awdl_he;
+	counts.heEnabled = he.enabled;
+	counts.bssHeReady = he.ready && peer.bssMayExist && com->sc_awdl_dev_active;
+	counts.peerHeSeen = he.seen(peer.mac, peer.channel);
+	counts.peerHeActive = counts.peerWcidActive && he.active;
 	counts.peerFixedBa = com->sc_awdl_fixed_ba;
 	counts.peerWtblProfile = uint8_t(com->sc_awdl_wtbl_profile);
 	counts.peerMaxBw = com->sc_awdl_max_bw;
@@ -11490,6 +11665,8 @@ IOReturn MtkMwx::setAwdlMacAddress(const uint8_t *mac, bool enable)
 	if (mwx_awdl_peer_shutdown(sc, true, true) != 0)
 		return kIOReturnIOError;
 	if (!enable) {
+		sc->sc_awdl_he.observedChannel = 0;
+		sc->sc_awdl_he.fallbackChannel = 0;
 		memset(sc->sc_awdl_mac, 0, ETHER_ADDR_LEN);
 		return kIOReturnSuccess;
 	}
@@ -11533,6 +11710,8 @@ IOReturn MtkMwx::tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &req)
 	if (mwx_awdl_peer_shutdown(sc, mwx_awdl_peer_radio_ready(sc), false) != 0)
 		return kIOReturnIOError;
 
+	if (req.setHe)
+		sc->sc_awdl_he.configure(req.he, sc->sc_ic.ic_caps & IEEE80211_C_HE);
 	if (req.setFixedBa)
 		sc->sc_awdl_fixed_ba = req.fixedBa;
 	if (req.setMaxBw)

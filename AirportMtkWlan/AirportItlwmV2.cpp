@@ -73,6 +73,9 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
         if (strcmp(key, "fixed_ba") == 0) {
             ok = readAwdlTuneBool(val, req.fixedBa);
             req.setFixedBa = true;
+        } else if (strcmp(key, "he") == 0) {
+            ok = readAwdlTuneBool(val, req.he);
+            req.setHe = true;
         } else if (strcmp(key, "bw") == 0) {
             auto *n = OSDynamicCast(OSNumber, val);
             const uint64_t v = n ? n->unsigned64BitValue() : 0;
@@ -146,10 +149,10 @@ IOReturn AirportItlwm::setProperties(OSObject *properties)
             if (self->fHalService->readAwdlAnnouncementCompletions(counts)) {
                 char summary[128];
                 snprintf(summary, sizeof(summary),
-                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u",
+                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u he=%u",
                     counts.peerTuneGen, unsigned(counts.peerFixedBa), unsigned(counts.peerMaxBw),
                     unsigned(counts.peerBw), unsigned(counts.peerCapMask),
-                    unsigned(counts.peerMatchingSco), unsigned(counts.peerTwoStage));
+                    unsigned(counts.peerMatchingSco), unsigned(counts.peerTwoStage), unsigned(counts.heEnabled));
                 self->setProperty("MtkAwdlTuneApplied", summary);
             }
             if (IOLockTryLock(self->awdlRegistrationLock)) {

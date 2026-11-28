@@ -227,6 +227,7 @@ struct ether_header { uint8_t d[6], s[6]; uint16_t t; };
 struct ieee80211_frame { uint8_t i_fc[2]; uint8_t i_dur[2]; uint8_t i_addr1[6]; uint8_t i_addr2[6]; uint8_t i_addr3[6]; uint8_t i_seq[2]; };
 struct ieee80211_node {};
 class IOEthernetController;
+static void mwx_awdl_observe_he(struct mwx_softc *, struct mbuf *, uint8_t) {}
 static void mtkAwdlObserveAction(IOEthernetController *, mbuf *, uint32_t, int32_t) {}
 struct ieee80211_rxinfo { uint32_t rxi_flags = 0; uint16_t rxi_chan = 0; int8_t rxi_rssi = 0; };
 struct ifqueue {

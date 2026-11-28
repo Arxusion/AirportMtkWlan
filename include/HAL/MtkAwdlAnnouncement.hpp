@@ -178,6 +178,7 @@ struct AnnouncementCompletions {
     uint8_t peerWtblProfile = 0;
     uint8_t peerMaxBw = 80;
     uint8_t peerCapMask = 0;
+    bool heEnabled = false, bssHeReady = false, peerHeSeen = false, peerHeActive = false;
     bool peerMatchingSco = false;
     bool peerTwoStage = false;
     uint32_t peerTuneGen = 0;
@@ -217,6 +218,7 @@ struct AnnouncementCompletions {
 };
 
 struct PeerTuneRequest {
+    bool setHe = false, he = false;
     bool setFixedBa = false;
     bool fixedBa = false;
     bool setMaxBw = false;

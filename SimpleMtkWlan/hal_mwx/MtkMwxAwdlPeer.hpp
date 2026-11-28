@@ -1,6 +1,7 @@
 #pragma once
 
 #include <HAL/MtkAwdlBa.hpp>
+#include "MtkMwxAwdlHe.hpp"
 
 // Uses the Connac2 MCU wire records from if_mwxreg.h.
 namespace MwxAwdlPeer {
@@ -50,7 +51,7 @@ struct BssRequest {
     mt76_connac_bss_basic_tlv basic;
 } __packed;
 
-inline BssRequest makeBssRequest(const uint8_t *peerMac, uint8_t channel, uint8_t wmm, bool enable) {
+inline BssRequest makeBssRequest(const uint8_t *peerMac, uint8_t channel, uint8_t wmm, bool enable, bool he = false) {
     BssRequest req = {};
     req.index = bssIndex;
     req.basic.tag = htole16(UNI_BSS_INFO_BASIC);
@@ -66,6 +67,7 @@ inline BssRequest makeBssRequest(const uint8_t *peerMac, uint8_t channel, uint8_
     req.basic.bmc_tx_wlan_idx = htole16(bmcWcid);
     req.basic.sta_idx = htole16(bmcWcid);
     req.basic.phymode = channel >= 36 ? 0x31 : 0x0e;  // A/AN/AC or B/G/GN.
+    if (enable && he) req.basic.phymode |= channel >= 36 ? 0x80 : 0x40;
     req.basic.nonht_basic_phy = htole16(channel >= 36 ? PHY_TYPE_BIT_OFDM :
         PHY_TYPE_BIT_HR_DSSS | PHY_TYPE_BIT_ERP);
     return req;
@@ -108,6 +110,9 @@ inline ChannelWidth clampWidth(ChannelWidth associated, uint8_t primary, uint8_t
 inline uint32_t fixedDataRate(uint32_t rate, ChannelWidth width) {
     const auto mode = (rate & MT_TX_RATE_MODE_MASK) >> MT_TX_RATE_MODE_SHIFT;
     const auto base = MT_TXD6_FIXED_BW | ((rate << MT_TXD6_TX_RATE_SHIFT) & MT_TXD6_TX_RATE_MASK);
+    // mt76 0936617d, mt7915/mac.c: Connac2 TXD6 uses HE-LTF index 1 for 2x LTF.
+    if (mode == MT_PHY_TYPE_HE_SU)
+        return base | MT_TXD6_LDPC | (1u << 12) | width.code; // 0.8 us GI.
     return mode == MT_PHY_TYPE_VHT ? base | MT_TXD6_LDPC | width.code : base;
 }
 
@@ -191,7 +196,7 @@ constexpr size_t staRequestMax = sizeof(sta_req_hdr) + sizeof(sta_rec_basic) +
     sizeof(sta_rec_phy) + sizeof(sta_rec_ra_info) + sizeof(sta_rec_ht_v1) +
     sizeof(sta_rec_vht_v1) + sizeof(sta_rec_state) + sizeof(sta_rec_wtbl) +
     sizeof(wtbl_generic) + sizeof(wtbl_rx) + sizeof(wtbl_hdr_trans) +
-    sizeof(wtbl_ht) + sizeof(wtbl_vht) + sizeof(wtbl_smps);
+    sizeof(wtbl_ht) + sizeof(wtbl_vht) + sizeof(wtbl_smps) + sizeof(sta_rec_he) + sizeof(sta_rec_he_v2);
 
 template <typename Record>
 inline void append(uint8_t *&out, const Record &record) {
@@ -203,7 +208,7 @@ enum class StationUpdate : uint8_t { Create, Associate, Remove };
 
 inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_t *mac,
                                   uint8_t channel, bool twoStreams, StationUpdate update,
-                                  ChannelWidth width, StationConfig config) {
+                                  ChannelWidth width, StationConfig config, const HeStation *he = nullptr) {
     const bool enable = update != StationUpdate::Remove;
     const bool create = update == StationUpdate::Create;
     const bool associate = update == StationUpdate::Associate;
@@ -217,7 +222,7 @@ inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_
     header.bss_idx = bssIndex;
     header.wlan_idx_lo = wcid & 0xff;
     header.wlan_idx_hi = wcid >> 8;
-    header.tlv_num = htole16(1 + (fullStation ? 4 + unsigned(vht) : 0) + unsigned(!associate));
+    header.tlv_num = htole16(1 + (fullStation ? 4 + unsigned(vht) + (he ? 2 : 0) : 0) + unsigned(!associate));
     header.is_tlv_append = 1;
     header.muar_idx = HW_BSSID_1;
     append(out, header);
@@ -236,6 +241,7 @@ inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_
         phy.basic_rate = htole16(0x0150);
         phy.phy_type = PHY_TYPE_BIT_HT | (vht ? PHY_TYPE_BIT_OFDM | PHY_TYPE_BIT_VHT :
             PHY_TYPE_BIT_HR_DSSS | PHY_TYPE_BIT_ERP);
+        if (he) phy.phy_type |= PHY_TYPE_BIT_HE;
         phy.ampdu = (caps & capPhyAmpdu) ? 0x1b : 0;  // HT A-MPDU exponent 3 and minimum MPDU spacing.
         phy.rcpi = 0xdc;
         append(out, phy);
@@ -265,9 +271,14 @@ inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_
                 (twoStreams ? 0xfffa : 0xfffe) : (twoStreams ? 0xfff5 : 0xfffd));
             append(out, vhtRec);
         }
+        if (he) {
+            append(out, he->v1);
+            append(out, he->v2);
+        }
         sta_rec_state state = {htole16(STA_REC_STATE), htole16(sizeof(state))};
         state.state = associate ? 2 : 0;
         state.vht_opmode = associate && vht ? width.code | (twoStreams ? 0x10 : 0) : 0;
+        if (associate && he) state.vht_opmode = he->opmode;
         append(out, state);
     }
 
@@ -419,7 +430,7 @@ struct RxBa {
 
 inline uint32_t dataBaFlags(uint32_t txd3, bool dedicatedPeer, const TxBa &ba,
                             bool qosTidZero, uint32_t rateMode, bool fixedBa = false) {
-    const bool rateOk = !fixedBa || rateMode == MT_PHY_TYPE_HT || rateMode == MT_PHY_TYPE_VHT;
+    const bool rateOk = !fixedBa || rateMode == MT_PHY_TYPE_HT || rateMode == MT_PHY_TYPE_VHT || rateMode == MT_PHY_TYPE_HE_SU;
     const bool aggregate = dedicatedPeer && ba.active() && ba.firmwareMayExist && qosTidZero && rateOk;
     return aggregate ? txd3 & ~MT_TXD3_BA_DISABLE : txd3 | MT_TXD3_BA_DISABLE;
 }

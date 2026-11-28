@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
+#define le16toh(x) uint16_t(x)
+#define le32toh(x) uint32_t(x)
 #define __packed __attribute__((packed))
 #define __aligned(x) __attribute__((aligned(x)))
 #define IEEE80211_ADDR_LEN 6
@@ -46,10 +49,13 @@ struct mwx_softc {
     bool sc_suspended = false, sc_detaching = false, sc_resetting = false, sc_hard_reset = false;
     bool sc_awdl_peer_quarantined = false, sc_awdl_peer_busy = false;
     unsigned sc_ns_state = 4, sc_flags = 0;
-    struct { unsigned ic_state = 4; struct { unsigned if_flags = IFF_RUNNING; } ic_if; } sc_ic;
+    uint8_t sc_awdl_mac[6]{};
+    int sc_nswq = 0, sc_awdl_peer_task = 0;
+    struct { unsigned ic_state = 4, ic_caps = 0; struct { uint16_t tx_mcs_80 = 0xfffa; } ic_he_mcs_nss_supp; struct { unsigned if_flags = IFF_RUNNING; } ic_if; } sc_ic;
     struct { uint8_t num_streams = 2, antenna_mask = 3; } sc_capa;
     struct { uint8_t wmm_idx = 0; } sc_vif;
     MwxAwdlPeer::StationConfig sc_awdl_station_config{};
+    MwxAwdlPeer::HeLink sc_awdl_he{};
     pci_intr_handle_t sc_ih;
     MwxAwdlPeer::Slot sc_awdl_peer{};
     MtkAwdl::RxReorder<mbuf_t> sc_awdl_reorder[MwxAwdlPeer::rxBaTids]{};
@@ -58,7 +64,9 @@ struct mwx_softc {
     uint8_t sc_awdl_peer_requested_channel = 157, sc_awdl_tx_channel = 157;
     MtkAwdl::AnnouncementCompletions sc_awdl_completions{};
 };
-static unsigned sent, failAt, resets;
+static constexpr unsigned IEEE80211_C_HE = 0x200000;
+static unsigned sent, failAt, rejectAt, resets;
+static std::vector<std::vector<uint8_t>> requests;
 static uint64_t now;
 static uint64_t mwx_now_us() { return now; }
 static void mwx_reset(mwx_softc *) { ++resets; }
@@ -70,10 +78,12 @@ static void IOLog(const char *, ...) {}
 static void mwx_awdl_peer_unlock(mwx_softc *sc) { sc->sc_awdl_peer_busy = false; }
 static void mwx_awdl_peer_error(mwx_softc *, MwxAwdlPeer::Failure e) { assert(e.code == ETIMEDOUT); }
 static uint8_t mwx_mcu_next_seq(mwx_softc *);
-static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t, void *, size_t, int *seq) {
+static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t, void *payload, size_t len, int *seq) {
     ++sent;
     *seq = mwx_mcu_next_seq(sc);
-    sc->sc_mcu_wait[*seq] = {sent != failAt, nullptr, 0};
+    const auto *p = static_cast<uint8_t *>(payload);
+    requests.emplace_back(p, p+len);
+    sc->sc_mcu_wait[*seq] = {sent != failAt, nullptr, sent == rejectAt ? 0xc00000bbU : 0};
     return 0;
 }
 #define KASSERT(x) assert(x)
@@ -83,9 +93,154 @@ static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t, void *, size_t, int *seq) {
 #define MTK_NATIVE_AWDL 1
 #define AIRPORT_WCL 1
 #define __IO80211_TARGET __MAC_26_0
+static uint32_t mwx_awdl_send_command(mwx_softc *, uint32_t, void *, size_t, const char *, bool * = nullptr);
+struct mbuf { std::vector<uint8_t> bytes; };
+#define mtod(m,t) reinterpret_cast<t>((m)->bytes.data())
+static size_t mbuf_len(mbuf *m) { return m->bytes.size(); }
+static size_t mbuf_pkthdr_len(mbuf *m) { return m->bytes.size(); }
+static void task_add(int, int *pending) { ++*pending; }
 #include "mcu.inc"
 
+static void testHeTransactions() {
+    using namespace MwxAwdlPeer;
+    Loop loop; InterruptHandle ih{&loop};
+    for (unsigned reject : {0u,1u,3u,4u,7u}) {
+        mwx_softc sc{}; Controller ctl;
+        sc.sc_ih = &ih; sc.sc_awdl_controller = &ctl;
+        sc.sc_ic.ic_caps = IEEE80211_C_HE;
+        auto &he = sc.sc_awdl_he;
+        he.enabled = true;
+        he.observedChannel = 157;
+        memcpy(he.observedMac, sc.sc_awdl_peer_requested, 6);
+        he.caps.rxMcs = 0xfffa;
+        he.caps.mac[0] = IEEE80211_HE_MAC_CAP0_HTC_HE;
+        he.caps.phy[0] = 0xfe; he.caps.phy[1] = IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
+        he.caps.phy[7] = 0xff;
+        failAt = sent = 0; rejectAt = reject; requests.clear();
+        mwx_awdl_peer_task(&sc);
+        assert(sc.sc_awdl_peer.active && !sc.sc_hard_reset && !resets && !ctl.count);
+        assert(he.active == !reject && he.ready == (!reject || reject == 7));
+        assert(he.fixedMcs == (reject ? 0 : 11));
+        assert(he.seen(sc.sc_awdl_peer.mac,157));
+        uint8_t legacy[staRequestMax];
+        auto len = buildStationRequest(legacy,he.observedMac,157,true,StationUpdate::Associate,sc.sc_awdl_width);
+        if (reject) {
+            assert(he.fallback(he.observedMac,157));
+            assert(requests.back().size() == len && !memcmp(requests.back().data(),legacy,len));
+            if (reject != 7) {
+                auto basic = makeBssRequest(he.observedMac,157,0,true);
+                assert(requests[reject].size() == sizeof(basic));
+                assert(!memcmp(requests[reject].data(),&basic,sizeof(basic)));
+            }
+            continue;
+        }
+        assert(requests.size() == 7);
+        assert(requests[5].size() == len && !memcmp(requests[5].data(),legacy,len));
+        auto basic = makeBssRequest(he.observedMac,157,0,true,true);
+        assert(basic.basic.phymode == 0xb1 && !memcmp(requests[0].data(),&basic,sizeof(basic)));
+        auto basic24 = makeBssRequest(he.observedMac,6,0,true,true);
+        assert(basic24.basic.phymode == 0x4e);
+        const uint8_t bss[] = {1,0,0,0, UNI_BSS_INFO_HE_BASIC,0,16,0, 0xff,3,4,0, 0xfa,0xff,0xff,0xff,0xff,0xff,0,0};
+        const uint8_t color[] = {1,0,0,0, UNI_BSS_INFO_BSS_COLOR,0,8,0,0,0,0,0};
+        assert(requests[2] == std::vector<uint8_t>(bss,bss+sizeof(bss)));
+        assert(requests[3] == std::vector<uint8_t>(color,color+sizeof(color)));
+        const auto &sta = requests.back();
+        assert(sta.size() == len + sizeof(sta_rec_he) + sizeof(sta_rec_he_v2));
+        unsigned heRecords = 0;
+        for (size_t pos = sizeof(sta_req_hdr); pos < sta.size();) {
+            const uint8_t *p = sta.data()+pos;
+            const auto tag = ItlAWDL::read16(p), size = ItlAWDL::read16(p+2);
+            assert(size >= 4 && size <= sta.size()-pos);
+            if (tag == STA_REC_PHY) assert(p[offsetof(sta_rec_phy,phy_type)] & PHY_TYPE_BIT_HE);
+            if (tag == STA_REC_HE) {
+                sta_rec_he v; assert(size == sizeof(v)); memcpy(&v,p,size);
+                assert(v.he_cap & STA_REC_HE_CAP_LDPC); assert(v.he_cap & STA_REC_HE_CAP_HTC);
+                assert(v.max_nss_mcs[0] == 0xfffa && v.max_nss_mcs[1] == 0xffff && v.max_nss_mcs[2] == 0xffff);
+                assert(v.pkt_ext == 2); ++heRecords;
+            }
+            if (tag == STA_REC_HE_V2) {
+                sta_rec_he_v2 v; assert(size == sizeof(v)); memcpy(&v,p,size);
+                assert(v.he_mac_cap[0] == he.caps.mac[0] && v.he_phy_cap[0] == 0x44 && v.he_phy_cap[7] == 0x3f);
+                assert(v.max_nss_mcs[0] == 0xfffa && v.max_nss_mcs[1] == 0xffff && v.max_nss_mcs[2] == 0xffff);
+                assert(v.pkt_ext == 2); ++heRecords;
+            }
+            pos += size;
+        }
+        assert(heRecords == 2);
+        for (uint8_t code : {CMD_CBW_20MHZ,CMD_CBW_40MHZ,CMD_CBW_80MHZ}) {
+            HeStation records{}; uint8_t top = 0;
+            assert(mwx_awdl_he_station(he.caps,157,{code,157},2,0xfff5,records,top));
+            assert(top == 9 && records.opmode == (code | 16) && records.v2.he_phy_cap[0] == (code ? 0x44 : 0x40));
+            assert(mwx_awdl_he_station(he.caps,157,{code,157},1,0xfffa,records,top));
+            assert(top == 0 && records.v1.max_nss_mcs[0] == 0xfffe && records.opmode == code);
+            assert(fixedDataRate((1<<10) | (8<<6) | 11,{code,157}) == (0x060b1804u | code));
+        }
+        he.caps.phy[0] = 0;
+        HeStation narrow{}; uint8_t top = 11;
+        assert(mwx_awdl_he_station(he.caps,157,{CMD_CBW_80MHZ,155},2,0xfffa,narrow,top));
+        assert(top == 0 && narrow.opmode == 16);
+        // A late HE advertisement upgrades an already active WCID without touching BA.
+        he.active = false;
+        sc.sc_awdl_peer.ba.state = MtkAwdl::PeerBaState::Active;
+        sc.sc_awdl_peer_requested_channel = 157;
+        failAt = sent+1;
+        mwx_awdl_peer_task(&sc);
+        assert(sent == failAt && ctl.step == "sta-he" && mwx_awdl_retry_pending(&sc) && !he.fallback(sc.sc_awdl_peer.mac,157));
+        assert(!resets && sc.sc_awdl_peer.active && sc.sc_awdl_peer.ba.active() && !he.active);
+    }
+    rejectAt = failAt = sent = 0;
+}
+
+static void testLateHeAdvertisement() {
+    using namespace MwxAwdlPeer;
+    Loop loop; InterruptHandle ih{&loop}; Controller ctl;
+    mwx_softc sc{}; sc.sc_ih = &ih; sc.sc_awdl_controller = &ctl;
+    auto &he = sc.sc_awdl_he;
+    he.configure(true,true); sc.sc_ic.ic_caps = IEEE80211_C_HE;
+    failAt = rejectAt = sent = 0;
+    mwx_awdl_peer_task(&sc);
+    auto &slot = sc.sc_awdl_peer;
+    assert(sent == 6 && slot.active && he.ready && !he.active);
+    slot.ba.state = MtkAwdl::PeerBaState::Active;
+    mbuf m{}; m.bytes.resize(70);
+    uint8_t *p = m.bytes.data(); p[0] = 0xd0; memcpy(p+10,slot.mac,6);
+    const uint8_t bssid[] = {0,0x25,0,0xff,0x94,0x73}, sig[] = {0x7f,0,0x17,0xf2,8,0x10};
+    memcpy(p+16,bssid,6); memcpy(p+24,sig,6);
+    p[40] = 4; p[41] = 27;
+    m.bytes.insert(m.bytes.end(),{17,24,0,255,22,35});
+    m.bytes.resize(97); m.bytes[93] = 0xfa; m.bytes[94] = 0xff;
+    m.bytes[82] = 4; m.bytes[83] = 0x20;
+    mwx_awdl_observe_he(&sc,&m,149); assert(!sc.sc_awdl_peer_task);
+    m.bytes[10] ^= 4;
+    mwx_awdl_observe_he(&sc,&m,157); assert(!sc.sc_awdl_peer_task);
+    m.bytes[10] ^= 4;
+    mwx_awdl_observe_he(&sc,&m,157); assert(sc.sc_awdl_peer_task == 1 && he.seen(slot.mac,157));
+    mwx_awdl_peer_task(&sc);
+    assert(sent == 7 && he.active && he.fixedMcs == 11 && slot.active && slot.ba.active());
+    mwx_awdl_observe_he(&sc,&m,157); assert(sc.sc_awdl_peer_task == 1);
+}
+
+static void testBssHeTimeout() {
+    for (unsigned failure : {1u,3u,4u}) {
+        Loop loop; InterruptHandle ih{&loop}; Controller ctl;
+        mwx_softc sc{}; sc.sc_ih = &ih; sc.sc_awdl_controller = &ctl;
+        auto &he = sc.sc_awdl_he;
+        sc.sc_ic.ic_caps = IEEE80211_C_HE; he.configure(true,true);
+        sent = rejectAt = 0; now = 100; failAt = failure;
+        mwx_awdl_peer_task(&sc);
+        assert(sent == failure && !resets && ctl.count == 1 && he.enabled && !he.ready);
+        sc.sc_awdl_peer_requested_channel = 157;
+        mwx_awdl_peer_task(&sc); assert(sent == failure);
+        now += awdlPeerRetryUS;
+        mwx_awdl_peer_task(&sc);
+        assert(sc.sc_awdl_peer.active && !he.ready && !he.active && !he.fallbackChannel && !resets);
+    }
+}
+
 int main() {
+    testBssHeTimeout();
+    testHeTransactions();
+    testLateHeAdvertisement();
     Loop loop; InterruptHandle ih{&loop};
     const char *steps[] = {"bss-add", "bss-rlm", "sta-create", "sta-associate"};
     for (unsigned fail = 1; fail <= 4; ++fail) {

@@ -19,6 +19,7 @@ enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, Gro
 struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf;};
 struct mwx_softc {
  int sc_txq;
+ struct { uint8_t fixedMcs; } sc_awdl_he;
  void *sc_awdl_controller;
  struct { unsigned num_streams; } sc_capa;
  struct { bool active; uint64_t lastDataAckUS; uint8_t mac[6]; } sc_awdl_peer;
@@ -44,7 +45,7 @@ unsigned releases;
 unsigned awdlWakes;
 void mtkAwdlTxCompleted(void *) { ++awdlWakes; }
 unsigned rate_acks = 0, rate_fails = 0;
-void mwx_awdl_rate_feedback(mwx_softc*, bool failed, bool) { if (failed) ++rate_fails; else ++rate_acks; }
+void mwx_awdl_rate_feedback(mwx_softc*, bool failed, bool, uint8_t) { if (failed) ++rate_fails; else ++rate_acks; }
 uint64_t mach_absolute_time() { return 2000000; }
 void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
 void mwx_txwi_put(mwx_softc*,mwx_txwi*mt){assert(mt->mt_busy);mt->mt_busy=0;if(mt->mt_mbuf){m_freem(mt->mt_mbuf);mt->mt_mbuf=nullptr;}releases++;}
