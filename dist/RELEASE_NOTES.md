@@ -1,3 +1,44 @@
+## AirportMtkWlan v2.3.5-awdl-beta1 (All 3 Beta: Wi-Fi + Bluetooth + AWDL)
+
+### Overview
+**`v2.3.5-awdl-beta1`** is the unified **All 3 Beta** release bundling:
+- **`AirportMtkWlan.kext` v2.3.5** (Wi-Fi 6 + AWDL/AirDrop Beta for macOS 26 Tahoe & macOS 15.2+ Sequoia, plus `SimpleMtkWlan.kext`)
+- **`AirportMtkBtFw.kext` & `AirportMtkBtPatcher.kext` v2.3.5** (unified MediaTek MT7921/MT7922 Bluetooth firmware & Tahoe `SRS_7922` Continuity BLE patcher)
+- **Updated Graphical OpenCore Installer v2.3.5** (`AirportMtkWlan-AWDL-Beta-Installer-v2.3.5.zip`)
+
+> [!IMPORTANT]
+> If you only want stable daily Wi-Fi without experimental AWDL or Bluetooth changes, install **`v2.3.4` (Wi-Fi Only Stable)** instead.
+
+### What's New in v2.3.5-awdl-beta1
+1. **AWDL Phase 2 Throughput, HE Fallback & Stability (macOS Tahoe)**:
+   - Unlocks **VHT 80 MHz 2SS** hardware A-MPDU on `WCID 14` (`IEEE80211_HTCAP_SMPS_DIS`, RX STBC stripped, hardware TX/RX Block Ack).
+   - Adds single-channel **Wi-Fi 6 HE** negotiation with automatic per-peer VHT fallback (`amtk_awdl_he=1`).
+   - Fixes `getVHT_CAPABILITY()` 14-byte IEEE 802.11 VHT Capabilities IE output for `IO80211AWDLPeerManager` (`TLV 17`), adds zero-CRC fast RX parsing before software FCS fallback, throttles telemetry property writes, and adds reboot-free `MtkAwdlTune` runtime tuning.
+2. **Bundled Unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher` v2.3.5)**:
+   - Replaces legacy `SimpleMtkBt*` and conflicting third-party BT patchers; enables native Tahoe `SRS_7922` (`0x13D3:0x3568`) Continuity multi-set BLE advertising for AirDrop across MT7921 and MT7922 adapters.
+3. **All v2.3.4 Wi-Fi Performance & State Fixes Included**:
+   - Raw contiguous cacheable RX ring, cacheable TX/RX descriptor rings, TX/RX WTBL BA + open-network TX A-MPDU fixes, per-TID RX A-MSDU reassembly, and clean firmware peer removal on `AUTH`/`ASSOC -> SCAN` transitions.
+
+---
+
+## AirportMtkWlan v2.3.4 (Wi-Fi Only Stable)
+
+### Overview
+**`v2.3.4`** is the recommended daily-driver **Wi-Fi Only** release for **macOS 26 Tahoe**, **macOS 15.2+ Sequoia**, and legacy **SimpleMtkWlan** setups (`WIFI_ONLY=1`, AWDL disabled, Bluetooth untouched).
+
+### What's New in v2.3.4
+1. **Wi-Fi Throughput & Hardware Aggregation Fixes (`hal_mwx`, `net80211`)**:
+   - **Downlink RX WTBL BA**: Programs firmware WTBL Block Ack records for RX BA sessions as well as TX (`mwx_mcu_sta_ba`), resolving throughput ceilings under heavy download traffic.
+   - **Open Network TX A-MPDU**: Allows TX Block Ack session negotiation on open networks (`ieee80211_can_use_ampdu`).
+   - **Raw Contiguous Cacheable RX Ring & Cacheable Descriptors**: Uses contiguous cacheable `x86_64` ring memory, descriptor-done checks, TX reserve, and per-TID RX A-MSDU reassembly (`mwx_amsdu_add`).
+2. **State Machine & Rate Diagnostics (`MtkMwx.cpp`)**:
+   - Removes active firmware STA peer records when leaving `IEEE80211_S_AUTH` / `IEEE80211_S_ASSOC` down to `SCAN` or `INIT`, preventing stale peer state during scans.
+   - Prints HE MCS 10/11 counts cleanly in `rxrate` debug telemetry.
+3. **Graphical Installer Fixes (`AirportMtkWlan Installer.app`)**:
+   - Uses native `CoreWLAN` telemetry on macOS Tahoe (replacing removed `/System/.../airport`), auto-mounts unmounted EFI partitions (no hardcoded `disk0s1`), and fixes numeric release version checks.
+
+---
+
 ## AirportMtkWlan v2.2.3
 
 ### Overview

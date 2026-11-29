@@ -214,7 +214,6 @@ IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *, void *a0, void *a1
         case 4:
             self->finishWCLScan(kIOReturnAborted);
             return kIOReturnSuccess;
-        case 16: return self->beginWCLReassoc(a2);
     }
     return kIOReturnUnsupported;
 }
@@ -248,23 +247,15 @@ IOReturn AirportItlwmSkywalkInterface::setWCL_LEAVE_NETWORK(apple80211_leave_net
     return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(3));
 }
 
-IOReturn AirportItlwmSkywalkInterface::setWCL_REASSOC(apple80211_reassoc *request)
+IOReturn AirportItlwmSkywalkInterface::setWCL_REASSOC(apple80211_reassoc *)
 {
-    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(16), request);
-}
-
-IOReturn AirportItlwmSkywalkInterface::beginWCLReassoc(void *)
-{
-    ieee80211com *ic = fHalService->get80211Controller();
-    if (!ic || !(ic->ic_if.if_flags & IFF_RUNNING))
-        return kIOReturnNotReady;
-    if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bss != nullptr) {
-        XYLog("WCL executing same-SSID fast re-association to BSSID %s\n",
-              ether_sprintf(ic->ic_bss->ni_bssid));
-        IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_REASSOC_REQ, 0);
-        return kIOReturnSuccess;
-    }
-    return kIOReturnNotReady;
+    /*
+     * IO80211PeerMonitor::checkForDPS() fires WCL_REASSOC after idle intervals
+     * with successfulTx:0. Returning kIOReturnUnsupported (matching v2.1.6 and
+     * Sequoia) prevents unsolicited same-BSSID REASSOC_REQ frames from tearing
+     * down active RSN keys and AWDL sessions.
+     */
+    return kIOReturnUnsupported;
 }
 
 void AirportItlwmSkywalkInterface::replayWCLCachedScan(const AirportWCL::ScanRequest &scan)
@@ -346,7 +337,10 @@ IOReturn AirportItlwmSkywalkInterface::beginWCLScan(apple80211ScanRequest *reque
     memcpy(ic->ic_wcl_scan_channels, scan.channels, sizeof(scan.channels));
     scanSource->setTimeoutMS(20000);
     if (ic->ic_state == IEEE80211_S_RUN) {
+        ic->ic_wcl_scan_cache_ok =
+            !scan.ssidLength && !scan.targets.count && !RB_EMPTY(&ic->ic_tree);
         ieee80211_begin_cache_bgscan(&ic->ic_if);
+        ic->ic_wcl_scan_cache_ok = false;
         if (!(ic->ic_flags & IEEE80211_F_BGSCAN)) {
             ic->ic_wcl_scan_requested = false;
             if (!RB_EMPTY(&ic->ic_tree)) {

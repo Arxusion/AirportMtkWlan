@@ -293,6 +293,7 @@ grep -rq "nested-panic-sentinel" "$BUNDLE/09-crashes-panics/"
 grep -rq "kernelmanagerd" "$BUNDLE/09-crashes-panics/"
 ! grep -rqE "SN-PANIC-DUMP-999|SYSID-SECRET-999|MACH-SN-SECRET-888|DEVID-SECRET-777" "$BUNDLE"
 grep -q "pci14c3,7961" "$BUNDLE/02-hardware-pci-ioreg.txt"
+grep -q "class: MtkAWDLInterface" "$BUNDLE/02-hardware-pci-ioreg.txt"
 grep -q "<KEY_REDACTED>" "$BUNDLE/03-mtk-debug-log.txt"
 if grep -qE "IOPCIEjectable|DO_NOT_LEAK|CCLogStream|PadProp|Broken pipe|write error" "$BUNDLE/03-mtk-debug-log.txt"; then
     echo "FAIL: MtkDebugLog extraction leaked sibling ioreg nodes or pipe error"

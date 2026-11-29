@@ -24,13 +24,13 @@ if [ "$WIFI_ONLY" = "1" ]; then
 else
     SWIFT_FLAGS="$SWIFT_FLAGS -DMTK_AWDL_BETA"
     ZIP_NAME="AirportMtkWlan-AWDL-Beta-Installer-v${VERSION}.zip"
-    echo "Mode: AWDL Beta (Wi-Fi + Experimental AWDL)"
+    echo "Mode: AWDL Beta (Wi-Fi + Experimental AWDL + Bluetooth)"
 fi
 
 # 1. Compile Swift executable
 echo "[1/4] Compiling native Swift/SwiftUI application..."
 swiftc $SWIFT_FLAGS \
-    -framework SwiftUI -framework AppKit -framework Foundation \
+    -framework SwiftUI -framework AppKit -framework Foundation -framework CoreWLAN \
     "$HERE/Sources/main.swift" \
     "$HERE/Sources/EFIManager.swift" \
     "$HERE/Sources/InstallerApp.swift" \
@@ -63,6 +63,18 @@ echo "[3/4] Embedding release Wi-Fi drivers into application resources..."
 ditto "$REPO_ROOT/build/Release/tahoe/AirportMtkWlan.kext" "$APP_BUNDLE/Contents/Resources/kexts/tahoe/AirportMtkWlan.kext"
 ditto "$REPO_ROOT/build/Release/sequoia/AirportMtkWlan.kext" "$APP_BUNDLE/Contents/Resources/kexts/sequoia/AirportMtkWlan.kext"
 ditto "$REPO_ROOT/build/Release/SimpleMtkWlan.kext" "$APP_BUNDLE/Contents/Resources/kexts/SimpleMtkWlan.kext"
+
+if [ "$WIFI_ONLY" = "0" ]; then
+    echo "[3b/4] Embedding Bluetooth kexts into AWDL Beta application resources..."
+    mkdir -p "$APP_BUNDLE/Contents/Resources/kexts/bluetooth"
+    for bt_kext in AirportMtkBtFw.kext AirportMtkBtPatcher.kext; do
+        if [ ! -d "$REPO_ROOT/build/Release/$bt_kext" ]; then
+            echo "ERROR: Missing $REPO_ROOT/build/Release/$bt_kext (run ./bluetooth/build-bluetooth.sh first)" >&2
+            exit 1
+        fi
+        ditto "$REPO_ROOT/build/Release/$bt_kext" "$APP_BUNDLE/Contents/Resources/kexts/bluetooth/$bt_kext"
+    done
+fi
 
 # Sign
 codesign -s - --force --deep "$APP_BUNDLE" >/dev/null 2>&1 || true

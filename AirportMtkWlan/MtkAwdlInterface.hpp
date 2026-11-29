@@ -22,6 +22,9 @@ public:
     void observeAction(IO80211Controller *, mbuf_t, uint32_t channel, int32_t rssi);
     IOReturn enableIPv6(AirportItlwm *);
     void observeData(mbuf_t, uint32_t);
+    void scheduleDataPump();
+    void publishCompletions(AirportItlwm *);
+    bool didTerminate(IOService *, IOOptionBits, bool *) override;
     void stop(IOService *) override;
     void free() override;
     IOReturn setMacAddress(ether_addr &) override;
@@ -34,7 +37,7 @@ public:
     IOReturn getSTATE(apple80211_state_data *) override;
     IOReturn getAWDL_SYNC_PARAMS(apple80211_awdl_sync_params *) override;
     IOReturn getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *) override;
-    MTK_AWDL_DIAGNOSTIC(getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS, apple80211_awdl_extension_state_machine_parameter)
+    IOReturn getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211_awdl_extension_state_machine_parameter *) override;
     IOReturn getAWDL_ELECTION_ID(apple80211_awdl_election_id *) override;
     IOReturn getAWDL_ELECTION_METRIC(apple80211_awdl_election_metric *) override;
     IOReturn getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(apple80211_awdl_sync_channel_sequence *) override;
@@ -42,24 +45,24 @@ public:
     IOReturn getAWDL_MASTER_CHANNEL(apple80211_awdl_master_channel *) override;
     IOReturn getAWDL_SYNC_STATE(apple80211_awdl_sync_state *) override;
     IOReturn getAWDL_ELECTION_RSSI_THRESHOLDS(apple80211_awdl_election_rssi_thresholds *) override;
-    MTK_AWDL_DIAGNOSTIC(getAWDL_PRESENCE_MODE, apple80211_awdl_presence_mode)
-    MTK_AWDL_DIAGNOSTIC(getAWDL_ELECTION_PARAMS, apple80211_awdl_election_params)
+    IOReturn getAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *) override;
+    IOReturn getAWDL_ELECTION_PARAMS(apple80211_awdl_election_params *) override;
     MTK_AWDL_DIAGNOSTIC(getAWDL_DEVICE_CAPABILITIES, apple80211_awdl_device_capabilities)
     IOReturn getAWDL_SECONDARY_MASTER_CHANNEL(apple80211_awdl_secondary_master_channel *) override;
-    MTK_AWDL_DIAGNOSTIC(getAWDL_AF_TX_MODE, apple80211_awdl_af_tx_mode)
+    IOReturn getAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *) override;
     IOReturn getAWDL_MIN_RATE(apple80211_awdl_min_rate *) override;
     MTK_AWDL_DIAGNOSTIC(getAWDL_ENCRYPTION_TYPE, apple80211_encrypt)
     MTK_AWDL_DIAGNOSTIC(getAWDL_TXCAL_PERIOD, apple80211_awdl_txcal_period)
     MTK_AWDL_DIAGNOSTIC(getAWDL_DEV_STATS, apple80211_awdl_dev_stats)
     MTK_AWDL_DIAGNOSTIC(getAWDL_DFSP_CONFIG, apple80211_awdl_dfsp_config)
     MTK_AWDL_DIAGNOSTIC(getAWDL_CCA, apple80211_awdl_cca)
-    MTK_AWDL_DIAGNOSTIC(getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES, apple80211_awdl_cap)
+    IOReturn getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES(apple80211_awdl_cap *) override;
     MTK_AWDL_DIAGNOSTIC(getLLW_PARAMS, apple80211_llw_params)
     MTK_AWDL_DIAGNOSTIC(setSSID, apple80211_ssid_data)
     MTK_AWDL_DIAGNOSTIC(setCHANNEL, apple80211_channel_data)
     IOReturn setAWDL_SYNC_PARAMS(apple80211_awdl_sync_params *) override;
     IOReturn setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *) override;
-    MTK_AWDL_DIAGNOSTIC(setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS, apple80211_awdl_extension_state_machine_parameter)
+    IOReturn setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211_awdl_extension_state_machine_parameter *) override;
     IOReturn setAWDL_ELECTION_ID(apple80211_awdl_election_id *) override;
     IOReturn setAWDL_BSSID(apple80211_awdl_bssid *) override;
     IOReturn setAWDL_ELECTION_METRIC(apple80211_awdl_election_metric *) override;
@@ -67,14 +70,14 @@ public:
     IOReturn setAWDL_MASTER_CHANNEL(apple80211_awdl_master_channel *) override;
     IOReturn setAWDL_SYNC_STATE(apple80211_awdl_sync_state *) override;
     IOReturn setAWDL_ELECTION_RSSI_THRESHOLDS(apple80211_awdl_election_rssi_thresholds *) override;
-    MTK_AWDL_DIAGNOSTIC(setAWDL_PRESENCE_MODE, apple80211_awdl_presence_mode)
-    MTK_AWDL_DIAGNOSTIC(setPEER_CACHE_CONTROL, apple80211_peer_cache_control)
+    IOReturn setAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *) override;
+    IOReturn setPEER_CACHE_CONTROL(apple80211_peer_cache_control *) override;
     MTK_AWDL_DIAGNOSTIC(setAWDL_OOB_REQUEST, apple80211_awdl_oob_request)
     IOReturn setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_frame_template *) override;
-    MTK_AWDL_DIAGNOSTIC(setAWDL_ELECTION_PARAMS, apple80211_awdl_election_params)
-    MTK_AWDL_DIAGNOSTIC(setAWDL_PEER_TRAFFIC_REGISTRATION, apple80211_awdl_peer_traffic_registration)
+    IOReturn setAWDL_ELECTION_PARAMS(apple80211_awdl_election_params *) override;
+    IOReturn setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_peer_traffic_registration *) override;
     IOReturn setAWDL_SECONDARY_MASTER_CHANNEL(apple80211_awdl_secondary_master_channel *) override;
-    MTK_AWDL_DIAGNOSTIC(setAWDL_AF_TX_MODE, apple80211_awdl_af_tx_mode)
+    IOReturn setAWDL_AF_TX_MODE(apple80211_awdl_af_tx_mode *) override;
     IOReturn setAWDL_MIN_RATE(apple80211_awdl_min_rate *) override;
     MTK_AWDL_DIAGNOSTIC(setAWDL_ENCRYPTION_KEYS, apple80211_key)
     MTK_AWDL_DIAGNOSTIC(setAWDL_ENCRYPTION_TYPE, apple80211_encrypt)
@@ -87,7 +90,7 @@ public:
     MTK_AWDL_DIAGNOSTIC(setAWDL_OOB_SEC_PAYLOAD_REQUEST, apple80211_awdl_af_sec_payload_request)
     MTK_AWDL_DIAGNOSTIC(setLLW_PARAMS, apple80211_llw_params)
     MTK_AWDL_DIAGNOSTIC(setTX_RATE, apple80211_tx_rate)
-    MTK_AWDL_DIAGNOSTIC(setP2P_COEX_PROTECTION, apple80211_p2p_coex_protection)
+    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *) override;
     MTK_AWDL_DIAGNOSTIC(setPSF_DWELL, apple80211_awdl_psf_dwell_params)
     MTK_AWDL_DIAGNOSTIC(setAWDL_CONFIG, apple80211_awdl_config_request)
     MTK_AWDL_DIAGNOSTIC(setAWDL_RTG_PEER_STATS_CONFIG, apple80211_rtg_peer_stats_cfg)
@@ -107,28 +110,55 @@ private:
     }
 
     IOReturn submitAction(IO80211Controller *, mbuf_t, uint32_t channel, int32_t rssi);
+    IOReturn submitNativeAction(IO80211Controller *, const uint8_t *, size_t, uint32_t channel, int32_t rssi);
+    void serviceNativeKeepalives(AirportItlwm *, uint64_t now, const MtkAwdl::UnicastAcks &);
+    static void dispatchAwWindow(OSObject *, IOTimerEventSource *);
+    void postAwEnd();
+    IOTimerEventSource *awWindowTimer = nullptr;
+    IOService *endProvider = nullptr;
+    IOOptionBits endOptions = 0;
+    bool windowStopping = false;
+    uint32_t syncDisableGeneration = 0, observedDisableGeneration = 0;
+    uint32_t awStartPosted = 0, awEndPosted = 0;
+    uint64_t openAwEndUS = 0, lastAwStartUS = 0, lastAwPostUS = 0;
+    uint64_t infraElapsedUS = 0, lastWindowSampleUS = 0;
     static void announcementTimerFired(OSObject *, IOTimerEventSource *);
-    void sendAnnouncement(AirportItlwm *, uint64_t now);
+    void sendAnnouncement(AirportItlwm *, uint64_t now, bool master);
     void refreshChannel(AirportItlwm *);
     uint8_t infraChannel = 0;
     uint8_t activeChannel = 0;
-    void observePeerTiming(const uint8_t *, size_t, uint32_t, uint64_t rxUS);
+    void observePeerTiming(const uint8_t *, size_t, uint32_t, int32_t rssi, uint64_t rxUS);
     void syncHardwareMac(AirportItlwm *);
     void syncIPv6State(AirportItlwm *);
     void syncNeighbors(uint64_t nowUS);
     void serviceData(AirportItlwm *, uint64_t now);
     void drainDataCompletions();
+    void resumeTxQueueIfNeeded();
+    static void dataPumpFired(OSObject *, IOTimerEventSource *);
     static uint64_t clockUS();
-    enum { dataCapacity = 128 };
+    enum { dataDoneCapacity = 128, dataCapacity = 256 };
     struct DataFrame { uint16_t length; uint8_t bytes[MtkAwdl::ethernetMax]; };
     DataFrame *dataFrames = nullptr;
-    IOSkywalkPacket *dataDone[dataCapacity] = {};
+    IOSkywalkPacket *dataDone[dataDoneCapacity] = {};
+    static constexpr uint64_t kDataResumeLateUS = 4000;
+    ItlAWDL::PeerPauseState dataPause = {};
+    ItlAWDL::PeerDataProbe dataProbe;
+    MtkAwdl::RecentDataPeers dataActivity;
     MtkAwdlNeighborManager neighbors;
     uint64_t nextNdpSyncUS = 0;
     unsigned dataDoneCount = 0;
+    unsigned dataCompletingCount = 0;
     unsigned dataHead = 0;
     unsigned dataQueued = 0;
     bool ipv6Enabled = false;
+    MtkAwdl::DataLinkGrace dataLinkGrace;
+    uint32_t dataLinkDowns = 0;
+    IOTimerEventSource *dataPump = nullptr;
+    bool dataPumpPending = false;
+    bool txQueueBackpressured = false;
+    uint32_t txQueueStalls = 0;
+    uint32_t txQueueWakeups = 0;
+    uint32_t dataEct1Cleared = 0;
     uint64_t appliedHardwareMac = 0;
     bool hardwareMacActive = false;
     uint32_t dataOffered = 0;
@@ -148,23 +178,36 @@ private:
         uint32_t schedules = 0;
         uint64_t lastFrameUS = 0;
         uint64_t lastScheduleUS = 0;
+        uint64_t lastActionRxUS = 0;
+        uint64_t lastDataRxUS = 0;
+        uint64_t lastKeepaliveUS = 0;
+        size_t lastActionLength = 0;
+        int32_t lastActionRssi = 0;
+        uint16_t keepaliveSeq = 0;
+        uint8_t lastAction[MtkAwdl::nativeKeepaliveActionMax] = {};
         ItlAWDL::PeerSyncInfo sync = {};
+        MtkAwdl::PeerElection election;
         MtkAwdl::ArpaName arpa = MtkAwdl::ArpaName::Absent;
     };
-    static constexpr unsigned peerObservationLimit = 8;
+    static constexpr unsigned peerObservationLimit = MtkAwdl::awdlPeerObservationLimit;
     PeerObservation observedPeers[peerObservationLimit];
     uint64_t nextPeerReviewUS = 0;
     MtkAwdl::PeerIdentity testPeer;
     uint8_t timingPeer[6] = {};
-    PeerObservation &recordPeer(const uint8_t *, size_t, uint32_t, uint64_t, bool &);
+    PeerObservation &recordPeer(const uint8_t *, size_t, uint32_t, int32_t, uint64_t, bool &);
     void reviewPeers(uint64_t);
     void publishTimingPeer();
+    bool autoTimingAllowed() const;
+    const uint8_t *queuedUnicastPeer() const;
+    void bindTimingPeer(const uint8_t *mac, uint64_t now);
+    uint64_t timingPeerBoundUS = 0;
     uint32_t targetFrames = 0;
     uint32_t targetSchedules = 0;
     enum class WindowState { NoSchedule, Stale, NoSlots, OffsetUnknown,
                              Collecting, LowAgreement, Waiting, Eligible };
     ItlAWDL::PeerWindowEvidence windowEvidence;
     uint32_t scheduleEpochs = 0;
+    uint32_t sequencesPreserved = 0;
     uint32_t scheduleGaps = 0;
     uint32_t phaseReanchors = 0;
     uint32_t windowDeferred = 0;
@@ -177,8 +220,8 @@ private:
     void noteSchedule(const ItlAWDL::PeerSyncInfo &, uint64_t);
     uint32_t verifiedAnnouncementsQueued = 0;
     uint32_t peerFirmwareBaseline = 0;
-    uint64_t nextAnnouncement = 0;
-    bool nextIsMI = false;
+    MtkAwdl::AnnouncementSchedule announcements;
+    uint32_t psfSent = 0, miSent = 0;
     void releaseNetwork();
     IOTimerEventSource *announcementTimer = nullptr;
     uint16_t announcementSequence = 0;
@@ -194,9 +237,13 @@ private:
     uint8_t masterIndication[MtkAwdl::masterIndicationMax] = {};
     uint8_t masterIndicationSnapshot[MtkAwdl::masterIndicationMax] = {};
     MtkAwdl::AnnouncementCompletions lastCompletions;
-    void publishCompletions(AirportItlwm *);
-    uint8_t announcementTLVs[MtkAwdl::announcementTemplateMax + 44] = {};
+    uint64_t announcementEpochUS = 0;
+    MtkAwdl::AdvertisedElection lastAdvertisedElection;
+    bool advertisedElectionPublished = false;
+    uint8_t announcementTLVs[MtkAwdl::announcementTemplateMax + 44 + 3 +
+        MtkAwdl::electionV2Length + 3 + MtkAwdl::syncTreeCapacity * 6] = {};
     uint8_t announcementFrame[2048] = {};
+    uint32_t nativeKeepalives = 0;
     unsigned rxActionCandidates = 0;
     unsigned rxActionSubmitted = 0;
     unsigned rxActionRejected = 0;
