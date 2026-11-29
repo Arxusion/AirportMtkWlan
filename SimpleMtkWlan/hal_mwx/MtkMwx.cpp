@@ -574,7 +574,7 @@ struct mwx_softc {
 	struct task sc_awdl_peer_task;
 	struct task sc_awdl_ba_task;
 	bool sc_awdl_ba_enabled;
-	bool sc_awdl_rx_ba_enabled, sc_awdl_fixed_ba;
+	bool sc_awdl_rx_ba_enabled, sc_awdl_fixed_ba, sc_awdl_tx_amsdu;
 	MwxAwdlPeer::WtblProfile sc_awdl_wtbl_profile;
 	MwxAwdlPeer::StationConfig sc_awdl_station_config;
 	MwxAwdlPeer::HeLink sc_awdl_he;
@@ -1357,6 +1357,10 @@ mwx_init_hw(struct ifnet *ifp)
 		int awdlBw = 80;
 		PE_parse_boot_argn("amtk_awdl_bw", &awdlBw, sizeof(awdlBw));
 		sc->sc_awdl_max_bw = MwxAwdlPeer::sanitizeMaxBw(awdlBw);
+		int awdlAmsdu = 1;
+		PE_parse_boot_argn("amtk_awdl_amsdu", &awdlAmsdu, sizeof(awdlAmsdu));
+		sc->sc_awdl_tx_amsdu = awdlAmsdu != 0;
+		sc->sc_awdl_station_config.txAmsdu = sc->sc_awdl_tx_amsdu;
 	}
 	sc->sc_awdl_radio_width = {};
 	sc->sc_awdl_radio_primary = 0;
@@ -2638,6 +2642,8 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 				mt->mt_awdl_aggregate = true;
 				++peer.ba.inFlight;
 				++sc->sc_awdl_completions.peerTxSampleRequests;
+				if (sc->sc_awdl_tx_amsdu && peer.ba.amsdu)
+					txp->txwi[7] |= htole32(MT_TXD7_HW_AMSDU);
 				if ((++sc->sc_awdl_txs_sampling & 15) == 1) {
 					txp->txwi[5] &= ~htole32(MT_TXD5_PID);
 					txp->txwi[5] |= htole32(MT_TXD5_TX_STATUS_HOST | MtkAwdl::awdlTxStatusPid);
@@ -11334,7 +11340,7 @@ struct MwxAwdlPeerFirmware {
 		if (!mwx_awdl_peer_radio_ready(sc))
 			return EIO;
 		auto wtbl = MwxAwdlPeer::makeWtblBa(ba.ssn, ba.window, enable);
-		auto sta = MwxAwdlPeer::makeStaBa(ba.ssn, ba.window, enable);
+		auto sta = MwxAwdlPeer::makeStaBa(ba.ssn, ba.window, enable, 0, false, ba.amsdu);
 		const auto wtblError = mwx_awdl_send_command(sc, MCU_UNI_CMD_STA_REC_UPDATE,
 		    &wtbl, sizeof(wtbl),
 		    enable ? "tx-ba-wtbl-add" : "tx-ba-wtbl-remove");
@@ -12048,7 +12054,7 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 		task_add(sc->sc_nswq, &sc->sc_awdl_ba_task);
 	} else if (hasResponse && ba.requested() && !ba.accepted() && response.token == ba.token &&
 	    !(response.parameters & MtkAwdl::baTidMask)) {
-		if (ba.accept(response, now)) {
+		if (ba.accept(response, now, sc->sc_awdl_tx_amsdu)) {
 			++counts.peerBaRespOk;
 			task_add(sc->sc_nswq, &sc->sc_awdl_ba_task);
 		} else if (response.status) {
@@ -12126,7 +12132,7 @@ mwx_awdl_ba_hold_data(struct mwx_softc *sc, struct ieee80211_node *node, bool el
 		if (now < ba.prepareUntilUS)
 			return true;
 		ba.prepareUntilUS = 0;
-		ba.nextRequestUS = now + MwxAwdlPeer::TxBa::retryUS;
+		ba.nextRequestUS = now + MwxAwdlPeer::TxBa::prepareRetryUS;
 		return false;
 	}
 
@@ -12134,7 +12140,7 @@ mwx_awdl_ba_hold_data(struct mwx_softc *sc, struct ieee80211_node *node, bool el
 		++sc->sc_awdl_ba_token;
 	ba.request(sc->sc_awdl_ba_token, now);
 	uint8_t frame[MtkAwdl::baRequestLength];
-	MtkAwdl::buildBaRequest(frame, sc->sc_awdl_mac, peer.mac, ba.token, ba.ssn);
+	MtkAwdl::buildBaRequest(frame, sc->sc_awdl_mac, peer.mac, ba.token, ba.ssn, sc->sc_awdl_tx_amsdu);
 	const int error = mwx_awdl_ba_send(sc, node, frame, sizeof(frame));
 	if (error) {
 		mwx_awdl_ba_error(sc, uint32_t(error), false, true);
@@ -12360,6 +12366,8 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	counts.peerWcidErrors = com->sc_awdl_peer_errors;
 	counts.peerWcidLastError = com->sc_awdl_peer_last_failure.code;
 	counts.peerWcidFailStep = uint8_t(com->sc_awdl_peer_last_failure.step);
+	counts.peerTxAmsdu = com->sc_awdl_tx_amsdu;
+	counts.peerBaAmsdu = counts.peerWcidActive && com->sc_awdl_peer.ba.active() && com->sc_awdl_peer.ba.amsdu;
 	return true;
 }
 
@@ -12446,7 +12454,7 @@ IOReturn MtkMwx::tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &req)
 	if (!sc || !loop || !loop->inGate() || sc->sc_detaching || sc->sc_resetting || sc->sc_suspended)
 		return kIOReturnNotReady;
 
-	const bool hasConfigChange = req.setHe || req.setFixedBa || req.setMaxBw || req.setCapMask ||
+	const bool hasConfigChange = req.setHe || req.setTxAmsdu || req.setFixedBa || req.setMaxBw || req.setCapMask ||
 	    req.setMatchingSco || req.setTwoStage || req.setBssConnected ||
 	    req.setApRole || req.setRaFixed;
 
@@ -12496,6 +12504,10 @@ IOReturn MtkMwx::tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &req)
 
 	if (req.setHe)
 		sc->sc_awdl_he.configure(req.he, sc->sc_ic.ic_caps & IEEE80211_C_HE);
+	if (req.setTxAmsdu) {
+		sc->sc_awdl_tx_amsdu = req.txAmsdu;
+		sc->sc_awdl_station_config.txAmsdu = req.txAmsdu;
+	}
 	if (req.setFixedBa)
 		sc->sc_awdl_fixed_ba = req.fixedBa;
 	if (req.setMaxBw)

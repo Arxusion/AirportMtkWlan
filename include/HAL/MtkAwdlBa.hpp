@@ -10,6 +10,7 @@ enum class PeerBaState : uint8_t { Idle, Requested, Active, Failed, Disabled };
 constexpr uint8_t baCategory = 3;
 constexpr uint8_t baRequest = 0, baResponse = 1, baDelba = 2;
 constexpr uint16_t baWindow = 64;
+constexpr uint16_t baAmsdu = 1u << 0;
 constexpr uint16_t baImmediate = 1u << 1;
 constexpr uint16_t baWindowMask = 0xffc0;
 constexpr uint16_t baTidMask = 0x003c;
@@ -29,10 +30,11 @@ inline void buildBaHeader(uint8_t *frame, size_t length, const uint8_t *source,
 }
 
 inline void buildBaRequest(uint8_t (&frame)[baRequestLength], const uint8_t *source,
-                           const uint8_t *peer, uint8_t token, uint16_t ssn) {
+                           const uint8_t *peer, uint8_t token, uint16_t ssn,
+                           bool amsdu = false) {
     buildBaHeader(frame, sizeof(frame), source, peer, baRequest);
     frame[26] = token;
-    ItlAWDL::write16(frame + 27, (baWindow << 6) | baImmediate);
+    ItlAWDL::write16(frame + 27, (baWindow << 6) | baImmediate | (amsdu ? baAmsdu : 0));
     ItlAWDL::write16(frame + 31, (ssn & 0xfff) << 4);
 }
 
@@ -203,6 +205,10 @@ struct BaResponse {
 
     uint16_t window() const {
         return (parameters & baWindowMask) >> 6;
+    }
+
+    bool amsdu() const {
+        return bool(parameters & baAmsdu);
     }
 
     bool compatible() const {

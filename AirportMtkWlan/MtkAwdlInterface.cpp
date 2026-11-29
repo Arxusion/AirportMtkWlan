@@ -919,7 +919,7 @@ void MtkAWDLInterface::noteSchedule(const ItlAWDL::PeerSyncInfo &sync, uint64_t 
     } else if (hadAnchor && into >= ItlAWDL::kPeerEdgeUS && peerSchedule.eawUS - into >= ItlAWDL::kPeerEdgeUS) {
         const bool wasKnown = peerSchedule.known();
         const auto oldOffset = peerSchedule.entryOffset();
-        const bool previousMatch = wasKnown && peerSchedule.presentInEntry(prior);
+        const bool previousMatch = wasKnown && !peerSchedule.awayForData(prior);
         peerSchedule.notePeerEntry(prior, into);
         if (wasKnown != peerSchedule.known() || oldOffset != peerSchedule.entryOffset())
             windowEvidence = {};
@@ -1429,6 +1429,8 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     static const char *const baStates[] = {"idle", "requested", "active", "failed", "disabled"};
     setProperty("MtkAwdlPeerBaState", baStates[unsigned(counts.peerBaState)]);
     setProperty("MtkAwdlPeerBaWinSize", counts.peerBaWinSize, 32);
+    setProperty("MtkAwdlPeerTxAmsdu", counts.peerTxAmsdu);
+    setProperty("MtkAwdlPeerBaAmsdu", counts.peerBaAmsdu);
     setProperty("MtkAwdlPeerBaReqSent", counts.peerBaReqSent, 32);
     setProperty("MtkAwdlPeerBaReqAcked", counts.peerBaReqAcked, 32);
     setProperty("MtkAwdlPeerBaReqFailed", counts.peerBaReqFailed, 32);
@@ -1653,6 +1655,13 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
         self->dataOffered += accepted;
         if (self->dataOffered <= 4 || (self->dataOffered / 512 != (self->dataOffered - accepted) / 512))
             self->setProperty("MtkAwdlIPv6SkywalkAccepted", self->dataOffered, 32);
+        if (!self->dataPumping && self->activeChannel && self->dataQueued && !self->dataPause.paused) {
+            if (auto *controller = OSDynamicCast(AirportItlwm, self->getProvider())) {
+                self->dataPumping = true;
+                self->serviceData(controller, clockUS());
+                self->dataPumping = false;
+            }
+        }
         self->scheduleDataPump();
     }
     if (accepted < count) {
@@ -1765,10 +1774,11 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     const bool wideBa = counts.peerBaState == MtkAwdl::PeerBaState::Active &&
         (!counts.peerFixedBa || rateIdx >= 7) && counts.peerBw > 20;
     const bool fast80Ba = wideBa && counts.peerBw == 80 && !counts.peerFixedBa;
-    const uint64_t estPktUS = fast80Ba ? 15ULL : wideBa ? (counts.peerBw == 80 ? 180ULL : 250ULL) : (rateIdx == 0) ? 2500ULL :
+    const bool amsdu80Ba = fast80Ba && counts.peerBaAmsdu;
+    const uint64_t estPktUS = amsdu80Ba ? 14ULL : fast80Ba ? 15ULL : wideBa ? (counts.peerBw == 80 ? 180ULL : 250ULL) : (rateIdx == 0) ? 2500ULL :
         (rateIdx <= 2) ? 1200ULL : (rateIdx <= 5) ? 600ULL : 350ULL;
     const uint32_t maxInFlight = (rateIdx >= 6) ? 16u : 8u;
-    const uint64_t baseEarlyUS = fast80Ba ? 1200ULL : 6000ULL;
+    const uint64_t baseEarlyUS = amsdu80Ba ? 1800ULL : fast80Ba ? 1200ULL : 6000ULL;
     const uint64_t resumeLateUS = fast80Ba ? 600ULL : kDataResumeLateUS;
 
     constexpr uint8_t zero[6] = {};
@@ -1802,7 +1812,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     const bool baWindow = MtkAwdl::baRequestWindow(peerPresent, now, dataProbe.lastRxUS);
     const uint64_t address = __atomic_load_n(&requestedMac, __ATOMIC_RELAXED);
     const bool probeCanRefill = haveCounts && dataProbe.canRefill(now);
-    const unsigned budget = fast80Ba ? 128u : 48u;
+    const unsigned budget = amsdu80Ba ? 256u : fast80Ba ? 128u : 48u;
     unsigned processed = 0;
     MtkAwdl::DataTxBatch batch;
     while (dataQueued && processed++ < budget) {
@@ -1829,7 +1839,9 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             baEligible ? MtkAwdl::TxKind::DataBaEligible : MtkAwdl::TxKind::Data;
         const bool aggregate = qos && counts.peerBaState == MtkAwdl::PeerBaState::Active &&
             (!counts.peerFixedBa || rateIdx >= 6);
-        const auto maxAggregateInFlight = fast80Ba ?
+        const auto maxAggregateInFlight = amsdu80Ba ?
+            min(256u, unsigned(counts.peerBaWinSize) * 4u) :
+            fast80Ba ?
             min(128u, unsigned(counts.peerBaWinSize) * 2u) :
             min(32u, unsigned(counts.peerBaWinSize));
         const auto inFlightLimit = probing ? ItlAWDL::PeerDataProbe::maxInFlight :

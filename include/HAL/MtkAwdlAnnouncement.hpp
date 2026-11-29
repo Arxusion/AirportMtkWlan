@@ -220,10 +220,13 @@ struct AnnouncementCompletions {
     uint32_t peerWcidErrors = 0;
     uint32_t peerWcidLastError = 0;
     uint8_t peerWcidFailStep = 0;
+    bool peerTxAmsdu = false;
+    bool peerBaAmsdu = false;
 };
 
 struct PeerTuneRequest {
     bool setHe = false, he = false;
+    bool setTxAmsdu = false, txAmsdu = false;
     bool setFixedBa = false;
     bool fixedBa = false;
     bool setMaxBw = false;
