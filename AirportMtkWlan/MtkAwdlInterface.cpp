@@ -373,8 +373,33 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_fram
 {
     return configure(__func__, [&] {
         const IOReturn result = configuration.setFrameTemplate(data);
-        if (result == kIOReturnSuccess)
-            setProperty("MtkAwdlTemplateBytes", configuration.frameTemplateLength(), 32);
+        if (result == kIOReturnSuccess) {
+            const uint32_t tplLen = configuration.frameTemplateLength();
+            setProperty("MtkAwdlTemplateBytes", tplLen, 32);
+            const uint8_t *tpl = configuration.frameTemplate();
+            char tlvs[192] = {};
+            char tlv17[224] = {};
+            int pos = 0;
+            for (size_t off = 0; tpl && off + 3 <= tplLen;) {
+                const uint8_t t = tpl[off];
+                const size_t sz = ItlAWDL::read16(tpl + off + 1);
+                if (sz > tplLen - off - 3)
+                    break;
+                if (pos >= 0 && size_t(pos) + 10 < sizeof(tlvs))
+                    pos += snprintf(tlvs + pos, sizeof(tlvs) - size_t(pos), "%s%u:%zu",
+                        off == 0 ? "" : ",", unsigned(t), sz);
+                if (t == 17 && tlv17[0] == '\0') {
+                    int hp = snprintf(tlv17, sizeof(tlv17), "len=%zu hex=", sz);
+                    const size_t dump = sz < 64 ? sz : 64;
+                    for (size_t k = 0; k < dump && hp > 0 && size_t(hp) + 3 < sizeof(tlv17); ++k)
+                        hp += snprintf(tlv17 + hp, sizeof(tlv17) - size_t(hp), "%02x", tpl[off + 3 + k]);
+                }
+                off += 3 + sz;
+            }
+            setProperty("MtkAwdlTemplateTlvs", tlvs);
+            if (tlv17[0] != '\0')
+                setProperty("MtkAwdlTemplateTlv17", tlv17);
+        }
         return result;
     });
 }
@@ -1586,7 +1611,7 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
     }
     if (accepted) {
         self->dataOffered += accepted;
-        if (self->dataOffered <= 4 || (self->dataOffered / 8 != (self->dataOffered - accepted) / 8))
+        if (self->dataOffered <= 4 || (self->dataOffered / 512 != (self->dataOffered - accepted) / 512))
             self->setProperty("MtkAwdlIPv6SkywalkAccepted", self->dataOffered, 32);
         self->scheduleDataPump();
     }
@@ -1773,7 +1798,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             ++dataTxQueued;
             ++inFlight;
             dataAckQueued += !group;
-            if (dataTxQueued <= 8 || !(dataTxQueued % 8)) {
+            if (dataTxQueued <= 8 || !(dataTxQueued % 512)) {
                 setProperty("MtkAwdlIPv6RadioQueued", dataTxQueued, 32);
                 setProperty("MtkAwdlIPv6UnicastQueued", dataAckQueued, 32);
             }
@@ -1813,7 +1838,7 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel)
         ++dataRxMulticast;
     else
         ++dataRxUnicast;
-    if (seen <= 8 || !(seen % 16)) {
+    if (seen <= 8 || !(seen % 512)) {
         setProperty("MtkAwdlIPv6RadioRx", seen, 32);
         setProperty("MtkAwdlRxDataUnicast", dataRxUnicast, 32);
         setProperty("MtkAwdlRxDataMulticast", dataRxMulticast, 32);
@@ -1821,11 +1846,14 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel)
     if (!ipv6Enabled || !activeChannel || channel != activeChannel)
         return;
 
-    const bool fcs = MtkAwdl::hasFcs(frame, length);
+    // MT7922 strips FCS in hardware; avoid running bit-by-bit CRC-32 on every RX data packet.
     ItlAWDL::DataFrameView view;
-    if (ItlAWDL::parseDataFrame(frame, length, fcs, &view) != ItlAWDL::ParseResult::Valid ||
+    auto parseRes = ItlAWDL::parseDataFrame(frame, length, false, &view);
+    if (parseRes != ItlAWDL::ParseResult::Valid && MtkAwdl::hasFcs(frame, length))
+        parseRes = ItlAWDL::parseDataFrame(frame, length, true, &view);
+    if (parseRes != ItlAWDL::ParseResult::Valid ||
         !MtkAwdl::localTraffic(view.ip.bytes, view.ip.length)) {
-        if (++dataRxParseFail <= 8 || !(dataRxParseFail % 16))
+        if (++dataRxParseFail <= 8 || !(dataRxParseFail % 64))
             setProperty("MtkAwdlRxDataParseFail", dataRxParseFail, 32);
         return;
     }
@@ -1892,7 +1920,7 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel)
             ++dataRxDelivered;
             if (dataRxDelivered == 1)
                 IOLog("MTK AWDL: first IPv6 packet delivered to awdl0 (%u bytes)\n", wanted);
-            if (dataRxDelivered <= 8 || !(dataRxDelivered % 8))
+            if (dataRxDelivered <= 8 || !(dataRxDelivered % 512))
                 setProperty("MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
             return;
         }

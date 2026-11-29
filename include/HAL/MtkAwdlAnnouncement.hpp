@@ -266,6 +266,11 @@ struct WtblDiag {
     uint32_t patchOld = 0;
     uint32_t patchNew = 0;
     uint32_t diagGen = 0;
+    char heCounters[160] = {};
+    char hePsf[192] = {};
+    char heMif[192] = {};
+    char heTlv17[224] = {};
+    char heExt35[160] = {};
 };
 
 constexpr uint32_t electionMetric = 60;

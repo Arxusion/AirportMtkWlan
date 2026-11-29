@@ -440,7 +440,7 @@ static void testBandwidthAndSequence()
         const auto length = buildStationRequest(wire, firstMac, 157, true,
             StationUpdate::Associate, width, profile);
         assert(length == 92 && wire[2] == 6 && wire[88] == 2 && wire[89] == 0x12);
-        assert(wire[35] == (value ? 0x1b : 0) && wire[60] == (value ? 0x63 : 0) &&
+        assert(wire[35] == (value ? 0x1b : 0) && wire[60] == (value ? 0x6f : 0) &&
             wire[61] == 0);
         assert(wire[68] == (value ? 0x30 : 0x10) && wire[69] == 0 &&
             wire[70] == (value ? 0x80 : 0) && wire[71] == (value ? 3 : 0));
@@ -471,11 +471,11 @@ static void testBandwidthAndSequence()
     assert(wire[68] == 0x10 && wire[69] == 0 && wire[70] == 0 && wire[71] == 0);
     assert(wire[149] == 0 && wire[150] == 0 && wire[151] == 0 && wire[160] == 0);
 
-    // Bit 1: STA_REC_HT LDPC + 20/40 (0x0003 on 80 MHz, 0x0001 on 20 MHz).
+    // Bit 1: STA_REC_HT LDPC + SMPS disabled (0x000c, 2SS) + 20/40 (0x000f on 80 MHz, 0x000d on 20 MHz).
     assert(buildStationRequest(wire, firstMac, 157, true, StationUpdate::Create, width, StationConfig{capHtWideLdpc, false, false}) == 176);
-    assert(wire[35] == 0 && wire[60] == 0x03 && wire[61] == 0 && wire[68] == 0x10 && wire[71] == 0 && wire[149] == 0);
+    assert(wire[35] == 0 && wire[60] == 0x0f && wire[61] == 0 && wire[68] == 0x10 && wire[71] == 0 && wire[149] == 0);
     assert(buildStationRequest(wire, firstMac, 157, true, StationUpdate::Create, narrow20, StationConfig{capHtWideLdpc, false, false}) == 176);
-    assert(wire[60] == 0x01 && wire[61] == 0);
+    assert(wire[60] == 0x0d && wire[61] == 0);
 
     // Bit 2: STA_REC_HT SGI20/40 without RX STBC (0x0060 on 80 MHz, 0x0020 on 20 MHz).
     assert(buildStationRequest(wire, firstMac, 157, true, StationUpdate::Create, width, StationConfig{capHtSgiStbc, false, false}) == 176);

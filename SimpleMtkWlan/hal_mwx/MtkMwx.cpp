@@ -561,6 +561,15 @@ struct mwx_softc {
 	MwxAwdlPeer::WtblProfile sc_awdl_wtbl_profile;
 	MwxAwdlPeer::StationConfig sc_awdl_station_config;
 	MwxAwdlPeer::HeLink sc_awdl_he;
+	struct {
+		uint32_t total, chanMismatch, fragOrShort, peerFiltered, parseFail, noSync;
+		uint32_t tlv17Seen, tlv17BadIe, heFound;
+		uint16_t psfScore, mifScore, tlv17Score;
+		char psf[192];
+		char mif[192];
+		char tlv17[224];
+		char ext35[160];
+	} sc_awdl_he_diag;
 	uint32_t sc_awdl_tune_gen;
 	uint32_t sc_awdl_wtbl_diag_gen;
 	uint32_t sc_awdl_peer_wtbl_prera[16];
@@ -1015,6 +1024,7 @@ static bool mwx_awdl_retry_pending(struct mwx_softc *sc)
 static uint32_t	mwx_awdl_send_command(struct mwx_softc *, uint32_t, void *, size_t, const char *, bool *rejected = nullptr);
 static void	mwx_awdl_peer_task(void *);
 static void mwx_awdl_observe_he(struct mwx_softc *, struct mbuf *, uint8_t);
+static void mwx_awdl_diag_observe_action(struct mwx_softc *, struct mbuf *, uint8_t);
 static void	mwx_awdl_ba_task(void *);
 static void	mwx_awdl_ba_error(struct mwx_softc *, uint32_t, bool, bool = false);
 static bool	mwx_awdl_ba_rx(struct mwx_softc *, mbuf_t, uint8_t);
@@ -3043,6 +3053,7 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 				if (count <= 8 || (count && (count & (count - 1)) == 0))
 					MWX_DEV_LOG(sc, "AWDL diag: action RX count=%u subtype=%u channel=%u rssi=%d\n",
 					    count, action[6], rxi.rxi_chan, rxi.rxi_rssi);
+				mwx_awdl_diag_observe_action(sc, m, rxi.rxi_chan);
 				mwx_awdl_observe_he(sc, m, rxi.rxi_chan);
 				mtkAwdlObserveAction(sc->sc_awdl_controller, m, rxi.rxi_chan, rxi.rxi_rssi);
 			}
@@ -11008,6 +11019,130 @@ mwx_awdl_peer_error(struct mwx_softc *sc, MwxAwdlPeer::Failure failure)
 }
 
 static void
+mwx_awdl_diag_observe_action(struct mwx_softc *sc, struct mbuf *m, uint8_t ch)
+{
+	auto &d = sc->sc_awdl_he_diag;
+	++d.total;
+	if (!ch || ch != sc->sc_awdl_tx_channel) {
+		++d.chanMismatch;
+		return;
+	}
+	if (mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) < 40) {
+		++d.fragOrShort;
+		return;
+	}
+	const uint8_t *frame = mtod(m, const uint8_t *);
+	const size_t rawLen = mbuf_len(m);
+	const uint8_t *mac = frame + 10;
+	if (!MwxAwdlPeer::validPeerMac(mac) || !memcmp(mac, sc->sc_awdl_mac, 6))
+		return;
+	const auto &peer = sc->sc_awdl_peer;
+	const bool isActivePeer = peer.active && peer.channel == ch && !memcmp(mac, peer.mac, 6);
+	if (((peer.active || (sc->sc_awdl_peer_busy && peer.bssMayExist)) &&
+	     (peer.channel != ch || memcmp(mac, peer.mac, 6))) ||
+	    (sc->sc_awdl_peer_requested_channel && memcmp(mac, sc->sc_awdl_peer_requested, 6)))
+		++d.peerFiltered;
+	if (rawLen > MtkAwdl::maximumFrameLength)
+		return;
+	MwxAwdlPeer::HeCapabilities heTest{};
+	if (MwxAwdlPeer::readHeCapabilities(frame, rawLen, heTest))
+		++d.heFound;
+	size_t len = rawLen;
+	ItlAWDL::ActionFrame action{};
+	auto pr = ItlAWDL::parseAction(frame, len, &action);
+	if (pr != ItlAWDL::ParseResult::Valid) {
+		if (len >= 44 && MtkAwdl::hasFcs(frame, len))
+			len -= 4;
+		len = ItlAWDL::trimZeroPadding(frame, len);
+		pr = ItlAWDL::parseAction(frame, len, &action);
+	}
+	if (pr != ItlAWDL::ParseResult::Valid)
+		++d.parseFail;
+	else if (!action.hasSync)
+		++d.noSync;
+
+	const uint8_t ver = frame[29];
+	const uint8_t sub = frame[30];
+	bool hasTlv17 = false;
+	uint16_t tlvCount = 0;
+
+	// Walk TLVs cleanly, count TLV 17 / inner IE failures, and scan for Ext IE 255/35 anywhere.
+	for (size_t off = 40; off + 3 <= len;) {
+		const uint8_t t = frame[off];
+		const size_t sz = ItlAWDL::read16(frame + off + 1);
+		const uint8_t *p = frame + off + 3;
+		if (sz > len - off - 3)
+			break;
+		++tlvCount;
+		if (t == 17) {
+			hasTlv17 = true;
+			++d.tlv17Seen;
+			bool badIe = false;
+			for (size_t i = 0; i < sz;) {
+				if (sz - i < 2 || p[i + 1] > sz - i - 2) {
+					badIe = true;
+					break;
+				}
+				i += 2 + p[i + 1];
+			}
+			if (badIe)
+				++d.tlv17BadIe;
+			const uint16_t score = uint16_t((isActivePeer ? 0x8000u : 0u) | (sz > 0x7fffu ? 0x7fffu : sz));
+			if (score > d.tlv17Score) {
+				d.tlv17Score = score;
+				int pos = snprintf(d.tlv17, sizeof(d.tlv17),
+				    "sub=%u ch=%u mac=%02x:%02x:%02x:%02x:%02x:%02x len=%zu badIe=%u hex=",
+				    unsigned(sub), unsigned(ch), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+				    sz, unsigned(badIe));
+				const size_t dumpBytes = sz < 64 ? sz : 64;
+				for (size_t k = 0; k < dumpBytes && pos > 0 && size_t(pos) + 3 < sizeof(d.tlv17); ++k)
+					pos += snprintf(d.tlv17 + pos, sizeof(d.tlv17) - size_t(pos), "%02x", p[k]);
+			}
+		}
+		if (d.ext35[0] == '\0') {
+			for (size_t k = 0; k + 3 <= sz; ++k) {
+				if (p[k] == 255 && p[k + 1] >= 22 && p[k + 2] == 35) {
+					int pos = snprintf(d.ext35, sizeof(d.ext35),
+					    "sub=%u tlv=%u tlvLen=%zu off=%zu ieLen=%u hex=",
+					    unsigned(sub), unsigned(t), sz, k, unsigned(p[k + 1]));
+					const size_t avail = sz - k;
+					const size_t dumpBytes = avail < 32 ? avail : 32;
+					for (size_t j = 0; j < dumpBytes && pos > 0 && size_t(pos) + 3 < sizeof(d.ext35); ++j)
+						pos += snprintf(d.ext35 + pos, sizeof(d.ext35) - size_t(pos), "%02x", p[k + j]);
+					break;
+				}
+			}
+		}
+		off += 3 + sz;
+	}
+
+	uint16_t &slotScore = (sub == 0) ? d.psfScore : d.mifScore;
+	char *slotBuf = (sub == 0) ? d.psf : d.mif;
+	constexpr size_t slotCap = sizeof(d.psf);
+	const uint16_t score = uint16_t((isActivePeer ? 0x8000u : 0u) |
+	    (hasTlv17 ? 0x4000u : 0u) | (len > 0x3fffu ? 0x3fffu : len));
+	if (score > slotScore) {
+		slotScore = score;
+		int pos = snprintf(slotBuf, slotCap,
+		    "sub=%u v=0x%02x ch=%u mac=%02x:%02x:%02x:%02x:%02x:%02x len=%zu/%zu sync=%u pr=%u n=%u tlvs=",
+		    unsigned(sub), unsigned(ver), unsigned(ch),
+		    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+		    rawLen, len, unsigned(action.hasSync), unsigned(pr), unsigned(tlvCount));
+		for (size_t off = 40; off + 3 <= len && pos > 0 && size_t(pos) + 8 < slotCap;) {
+			const uint8_t t = frame[off];
+			const size_t sz = ItlAWDL::read16(frame + off + 1);
+			if (sz > len - off - 3) {
+				pos += snprintf(slotBuf + pos, slotCap - size_t(pos), "TRUNC(%u:%zu)", unsigned(t), sz);
+				break;
+			}
+			pos += snprintf(slotBuf + pos, slotCap - size_t(pos), "%s%u:%zu",
+			    off == 40 ? "" : ",", unsigned(t), sz);
+			off += 3 + sz;
+		}
+	}
+}
+
+static void
 mwx_awdl_observe_he(struct mwx_softc *sc, struct mbuf *m, uint8_t ch)
 {
 	if (!ch || ch != sc->sc_awdl_tx_channel || mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) < 40)
@@ -11830,7 +11965,7 @@ IOReturn MtkMwx::tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &req)
 	if (!sc || !loop || !loop->inGate() || sc->sc_detaching || sc->sc_resetting || sc->sc_suspended)
 		return kIOReturnNotReady;
 
-	const bool hasConfigChange = req.setFixedBa || req.setMaxBw || req.setCapMask ||
+	const bool hasConfigChange = req.setHe || req.setFixedBa || req.setMaxBw || req.setCapMask ||
 	    req.setMatchingSco || req.setTwoStage || req.setBssConnected ||
 	    req.setApRole || req.setRaFixed;
 
@@ -11956,6 +12091,15 @@ bool MtkMwx::readAwdlWtblDiag(MtkAwdl::WtblDiag &diag)
 		diag.patchOld = sc->sc_awdl_wtbl_patch_old;
 		diag.patchNew = sc->sc_awdl_wtbl_patch_new;
 	}
+	const auto &hd = sc->sc_awdl_he_diag;
+	snprintf(diag.heCounters, sizeof(diag.heCounters),
+	    "total=%u chanMis=%u frag=%u filt=%u parseFail=%u noSync=%u tlv17=%u badIe=%u heFound=%u",
+	    hd.total, hd.chanMismatch, hd.fragOrShort, hd.peerFiltered,
+	    hd.parseFail, hd.noSync, hd.tlv17Seen, hd.tlv17BadIe, hd.heFound);
+	memcpy(diag.hePsf, hd.psf, sizeof(diag.hePsf));
+	memcpy(diag.heMif, hd.mif, sizeof(diag.heMif));
+	memcpy(diag.heTlv17, hd.tlv17, sizeof(diag.heTlv17));
+	memcpy(diag.heExt35, hd.ext35, sizeof(diag.heExt35));
 	diag.diagGen = ++sc->sc_awdl_wtbl_diag_gen;
 	diag.valid = diag.infraValid || diag.peerValid;
 	return diag.valid;

@@ -273,6 +273,11 @@ IOReturn AirportItlwm::setProperties(OSObject *properties)
                         unsigned(diag.patchDw), diag.patchOld, diag.patchNew);
                     self->setProperty("MtkAwdlDiagLastPatch", row);
                 }
+                self->setProperty("MtkAwdlDiagHeCounters", diag.heCounters);
+                self->setProperty("MtkAwdlDiagHePsf", diag.hePsf);
+                self->setProperty("MtkAwdlDiagHeMif", diag.heMif);
+                self->setProperty("MtkAwdlDiagHeTlv17", diag.heTlv17);
+                self->setProperty("MtkAwdlDiagHeExt35", diag.heExt35);
             }
             if (IOLockTryLock(self->awdlRegistrationLock)) {
                 if (!self->awdlStopping && self->fAwdlIf)

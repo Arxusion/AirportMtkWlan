@@ -105,7 +105,7 @@ inline WtblProfile wtblProfileFromBootArg(int value) {
 // emits STBC rate entries (0x2487/0x2507) on HW_BSSID_1 that LMAC drops
 // silently (Agg=0/N, TxRawTxs=0).
 constexpr uint8_t capPhyAmpdu       = 1u << 0;  // 0x01: STA_REC_PHY.ampdu = 0x1b
-constexpr uint8_t capHtWideLdpc     = 1u << 1;  // 0x02: STA_REC_HT LDPC + 20/40
+constexpr uint8_t capHtWideLdpc     = 1u << 1;  // 0x02: STA_REC_HT LDPC + SMPS disabled (2SS) + 20/40
 constexpr uint8_t capHtSgiStbc      = 1u << 2;  // 0x04: STA_REC_HT SGI20/40 (STBC stripped)
 constexpr uint8_t capVhtAmpdu3      = 1u << 3;  // 0x08: STA_REC_VHT conservative A-MPDU exp 3
 constexpr uint8_t capVhtSgiStbcExp7 = 1u << 4;  // 0x10: STA_REC_VHT SGI80 + exp 7 (STBC stripped)
@@ -279,7 +279,8 @@ inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_
         sta_rec_ht_v1 ht = {htole16(STA_REC_HT), htole16(sizeof(ht))};
         uint16_t htCap = 0;
         if (caps & capHtWideLdpc)
-            htCap |= 0x0001u | (width.code != CMD_CBW_20MHZ ? 0x0002u : 0u);  // LDPC, 20/40.
+            // LDPC (0x0001), SMPS disabled (0x000c = 3<<2, unlocks 2SS; 0x0000 is Static SMPS = 1SS), 20/40 (0x0002).
+            htCap |= 0x0001u | 0x000cu | (width.code != CMD_CBW_20MHZ ? 0x0002u : 0u);
         if (caps & capHtSgiStbc)
             htCap |= 0x0020u | (width.code != CMD_CBW_20MHZ ? 0x0040u : 0u);  // SGI20, SGI40 (no RX STBC).
         ht.ht_cap = htole16(htCap);
