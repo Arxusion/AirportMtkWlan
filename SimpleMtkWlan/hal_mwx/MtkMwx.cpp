@@ -8046,6 +8046,21 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		sublen = ((u_int)d[hdrlen + 12] << 8) | d[hdrlen + 13];
 		if (hdrlen + 14 + sublen > plen)
 			return -1;
+		/*
+		 * An A-MSDU subframe body is LLC/SNAP encapsulated and carries one
+		 * full MSDU, so its length is 8 (SNAP header) to 2304 (802.11 MSDU
+		 * maximum) bytes and the payload starts with 0xaa 0xaa 0x03. A
+		 * subframe that fails either test means the pad-byte detection
+		 * above picked the wrong offset and the length field belongs to
+		 * some other byte position: trimming to it hands net80211 a
+		 * corrupt frame, so drop the subframe instead (counted as a fill
+		 * drop). Keep the bounds test first, otherwise the header probe
+		 * reads past a one-byte subframe.
+		 */
+		if (sublen < 8 || sublen > 2304 ||
+		    d[hdrlen + 14] != 0xaa || d[hdrlen + 15] != 0xaa ||
+		    d[hdrlen + 16] != 0x03)
+			return -1;
 		if (plen > hdrlen + 14 + sublen)
 			m_adj(m, -(int)(plen - (hdrlen + 14 + sublen)));
 		{
