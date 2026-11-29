@@ -182,6 +182,37 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
             SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableScanEnhancements");
         }
 
+        // 2b. Disable Enhanced Connections (LE Extended Create Connection 0x2043 / V2 0x2085).
+        //     Because DisableExtScans forces Legacy LE Scan (0x200B/0x200C), MT7922 strictly
+        //     enforces BT 5.x Legacy vs Extended LE command exclusivity and rejects 0x2043
+        //     with 0x0C (Command Disallowed / STATUS 712), causing bluetoothd to hit
+        //     "Exceed max allowed consecutive command disallowed events" (reason=654) and
+        //     crash-loop every 10s whenever Continuity/AirDrop initiates a BLE connection.
+        //     Forcing legacy LE Create Connection (0x200D) matches legacy scan cleanly.
+        //     48 8b 08 48 89 c7 ff 91 b0 09 00 00 41 89 c6 88 05  (callq *0x9b0(%rcx))
+        //     48 8b 08 48 89 c7 ff 91 b8 09 00 00 41 89 c6 88 05  (callq *0x9b8(%rcx))
+        static constexpr uint8_t kEnhConnFind[] = {
+            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
+            0xff, 0x91, 0xb0, 0x09, 0x00, 0x00,
+            0x41, 0x89, 0xc6, 0x88, 0x05
+        };
+        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
+                kEnhConnFind, sizeof(kEnhConnFind), nullptr, 0,
+                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
+            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableEnhancedConnections");
+        }
+
+        static constexpr uint8_t kEnhConnV2Find[] = {
+            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
+            0xff, 0x91, 0xb8, 0x09, 0x00, 0x00,
+            0x41, 0x89, 0xc6, 0x88, 0x05
+        };
+        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
+                kEnhConnV2Find, sizeof(kEnhConnV2Find), nullptr, 0,
+                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
+            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableEnhancedConnectionsV2");
+        }
+
         // 3. Allow MtkLoadRomPatch to return 0 instead of 0x72 when /etc/bluetool/BT_RAM_CODE_MT7922*
         //    is not present on disk (firmware is already loaded by SimpleMtkBtFw/AirportMtkBtFw).
         //    31 c0 e8 ?? ?? ?? ?? bb 72 00 00 00 48 8b 05
