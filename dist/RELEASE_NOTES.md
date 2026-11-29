@@ -31,6 +31,7 @@
    - **Downlink RX WTBL BA**: Programs firmware WTBL Block Ack records for RX BA sessions as well as TX (`mwx_mcu_sta_ba`), resolving throughput ceilings under heavy download traffic.
    - **Open Network TX A-MPDU**: Allows TX Block Ack session negotiation on open networks (`ieee80211_can_use_ampdu`).
    - **Raw Contiguous Cacheable RX Ring & Cacheable Descriptors**: Uses contiguous cacheable `x86_64` ring memory, descriptor-done checks, TX reserve, and per-TID RX A-MSDU reassembly (`mwx_amsdu_add`).
+   - *Contributed by Giraffe12311 — PRs #30 / #31 / #34 / #35 / #37.*
 2. **State Machine & Rate Diagnostics (`MtkMwx.cpp`)**:
    - Removes active firmware STA peer records when leaving `IEEE80211_S_AUTH` / `IEEE80211_S_ASSOC` down to `SCAN` or `INIT`, preventing stale peer state during scans.
    - Prints HE MCS 10/11 counts cleanly in `rxrate` debug telemetry.
