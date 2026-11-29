@@ -62,7 +62,8 @@ nmx_hide_24ghz_twin(struct ieee80211com *ic, const struct ieee80211_node *node)
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/Awdl/AWDLChannels.hpp>
 void mtkAwdlObserveAction(IOEthernetController *, mbuf_t, uint32_t, int32_t);
-void mtkAwdlObserveData(IOEthernetController *, mbuf_t, uint32_t);
+void mtkAwdlObserveData(IOEthernetController *, mbuf_t, uint32_t, bool = false);
+void mtkAwdlFlushRx(IOEthernetController *);
 void mtkAwdlTxCompleted(IOEthernetController *);
 #endif
 #endif
@@ -580,12 +581,18 @@ struct mwx_softc {
 	struct {
 		uint32_t total, chanMismatch, fragOrShort, peerFiltered, parseFail, noSync;
 		uint32_t tlv17Seen, tlv17BadIe, heFound;
-		uint16_t psfScore, mifScore, tlv17Score;
+		uint16_t psfScore, mifScore, tlv17Score, tlv7Score, tlv12Score, tlv18Score;
 		char psf[192];
 		char mif[192];
 		char tlv17[224];
 		char ext35[160];
+		char tlv7[64];
+		char tlv12[160];
+		char tlv18[160];
 	} sc_awdl_he_diag;
+	uint32_t sc_awdl_last_pkt_rxv0, sc_awdl_peer_rxv0, sc_awdl_peer_rxv_samples;
+	uint32_t sc_awdl_peer_rxv_mode[4], sc_awdl_peer_rxv_bw[4], sc_awdl_peer_rxv_nss[4];
+	bool sc_awdl_in_rx_batch, sc_awdl_rx_batch_dirty;
 	uint32_t sc_awdl_tune_gen;
 	uint32_t sc_awdl_wtbl_diag_gen;
 	uint32_t sc_awdl_peer_wtbl_prera[16];
@@ -3078,6 +3085,9 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 	mp_add(mp_rx_normal);
 	mp_add(mp_rx_normal_bytes, mbuf_pkthdr_len(m));
 #endif
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	sc->sc_awdl_last_pkt_rxv0 = 0;
+#endif
 	rv = mt7921_mac_fill_rx(sc, m, &rxi);
 	if (rv != 0) {
 		if (sc->sc_rx_fill_fail < 32) {
@@ -5181,6 +5191,10 @@ mwx_dma_rx_process(struct mwx_softc *sc, struct mbuf_list *ml)
 	uint32_t normal_count = 0, unknown_count = 0;
 	uint32_t first_unknown_type = 0, first_unknown_flag = 0, first_unknown_rxd = 0;
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	sc->sc_awdl_in_rx_batch = true;
+	sc->sc_awdl_rx_batch_dirty = false;
+#endif
 	while ((m = ml_dequeue(ml)) != NULL) {
 		data = mtod(m, uint32_t *);
 		rxd = le32toh(data[0]);
@@ -5261,6 +5275,13 @@ mwx_dma_rx_process(struct mwx_softc *sc, struct mbuf_list *ml)
 		sc->sc_rx_process_events++;
 	}
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	sc->sc_awdl_in_rx_batch = false;
+	if (sc->sc_awdl_rx_batch_dirty) {
+		sc->sc_awdl_rx_batch_dirty = false;
+		mtkAwdlFlushRx(sc->sc_awdl_controller);
+	}
+#endif
 	mwx_amsdu_schedule(sc, &mlout);
 	if_input(&sc->sc_ic.ic_if, &mlout);
 }
@@ -8401,6 +8422,9 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 
 		v0 = le32toh(rxv[0]); /* XXX not implemented yet */ 
 		v1 = le32toh(rxv[1]);
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+		sc->sc_awdl_last_pkt_rxv0 = v0;
+#endif
 		if ((rxd3 & MT_RXD3_NORMAL_ADDR_TYPE_MASK) == MT_RXD3_NORMAL_U2M)
 			mwx_rx_rate_account(v0);
 
@@ -11319,6 +11343,8 @@ struct MwxAwdlPeerFirmware {
 		}
 		he.active = true;
 		he.fixedMcs = fixedMcs;
+		IOLog("MTK AWDL: peer WCID %u upgraded to Wi-Fi 6 HE (bw=%u fixedMcs=%u)\n",
+		    unsigned(MwxAwdlPeer::wcid), unsigned(peer.width.mhz()), unsigned(fixedMcs));
 	}
 
 	uint32_t programBa(MwxAwdlPeer::TxBa &ba, bool enable) const {
@@ -11502,6 +11528,19 @@ mwx_awdl_diag_observe_action(struct mwx_softc *sc, struct mbuf *m, uint8_t ch)
 				const size_t dumpBytes = sz < 64 ? sz : 64;
 				for (size_t k = 0; k < dumpBytes && pos > 0 && size_t(pos) + 3 < sizeof(d.tlv17); ++k)
 					pos += snprintf(d.tlv17 + pos, sizeof(d.tlv17) - size_t(pos), "%02x", p[k]);
+			}
+		} else if (t == 7 || t == 12 || t == 18) {
+			uint16_t &scSlot = (t == 7) ? d.tlv7Score : (t == 12) ? d.tlv12Score : d.tlv18Score;
+			char *dst = (t == 7) ? d.tlv7 : (t == 12) ? d.tlv12 : d.tlv18;
+			const size_t dstCap = (t == 7) ? sizeof(d.tlv7) : (t == 12) ? sizeof(d.tlv12) : sizeof(d.tlv18);
+			const uint16_t score = uint16_t((isActivePeer ? 0x8000u : 0u) | (sz > 0x7fffu ? 0x7fffu : sz));
+			if (score > scSlot) {
+				scSlot = score;
+				int pos = snprintf(dst, dstCap, "len=%zu hex=", sz);
+				const size_t maxBytes = (t == 7) ? 24 : 64;
+				const size_t dumpBytes = sz < maxBytes ? sz : maxBytes;
+				for (size_t k = 0; k < dumpBytes && pos > 0 && size_t(pos) + 3 < dstCap; ++k)
+					pos += snprintf(dst + pos, dstCap - size_t(pos), "%02x", p[k]);
 			}
 		}
 		if (d.ext35[0] == '\0') {
@@ -11829,7 +11868,10 @@ mwx_awdl_rx_ba_service(struct mwx_softc *sc, const MwxAwdlPeerFirmware &firmware
 static void
 mwx_awdl_rx_deliver(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 {
-	mtkAwdlObserveData(sc->sc_awdl_controller, packet, channel);
+	const bool batch = sc->sc_awdl_in_rx_batch;
+	if (batch)
+		sc->sc_awdl_rx_batch_dirty = true;
+	mtkAwdlObserveData(sc->sc_awdl_controller, packet, channel, batch);
 	mbuf_freem(packet);
 }
 
@@ -11840,8 +11882,53 @@ mwx_awdl_rx_data(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 	const auto *frame = mtod(packet, const uint8_t *);
 	const bool unicast = peer.matches(frame + 10, channel) && !(frame[1] & 0xc4) &&
 	    !(frame[22] & 0xf) && !memcmp(frame + 4, sc->sc_awdl_mac, ETHER_ADDR_LEN);
-	if (unicast)
+	if (unicast) {
 		peer.lastDataRxUS = mwx_now_us();
+		if (sc->sc_awdl_last_pkt_rxv0) {
+			const uint32_t v0 = sc->sc_awdl_last_pkt_rxv0;
+			sc->sc_awdl_peer_rxv0 = v0;
+			++sc->sc_awdl_peer_rxv_samples;
+			const uint32_t mode = MWX_PRXV_TX_MODE(v0);
+			const uint32_t mBucket = mode >= MT_PHY_TYPE_HE_SU ? 3u :
+			    mode == MT_PHY_TYPE_VHT ? 2u :
+			    (mode == MT_PHY_TYPE_HT || mode == MT_PHY_TYPE_HT_GF) ? 1u : 0u;
+			uint32_t nss = MWX_PRXV_NSTS(v0) + 1;
+			if (mode == MT_PHY_TYPE_HT || mode == MT_PHY_TYPE_HT_GF)
+				nss = (MWX_PRXV_TX_RATE(v0) >> 3) + 1;
+			++sc->sc_awdl_peer_rxv_mode[mBucket];
+			++sc->sc_awdl_peer_rxv_bw[MWX_PRXV_FRAME_MODE(v0) & 3u];
+			++sc->sc_awdl_peer_rxv_nss[(nss - 1u) & 3u];
+			// Hardware P-RXV confirms this peer transmits 802.11ax HE on AWDL (iOS 27
+			// does not embed EID 255/35 in TLV 17). Synthesize clean RX-STBC-free HE
+			// capabilities and upgrade WCID 14 in place when --he 1 is enabled.
+			auto &he = sc->sc_awdl_he;
+			if (he.enabled && mode >= MT_PHY_TYPE_HE_SU && !he.fallback(peer.mac, channel)) {
+				if (!he.seen(peer.mac, channel)) {
+					MwxAwdlPeer::HeCapabilities caps{};
+					caps.mac[0] = IEEE80211_HE_MAC_CAP0_HTC_HE;
+					caps.mac[3] = IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_USE_VHT;
+					caps.phy[0] = channel >= 36 ?
+					    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G :
+					    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+					caps.phy[1] = IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD |
+					    IEEE80211_HE_PHY_CAP1_HE_LTF_AND_GI_FOR_HE_PPDUS_0_8US;
+					caps.phy[7] = IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI;
+					caps.phy[9] = IEEE80211_HE_PHY_CAP9_NOMIMAL_PKT_PADDING_16US;
+					caps.rxMcs = (nss >= 2 || sc->sc_capa.num_streams >= 2) ? 0xfffa : 0xfffe;
+					memcpy(he.observedMac, peer.mac, 6);
+					he.observedChannel = channel;
+					he.caps = caps;
+					IOLog("MTK AWDL: peer HE detected via P-RXV (raw=0x%08x ch=%u bw=%u nss=%u)\n",
+					    v0, unsigned(channel), unsigned(MWX_PRXV_FRAME_MODE(v0) & 3u), unsigned(nss));
+				}
+				if (he.ready && !he.active && !sc->sc_awdl_peer_busy && !mwx_awdl_retry_pending(sc)) {
+					memcpy(sc->sc_awdl_peer_requested, peer.mac, 6);
+					sc->sc_awdl_peer_requested_channel = channel;
+					task_add(sc->sc_nswq, &sc->sc_awdl_peer_task);
+				}
+			}
+		}
+	}
 	if (unicast && frame[0] == 0x88 && mbuf_len(packet) >= 26) {
 		const uint8_t tid = frame[24] & 0x0f;
 		if (tid < MwxAwdlPeer::rxBaTids && peer.rxBa[tid].active) {
@@ -12283,6 +12370,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	counts.peerTuneGen = com->sc_awdl_tune_gen;
 	counts.peerRxBaEnabled = com->sc_awdl_rx_ba_enabled;
 	counts.peerBw = counts.peerWcidActive ? com->sc_awdl_peer.width.mhz() : 20;
+	counts.radioBw = com->sc_awdl_width.mhz();
 	counts.peerBaState = !com->sc_awdl_ba_enabled ? MtkAwdl::PeerBaState::Disabled :
 	    counts.peerWcidActive ? com->sc_awdl_peer.ba.state : MtkAwdl::PeerBaState::Idle;
 	counts.peerBaWinSize = counts.peerWcidActive ? com->sc_awdl_peer.ba.window : 0;
@@ -12361,6 +12449,11 @@ mwx_awdl_reset_tune_stats(struct mwx_softc *sc)
 	sc->sc_awdl_rate_hold = 0;
 	counts.txRateIdx = 0;
 	sc->sc_awdl_last_peer_txd_valid = false;
+	sc->sc_awdl_peer_rxv0 = 0;
+	sc->sc_awdl_peer_rxv_samples = 0;
+	memset(sc->sc_awdl_peer_rxv_mode, 0, sizeof(sc->sc_awdl_peer_rxv_mode));
+	memset(sc->sc_awdl_peer_rxv_bw, 0, sizeof(sc->sc_awdl_peer_rxv_bw));
+	memset(sc->sc_awdl_peer_rxv_nss, 0, sizeof(sc->sc_awdl_peer_rxv_nss));
 }
 
 IOReturn MtkMwx::tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &req)
@@ -12505,6 +12598,59 @@ bool MtkMwx::readAwdlWtblDiag(MtkAwdl::WtblDiag &diag)
 	memcpy(diag.heMif, hd.mif, sizeof(diag.heMif));
 	memcpy(diag.heTlv17, hd.tlv17, sizeof(diag.heTlv17));
 	memcpy(diag.heExt35, hd.ext35, sizeof(diag.heExt35));
+	memcpy(diag.peerTlv7, hd.tlv7, sizeof(diag.peerTlv7));
+	memcpy(diag.peerTlv12, hd.tlv12, sizeof(diag.peerTlv12));
+	memcpy(diag.peerTlv18, hd.tlv18, sizeof(diag.peerTlv18));
+	if (sc->sc_awdl_peer_rxv_samples && sc->sc_awdl_peer_rxv0) {
+		const uint32_t v0 = sc->sc_awdl_peer_rxv0;
+		const uint32_t mode = MWX_PRXV_TX_MODE(v0);
+		uint32_t idx = MWX_PRXV_TX_RATE(v0);
+		uint32_t nss = MWX_PRXV_NSTS(v0) + 1;
+		const uint32_t bwIdx = MWX_PRXV_FRAME_MODE(v0) & 3;
+		static const unsigned bwMhz[4] = { 20, 40, 80, 160 };
+		const uint32_t sgi = MWX_PRXV_SGI(v0);
+		const uint32_t ldpc = MWX_PRXV_LDPC(v0);
+		const uint32_t stbc = MWX_PRXV_STBC(v0);
+		const char *modeName =
+		    mode == MT_PHY_TYPE_CCK ? "CCK" :
+		    mode == MT_PHY_TYPE_OFDM ? "OFDM" :
+		    mode == MT_PHY_TYPE_HT ? "HT" :
+		    mode == MT_PHY_TYPE_HT_GF ? "HT_GF" :
+		    mode == MT_PHY_TYPE_VHT ? "VHT" :
+		    mode == MT_PHY_TYPE_HE_SU ? "HE_SU" :
+		    mode == MT_PHY_TYPE_HE_EXT_SU ? "HE_EXT" :
+		    mode == MT_PHY_TYPE_HE_TB ? "HE_TB" :
+		    mode == MT_PHY_TYPE_HE_MU ? "HE_MU" : "UNK";
+		if (mode == MT_PHY_TYPE_HT || mode == MT_PHY_TYPE_HT_GF) {
+			nss = (idx >> 3) + 1;
+			idx &= 7;
+		} else if (mode == MT_PHY_TYPE_VHT || mode >= MT_PHY_TYPE_HE_SU) {
+			idx &= 0xf;
+		}
+		uint32_t phyMbps = 0;
+		if (mode >= MT_PHY_TYPE_HE_SU && mode <= MT_PHY_TYPE_HE_MU && idx <= 11) {
+			phyMbps = (mwx_he_rate[bwIdx][idx] * nss + 5) / 10;
+		} else if (mode >= MT_PHY_TYPE_HT && mode <= MT_PHY_TYPE_VHT && idx <= 9) {
+			uint32_t rate100k = mwx_vht_rate[bwIdx][idx] * nss;
+			if (sgi)
+				rate100k = rate100k * 10 / 9;
+			phyMbps = (rate100k + 5) / 10;
+		}
+		const char *giName = mode >= MT_PHY_TYPE_HE_SU ?
+		    (sgi == 0 ? "GI0.8" : sgi == 1 ? "GI1.6" : "GI3.2") :
+		    (sgi ? "SGI" : "LGI");
+		snprintf(diag.peerRxRate, sizeof(diag.peerRxRate),
+		    "%s %uMHz %uSS MCS%u %s%s%s (~%uM) n=%u raw=0x%08x | mode(leg/ht/vht/he)=%u/%u/%u/%u bw(20/40/80)=%u/%u/%u nss(1/2)=%u/%u",
+		    modeName, bwMhz[bwIdx], nss, idx, giName,
+		    ldpc ? " LDPC" : "", stbc ? " STBC" : "",
+		    phyMbps, sc->sc_awdl_peer_rxv_samples, v0,
+		    sc->sc_awdl_peer_rxv_mode[0], sc->sc_awdl_peer_rxv_mode[1],
+		    sc->sc_awdl_peer_rxv_mode[2], sc->sc_awdl_peer_rxv_mode[3],
+		    sc->sc_awdl_peer_rxv_bw[0], sc->sc_awdl_peer_rxv_bw[1], sc->sc_awdl_peer_rxv_bw[2],
+		    sc->sc_awdl_peer_rxv_nss[0], sc->sc_awdl_peer_rxv_nss[1]);
+	} else {
+		snprintf(diag.peerRxRate, sizeof(diag.peerRxRate), "none (samples=0)");
+	}
 	diag.diagGen = ++sc->sc_awdl_wtbl_diag_gen;
 	diag.valid = diag.infraValid || diag.peerValid;
 	return diag.valid;

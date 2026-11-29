@@ -303,6 +303,7 @@ struct mwx_softc {
     int sc_ns_state = 0;
     struct { bool active = false; uint64_t lastDataAckUS = 0, lastDataRxUS = 0; } sc_awdl_peer;
     struct { unsigned bgScanDeferred = 0; unsigned dataInFlight = 0; } sc_awdl_completions;
+    uint32_t sc_awdl_last_pkt_rxv0 = 0;
     struct { uint8_t num_streams = 0; } sc_capa;
     mwx_vif sc_vif;
     uint32_t sc_flags = 0;

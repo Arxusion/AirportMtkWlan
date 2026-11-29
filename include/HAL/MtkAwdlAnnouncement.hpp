@@ -189,6 +189,7 @@ struct AnnouncementCompletions {
     uint32_t dataInFlight = 0;
     uint8_t txRateIdx = 0;
     uint8_t peerBw = 20;
+    uint8_t radioBw = 20;
     bool peerFixedBa = false;
     PeerTxStatus peerTxStatus;
     uint16_t peerWcid = 0;
@@ -271,6 +272,10 @@ struct WtblDiag {
     char heMif[192] = {};
     char heTlv17[224] = {};
     char heExt35[160] = {};
+    char peerTlv7[64] = {};
+    char peerTlv12[160] = {};
+    char peerTlv18[160] = {};
+    char peerRxRate[256] = {};
 };
 
 constexpr uint32_t electionMetric = 60;
@@ -339,6 +344,7 @@ struct AnnouncementTiming {
     const ItlAWDL::PeerSchedule *clock = nullptr;
     const ItlAWDL::PeerSyncInfo *sync = nullptr;
     uint64_t localEpochUS = 0;
+    uint8_t channelWidthMhz = 20;
 };
 
 struct AdvertisedElection {
@@ -400,7 +406,7 @@ inline bool buildAnnouncement(const uint8_t *source, uint8_t channel, uint16_t s
                               size_t outputCapacity, size_t *written, ServiceSummary *services, bool masterIndication,
                               const AnnouncementTiming &timing = {}, AdvertisedElection *advertised = nullptr)
 {
-    const uint8_t channelClass = ItlAWDL::globalOperatingClass20(channel);
+    const uint8_t channelClass = ItlAWDL::globalOperatingClass(channel, timing.channelWidthMhz);
     if (!channelClass || !source || !nativeTemplate || !nativeLength || nativeLength > announcementTemplateMax ||
         !tlvs || tlvCapacity < 44 || !output || !written || !services)
         return false;
