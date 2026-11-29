@@ -278,6 +278,10 @@ IOReturn AirportItlwm::setProperties(OSObject *properties)
                 self->setProperty("MtkAwdlDiagHeMif", diag.heMif);
                 self->setProperty("MtkAwdlDiagHeTlv17", diag.heTlv17);
                 self->setProperty("MtkAwdlDiagHeExt35", diag.heExt35);
+                self->setProperty("MtkAwdlDiagPeerTlv7", diag.peerTlv7);
+                self->setProperty("MtkAwdlDiagPeerTlv12", diag.peerTlv12);
+                self->setProperty("MtkAwdlDiagPeerTlv18", diag.peerTlv18);
+                self->setProperty("MtkAwdlDiagPeerRxRate", diag.peerRxRate);
             }
             if (IOLockTryLock(self->awdlRegistrationLock)) {
                 if (!self->awdlStopping && self->fAwdlIf)
@@ -2300,19 +2304,35 @@ void AirportItlwm::observeAwdlAction(mbuf_t packet, uint32_t channel, int32_t rs
     IOLockUnlock(awdlRegistrationLock);
 }
 
-void mtkAwdlObserveData(IOEthernetController *owner, mbuf_t packet, uint32_t channel)
+void mtkAwdlObserveData(IOEthernetController *owner, mbuf_t packet, uint32_t channel, bool batch)
 {
     if (auto *controller = OSDynamicCast(AirportItlwm, owner))
-        controller->observeAwdlData(packet, channel);
+        controller->observeAwdlData(packet, channel, batch);
 }
 
-void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel)
+void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel, bool batch)
 {
     if (!_fWorkloop || !_fWorkloop->inGate() || !awdlRegistrationLock ||
         !IOLockTryLock(awdlRegistrationLock))
         return;
     if (mtk_awdl_diagnostics_enabled() && fAwdlIf && !fAwdlIf->isInactive())
-        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel);
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel, batch);
+    IOLockUnlock(awdlRegistrationLock);
+}
+
+void mtkAwdlFlushRx(IOEthernetController *owner)
+{
+    if (auto *controller = OSDynamicCast(AirportItlwm, owner))
+        controller->flushAwdlRx();
+}
+
+void AirportItlwm::flushAwdlRx()
+{
+    if (!_fWorkloop || !_fWorkloop->inGate() || !awdlRegistrationLock ||
+        !IOLockTryLock(awdlRegistrationLock))
+        return;
+    if (mtk_awdl_diagnostics_enabled() && fAwdlIf && !fAwdlIf->isInactive())
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->flushRxBatch();
     IOLockUnlock(awdlRegistrationLock);
 }
 
@@ -2324,12 +2344,20 @@ void mtkAwdlTxCompleted(IOEthernetController *owner)
 
 void AirportItlwm::awdlTxCompleted()
 {
-    if (!_fWorkloop || !_fWorkloop->inGate() || !awdlRegistrationLock ||
-        !IOLockTryLock(awdlRegistrationLock))
+    if (!_fWorkloop || !_fWorkloop->inGate() || !awdlRegistrationLock)
         return;
-    if (fAwdlIf)
-        static_cast<MtkAWDLInterface *>(fAwdlIf)->scheduleDataPump();
-    IOLockUnlock(awdlRegistrationLock);
+    MtkAWDLInterface *awdl = nullptr;
+    if (IOLockTryLock(awdlRegistrationLock)) {
+        if (!awdlStopping && fAwdlIf && !fAwdlIf->isInactive()) {
+            awdl = static_cast<MtkAWDLInterface *>(fAwdlIf);
+            awdl->retain();
+        }
+        IOLockUnlock(awdlRegistrationLock);
+    }
+    if (awdl) {
+        awdl->onTxCompleted(this);
+        awdl->release();
+    }
 }
 
 IOReturn AirportItlwm::registerAwdlInterface(const ether_addr &requestedAddress)

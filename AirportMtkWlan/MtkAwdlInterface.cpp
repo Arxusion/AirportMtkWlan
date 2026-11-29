@@ -378,7 +378,15 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_fram
             setProperty("MtkAwdlTemplateBytes", tplLen, 32);
             const uint8_t *tpl = configuration.frameTemplate();
             char tlvs[192] = {};
+            char tlv7[64] = {};
+            char tlv12[160] = {};
             char tlv17[224] = {};
+            auto dumpTlv = [](char *dst, size_t dstCap, const uint8_t *val, size_t sz, size_t maxBytes) {
+                int hp = snprintf(dst, dstCap, "len=%zu hex=", sz);
+                const size_t dump = sz < maxBytes ? sz : maxBytes;
+                for (size_t k = 0; k < dump && hp > 0 && size_t(hp) + 3 < dstCap; ++k)
+                    hp += snprintf(dst + hp, dstCap - size_t(hp), "%02x", val[k]);
+            };
             int pos = 0;
             for (size_t off = 0; tpl && off + 3 <= tplLen;) {
                 const uint8_t t = tpl[off];
@@ -388,15 +396,19 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_fram
                 if (pos >= 0 && size_t(pos) + 10 < sizeof(tlvs))
                     pos += snprintf(tlvs + pos, sizeof(tlvs) - size_t(pos), "%s%u:%zu",
                         off == 0 ? "" : ",", unsigned(t), sz);
-                if (t == 17 && tlv17[0] == '\0') {
-                    int hp = snprintf(tlv17, sizeof(tlv17), "len=%zu hex=", sz);
-                    const size_t dump = sz < 64 ? sz : 64;
-                    for (size_t k = 0; k < dump && hp > 0 && size_t(hp) + 3 < sizeof(tlv17); ++k)
-                        hp += snprintf(tlv17 + hp, sizeof(tlv17) - size_t(hp), "%02x", tpl[off + 3 + k]);
-                }
+                if (t == 7 && tlv7[0] == '\0')
+                    dumpTlv(tlv7, sizeof(tlv7), tpl + off + 3, sz, 24);
+                else if (t == 12 && tlv12[0] == '\0')
+                    dumpTlv(tlv12, sizeof(tlv12), tpl + off + 3, sz, 64);
+                else if (t == 17 && tlv17[0] == '\0')
+                    dumpTlv(tlv17, sizeof(tlv17), tpl + off + 3, sz, 64);
                 off += 3 + sz;
             }
             setProperty("MtkAwdlTemplateTlvs", tlvs);
+            if (tlv7[0] != '\0')
+                setProperty("MtkAwdlTemplateTlv7", tlv7);
+            if (tlv12[0] != '\0')
+                setProperty("MtkAwdlTemplateTlv12", tlv12);
             if (tlv17[0] != '\0')
                 setProperty("MtkAwdlTemplateTlv17", tlv17);
         }
@@ -1224,6 +1236,7 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
         announcementEpochUS = nowUS;
     MtkAwdl::AnnouncementTiming timing;
     timing.localEpochUS = announcementEpochUS;
+    timing.channelWidthMhz = lastCompletions.radioBw >= 40 ? lastCompletions.radioBw : 20;
     const PeerObservation *latestSync = nullptr;
     for (const auto &entry : observedPeers) {
         if (!entry.frames || memcmp(entry.address, timingPeer, sizeof(timingPeer)))
@@ -1363,6 +1376,7 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
          counts.peerBaRxReconfigs == lastCompletions.peerBaRxReconfigs &&
          counts.peerBaRxOtherTid == lastCompletions.peerBaRxOtherTid &&
          counts.peerBw == lastCompletions.peerBw &&
+         counts.radioBw == lastCompletions.radioBw &&
          counts.peerBaRxRejected == lastCompletions.peerBaRxRejected &&
          counts.peerBaRxLastStatus == lastCompletions.peerBaRxLastStatus &&
          counts.peerBaRespOk == lastCompletions.peerBaRespOk &&
@@ -1645,7 +1659,7 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
         if (!self->txQueueBackpressured) {
             self->txQueueBackpressured = true;
             ++self->txQueueStalls;
-            if (self->txQueueStalls <= 8 || !(self->txQueueStalls % 16))
+            if (self->txQueueStalls <= 8 || !(self->txQueueStalls % 512))
                 self->setProperty("MtkAwdlTxQueueStalls", self->txQueueStalls, 32);
         }
         self->scheduleDataPump();
@@ -1662,7 +1676,7 @@ void MtkAWDLInterface::resumeTxQueueIfNeeded()
     txQueueBackpressured = false;
     if (itlTxRequestDequeue(queues[0], nullptr, 1) == kIOReturnSuccess) {
         ++txQueueWakeups;
-        if (txQueueWakeups <= 8 || !(txQueueWakeups % 16))
+        if (txQueueWakeups <= 8 || !(txQueueWakeups % 512))
             setProperty("MtkAwdlTxQueueWakeups", txQueueWakeups, 32);
     } else {
         txQueueBackpressured = true;
@@ -1683,17 +1697,35 @@ void MtkAWDLInterface::scheduleDataPump()
     }
 }
 
+void MtkAWDLInterface::onTxCompleted(AirportItlwm *controller)
+{
+    if (!controller || !ipv6Enabled || isInactive() || dataPumping ||
+        !workLoop || !workLoop->inGate()) {
+        scheduleDataPump();
+        return;
+    }
+    if (!dataDoneCount && (!activeChannel || !dataQueued || dataPause.paused))
+        return;
+    dataPumping = true;
+    drainDataCompletions();
+    serviceData(controller, clockUS());
+    resumeTxQueueIfNeeded();
+    dataPumping = false;
+}
+
 void MtkAWDLInterface::dataPumpFired(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<MtkAWDLInterface *>(owner);
     self->dataPumpPending = false;
-    if (!self->ipv6Enabled || self->isInactive())
+    if (!self->ipv6Enabled || self->isInactive() || self->dataPumping)
         return;
     // Return copied Skywalk packets after the submission callback unwinds.
+    self->dataPumping = true;
     self->drainDataCompletions();
     if (auto *controller = OSDynamicCast(AirportItlwm, self->getProvider()))
         self->serviceData(controller, clockUS());
     self->resumeTxQueueIfNeeded();
+    self->dataPumping = false;
 }
 
 void MtkAWDLInterface::drainDataCompletions()
@@ -1733,11 +1765,11 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     const bool wideBa = counts.peerBaState == MtkAwdl::PeerBaState::Active &&
         (!counts.peerFixedBa || rateIdx >= 7) && counts.peerBw > 20;
     const bool fast80Ba = wideBa && counts.peerBw == 80 && !counts.peerFixedBa;
-    const uint64_t estPktUS = fast80Ba ? 45ULL : wideBa ? (counts.peerBw == 80 ? 180ULL : 250ULL) : (rateIdx == 0) ? 2500ULL :
+    const uint64_t estPktUS = fast80Ba ? 15ULL : wideBa ? (counts.peerBw == 80 ? 180ULL : 250ULL) : (rateIdx == 0) ? 2500ULL :
         (rateIdx <= 2) ? 1200ULL : (rateIdx <= 5) ? 600ULL : 350ULL;
     const uint32_t maxInFlight = (rateIdx >= 6) ? 16u : 8u;
-    const uint64_t baseEarlyUS = fast80Ba ? 3000ULL : 6000ULL;
-    const uint64_t resumeLateUS = fast80Ba ? 1500ULL : kDataResumeLateUS;
+    const uint64_t baseEarlyUS = fast80Ba ? 1200ULL : 6000ULL;
+    const uint64_t resumeLateUS = fast80Ba ? 600ULL : kDataResumeLateUS;
 
     constexpr uint8_t zero[6] = {};
     const bool timingActive = windowEvidence.reliable() && peerSchedule.timingUsable(now, false);
@@ -1763,11 +1795,14 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     const bool probingAfterPause = dataPause.probeAfterTimeout(wantPause, now);
     const bool unknownTiming = !timingActive && memcmp(timingPeer, zero, sizeof(timingPeer)) != 0;
     const uint64_t usUntilAway = timingActive && !probingAfterPause ? peerSchedule.usUntilAway(now) : UINT64_MAX;
-    const bool baWindow = MtkAwdl::baRequestWindow(timingActive && !wantPause &&
-        peerSchedule.presentInEntry(peerSchedule.eawAt(now, nullptr)), now, dataProbe.lastRxUS);
+    const bool peerPresent = timingActive ?
+        (!wantPause && peerSchedule.presentInEntry(peerSchedule.eawAt(now, nullptr))) :
+        (haveCounts && counts.peerWcidActive && counts.peerLastDataAckUS &&
+         now >= counts.peerLastDataAckUS && now - counts.peerLastDataAckUS <= 20000ULL);
+    const bool baWindow = MtkAwdl::baRequestWindow(peerPresent, now, dataProbe.lastRxUS);
     const uint64_t address = __atomic_load_n(&requestedMac, __ATOMIC_RELAXED);
     const bool probeCanRefill = haveCounts && dataProbe.canRefill(now);
-    const unsigned budget = fast80Ba ? 64u : 48u;
+    const unsigned budget = fast80Ba ? 128u : 48u;
     unsigned processed = 0;
     MtkAwdl::DataTxBatch batch;
     while (dataQueued && processed++ < budget) {
@@ -1794,7 +1829,9 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             baEligible ? MtkAwdl::TxKind::DataBaEligible : MtkAwdl::TxKind::Data;
         const bool aggregate = qos && counts.peerBaState == MtkAwdl::PeerBaState::Active &&
             (!counts.peerFixedBa || rateIdx >= 6);
-        const auto maxAggregateInFlight = min(fast80Ba ? 56u : 32u, unsigned(counts.peerBaWinSize));
+        const auto maxAggregateInFlight = fast80Ba ?
+            min(128u, unsigned(counts.peerBaWinSize) * 2u) :
+            min(32u, unsigned(counts.peerBaWinSize));
         const auto inFlightLimit = probing ? ItlAWDL::PeerDataProbe::maxInFlight :
             (aggregate ? maxAggregateInFlight : maxInFlight);
         if (haveCounts && inFlight >= inFlightLimit)
@@ -1839,7 +1876,53 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         controller->flushAwdlData();
 }
 
-void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel)
+void MtkAWDLInterface::flushRxBatch()
+{
+    if (!rxBatchCount)
+        return;
+    const unsigned count = rxBatchCount;
+    rxBatchCount = 0;
+    auto *pool = reinterpret_cast<ItlSkywalkPoolView *>(rxPool);
+    IOReturn result = queues[3] ?
+        itlRxEnqueue(queues[3], reinterpret_cast<ItlSkywalkPacketView *const *>(rxBatch), count, 0) :
+        kIOReturnNotReady;
+    if (result == kIOReturnSuccess) {
+        const uint32_t prev = dataRxDelivered;
+        dataRxDelivered += count;
+        if (prev == 0)
+            IOLog("MTK AWDL: first IPv6 packet delivered to awdl0 (batch=%u)\n", count);
+        if (dataRxDelivered <= 8 || (dataRxDelivered / 512 != prev / 512))
+            setProperty("MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
+        return;
+    }
+    unsigned delivered = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        auto *p = reinterpret_cast<ItlSkywalkPacketView *>(rxBatch[i]);
+        if (!p)
+            continue;
+        if (queues[3] && count > 1 && itlRxEnqueue(queues[3], &p, 1, 0) == kIOReturnSuccess) {
+            ++delivered;
+            continue;
+        }
+        p->setDataLength(0);
+        if (queues[2])
+            p->completeWithQueue(queues[2], 0, 0);
+        if (pool)
+            pool->deallocatePacket(p);
+    }
+    if (delivered) {
+        const uint32_t prev = dataRxDelivered;
+        dataRxDelivered += delivered;
+        if (dataRxDelivered <= 8 || (dataRxDelivered / 512 != prev / 512))
+            setProperty("MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
+    }
+    if (delivered < count) {
+        setProperty("MtkAwdlIPv6RxError", uint32_t(result), 32);
+        setProperty("MtkAwdlRxErrorStage", "enq");
+    }
+}
+
+void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch)
 {
     if (!mbuf)
         return;
@@ -1939,15 +2022,9 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel)
                 result = kIOReturnBadArgument;
         }
         if (result == kIOReturnSuccess) {
-            errorStage = "enq";
-            result = itlRxEnqueue(queues[3], &packet, 1, 0);
-        }
-        if (result == kIOReturnSuccess) {
-            ++dataRxDelivered;
-            if (dataRxDelivered == 1)
-                IOLog("MTK AWDL: first IPv6 packet delivered to awdl0 (%u bytes)\n", wanted);
-            if (dataRxDelivered <= 8 || !(dataRxDelivered % 512))
-                setProperty("MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
+            rxBatch[rxBatchCount++] = reinterpret_cast<IOSkywalkPacket *>(packet);
+            if (!batch || rxBatchCount >= rxBatchCapacity)
+                flushRxBatch();
             return;
         }
         packet->setDataLength(0);
@@ -1993,6 +2070,7 @@ void MtkAWDLInterface::releaseNetwork()
     if (workLoop) {
         workLoop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<MtkAWDLInterface *>(owner);
+            self->flushRxBatch();
             if (auto *controller = OSDynamicCast(AirportItlwm, self->getProvider()))
                 controller->setAwdlMacAddress(nullptr, false);
             self->hardwareMacActive = false;

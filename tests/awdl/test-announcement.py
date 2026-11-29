@@ -199,6 +199,21 @@ int main()
             assert(frame[43 + 40 + index * 2] == channel);
         }
     }
+    {
+        MtkAwdl::AnnouncementTiming wideTiming;
+        wideTiming.channelWidthMhz = 80;
+        assert(MtkAwdl::buildAnnouncement(ourAddress, 149, 1, 500000, supplied,
+            sizeof(supplied), tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, wideTiming));
+        for (size_t index = 0; index < 16; ++index) {
+            assert(frame[slots + 9 + index * 2] == 149);
+            assert(frame[slots + 10 + index * 2] == 128);
+        }
+        assert(ItlAWDL::globalOperatingClass(44, 80) == 128);
+        assert(ItlAWDL::globalOperatingClass(165, 80) == 125);
+        assert(ItlAWDL::globalOperatingClass(6, 80) == 81);
+        assert(ItlAWDL::globalOperatingClass(149, 40) == 126);
+        assert(ItlAWDL::globalOperatingClass(153, 40) == 127);
+    }
     assert(!MtkAwdl::buildAnnouncement(ourAddress, 52, 1, 500000, supplied,
         sizeof(supplied), tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true));
     assert(MtkAwdl::buildAnnouncement(ourAddress, 36, 2, 612640, supplied, 17,

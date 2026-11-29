@@ -21,7 +21,9 @@ public:
     IOReturn initializeNetwork(IO80211Controller *, IOWorkLoop *, const ether_addr &);
     void observeAction(IO80211Controller *, mbuf_t, uint32_t channel, int32_t rssi);
     IOReturn enableIPv6(AirportItlwm *);
-    void observeData(mbuf_t, uint32_t);
+    void observeData(mbuf_t, uint32_t, bool batch = false);
+    void flushRxBatch();
+    void onTxCompleted(AirportItlwm *);
     void scheduleDataPump();
     void publishCompletions(AirportItlwm *);
     bool didTerminate(IOService *, IOOptionBits, bool *) override;
@@ -136,10 +138,13 @@ private:
     void resumeTxQueueIfNeeded();
     static void dataPumpFired(OSObject *, IOTimerEventSource *);
     static uint64_t clockUS();
-    enum { dataDoneCapacity = 128, dataCapacity = 256 };
+    enum { dataDoneCapacity = 120, dataCapacity = 512, rxBatchCapacity = 32 };
     struct DataFrame { uint16_t length; uint8_t bytes[MtkAwdl::ethernetMax]; };
     DataFrame *dataFrames = nullptr;
     IOSkywalkPacket *dataDone[dataDoneCapacity] = {};
+    IOSkywalkPacket *rxBatch[rxBatchCapacity] = {};
+    unsigned rxBatchCount = 0;
+    bool dataPumping = false;
     static constexpr uint64_t kDataResumeLateUS = 4000;
     ItlAWDL::PeerPauseState dataPause = {};
     ItlAWDL::PeerDataProbe dataProbe;

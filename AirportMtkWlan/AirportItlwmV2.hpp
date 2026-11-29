@@ -225,7 +225,8 @@ public:
     IO80211VirtualInterface *getAwdlInterface() const { return fAwdlIf; }
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
     void observeAwdlAction(mbuf_t, uint32_t channel, int32_t rssi);
-    void observeAwdlData(mbuf_t, uint32_t channel);
+    void observeAwdlData(mbuf_t, uint32_t channel, bool batch = false);
+    void flushAwdlRx();
     void awdlTxCompleted();
     IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool doorbell = true);
     void flushAwdlData();

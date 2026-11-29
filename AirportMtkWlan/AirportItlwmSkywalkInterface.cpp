@@ -55,8 +55,11 @@ IOReturn AirportItlwmSkywalkInterface::getVHT_CAPABILITY(apple80211_vht_capabili
     // which IO80211AWDLPeerManager embeds verbatim in AWDL TLV 17.
     const uint16_t rxMcs = ic->ic_vht_rx_mcs_map ? ic->ic_vht_rx_mcs_map : 0xfffe;
     const uint16_t txMcs = ic->ic_vht_tx_mcs_map ? ic->ic_vht_tx_mcs_map : rxMcs;
+    // Match Apple AWDL peers (0x03800032): 80 MHz, RX LDPC, SGI80, 11454 B max MPDU,
+    // 1 MB max A-MPDU (exp=7), no 160 MHz, no RX STBC, no SU/MU Beamformee.
+    uint32_t vhtCap = (ic->ic_vhtcaps & 0x00000030u) | (7u << 23) | 2u;
     d->cap = 0x0cbf;  // EID=191 (0xbf), len=12 (0x0c) in little-endian.
-    d->unk1 = ic->ic_vhtcaps;
+    d->unk1 = vhtCap;
     d->unk2 = rxMcs;
     d->unk3 = 0;
     d->unk4 = txMcs;
@@ -66,11 +69,9 @@ IOReturn AirportItlwmSkywalkInterface::getVHT_CAPABILITY(apple80211_vht_capabili
 
 IOReturn AirportItlwmSkywalkInterface::getHE_CAPABILITY(apple80211_he_capability *d)
 {
-    if (!d) return kIOReturnBadArgument;
-    uint8_t *raw = reinterpret_cast<uint8_t *>(d);
-    bzero(raw, 0x28);
-    *reinterpret_cast<uint32_t *>(raw) = APPLE80211_VERSION;
-    return kIOReturnSuccess;
+    // Do not return an all-zero HE capability buffer (which advertises HE 20 MHz 1SS only).
+    // en0 handles 802.11ax association directly in MtkMwx/net80211.
+    return kIOReturnUnsupported;
 }
 
 IOReturn AirportItlwmSkywalkInterface::getSIB_COEX_STATUS(apple80211_sib_coex_status *d)
