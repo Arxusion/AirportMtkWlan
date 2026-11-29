@@ -236,7 +236,7 @@ struct PeerSchedule {
         if (into < kPeerEdgeUS || eawUS - into < kPeerEdgeUS) return;
         if (known()) {
             ++checkedFrames;
-            if (!presentInEntry(eaw)) {
+            if (awayForData(eaw)) {
                 multipleAwayEntries |= awayFrames && lastAwayEntry != eaw;
                 lastAwayEntry = eaw;
                 ++awayFrames;

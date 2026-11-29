@@ -120,11 +120,13 @@ struct StationConfig {
     bool bssConnected = false;  // UNI_BSS_INFO_BASIC conn_state=0 + bcn=100 + dtim=1 + STA_REC_BASIC aid=1
     bool apRole = false;        // AP-role BSS (STA_TYPE_AP) + STA-role peer (STA_TYPE_STA), conn_state=0, aid=1
     uint8_t raFixed = 0;        // 0=auto, 1=UNI MCS7, 2=UNI MCS8, 3=UNI MCS9, 4=EXT MCS9
+    bool txAmsdu = false;       // Hardware TX A-MSDU in A-MPDU (3839 B, STA_REC_HW_AMSDU + ADDBA A-MSDU)
 
     bool operator==(const StationConfig &other) const {
         return capMask == other.capMask && matchingSco == other.matchingSco &&
             twoStage == other.twoStage && bssConnected == other.bssConnected &&
-            apRole == other.apRole && raFixed == other.raFixed;
+            apRole == other.apRole && raFixed == other.raFixed &&
+            txAmsdu == other.txAmsdu;
     }
     bool operator!=(const StationConfig &other) const { return !(*this == other); }
 };
@@ -220,7 +222,8 @@ constexpr size_t staRequestMax = sizeof(sta_req_hdr) + sizeof(sta_rec_basic) +
     sizeof(sta_rec_phy) + sizeof(sta_rec_ra_info) + sizeof(sta_rec_ht_v1) +
     sizeof(sta_rec_vht_v1) + sizeof(sta_rec_state) + sizeof(sta_rec_wtbl) +
     sizeof(wtbl_generic) + sizeof(wtbl_rx) + sizeof(wtbl_hdr_trans) +
-    sizeof(wtbl_ht) + sizeof(wtbl_vht) + sizeof(wtbl_smps) + sizeof(sta_rec_he) + sizeof(sta_rec_he_v2);
+    sizeof(wtbl_ht) + sizeof(wtbl_vht) + sizeof(wtbl_smps) + sizeof(sta_rec_amsdu) +
+    sizeof(sta_rec_he) + sizeof(sta_rec_he_v2);
 
 template <typename Record>
 inline void append(uint8_t *&out, const Record &record) {
@@ -246,7 +249,7 @@ inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_
     header.bss_idx = bssIndex;
     header.wlan_idx_lo = wcid & 0xff;
     header.wlan_idx_hi = wcid >> 8;
-    header.tlv_num = htole16(1 + (fullStation ? 4 + unsigned(vht) + (he ? 2 : 0) : 0) + unsigned(!associate));
+    header.tlv_num = htole16(1 + (fullStation ? 4 + unsigned(vht) + unsigned(config.txAmsdu != 0) + (he ? 2 : 0) : 0) + unsigned(!associate));
     header.is_tlv_append = 1;
     header.muar_idx = HW_BSSID_1;
     append(out, header);
@@ -297,6 +300,13 @@ inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_
             vhtRec.vht_rx_mcs_map = vhtRec.vht_tx_mcs_map = htole16(mcs9 ?
                 (twoStreams ? 0xfffa : 0xfffe) : (twoStreams ? 0xfff5 : 0xfffd));
             append(out, vhtRec);
+        }
+        if (config.txAmsdu) {
+            sta_rec_amsdu amsdu = {htole16(STA_REC_HW_AMSDU), htole16(sizeof(amsdu))};
+            amsdu.max_amsdu_num = 8;
+            amsdu.max_mpdu_size = 0;  // 3839 bytes (2x 1484-byte AWDL MSDUs, matching en0).
+            amsdu.amsdu_en = 1;
+            append(out, amsdu);
         }
         if (he) {
             append(out, he->v1);
@@ -368,17 +378,18 @@ inline size_t buildStationRequest(uint8_t (&buffer)[staRequestMax], const uint8_
 using MtkAwdl::PeerBaState;
 
 struct TxBa {
-    static constexpr uint64_t timeoutUS = 400000;
-    static constexpr uint64_t retryUS = 1000000;
-    static constexpr uint64_t prepareUS = 3000;
-    static constexpr uint64_t commitUS = 10000;
+    static constexpr uint64_t timeoutUS = 750000;       // Spans Low-Power/Idle off-channel gap (up to 448 ms) + margin.
+    static constexpr uint64_t retryUS = 500000;
+    static constexpr uint64_t prepareUS = 30000;        // Drains up to 16 non-aggregated in-flight frames (~5-10 ms).
+    static constexpr uint64_t prepareRetryUS = 150000;
+    static constexpr uint64_t commitUS = 50000;
     static constexpr uint8_t maxAttempts = 4;  // Initial request plus three retries.
     PeerBaState state;
     uint8_t token, attempts;
     uint16_t nextSequence, ssn, window;
     uint32_t inFlight;
     uint64_t deadlineUS, nextRequestUS, prepareUntilUS;
-    bool firmwareMayExist, sendDelba, retryAllowed, hardwareSequence;
+    bool firmwareMayExist, sendDelba, retryAllowed, hardwareSequence, amsdu;
 
     bool active() const { return state == PeerBaState::Active; }
     bool requested() const { return state == PeerBaState::Requested; }
@@ -405,11 +416,12 @@ struct TxBa {
         ++attempts;
     }
 
-    bool accept(const MtkAwdl::BaResponse &response, uint64_t now) {
+    bool accept(const MtkAwdl::BaResponse &response, uint64_t now, bool allowAmsdu = false) {
         if (!requested() || accepted() || response.token != token ||
             response.status || !response.compatible())
             return false;
         window = response.window() < MtkAwdl::baWindow ? response.window() : MtkAwdl::baWindow;
+        amsdu = allowAmsdu && response.amsdu();
         deadlineUS = now + commitUS;
         return true;
     }
@@ -426,6 +438,7 @@ struct TxBa {
         window = 0;
         sendDelba = notify;
         retryAllowed = false;
+        amsdu = false;
         prepareUntilUS = 0;
     }
 
@@ -522,13 +535,14 @@ struct StaBaRequest {
 } __packed;
 
 inline StaBaRequest makeStaBa(uint16_t ssn, uint16_t window, bool enable,
-                              uint8_t tid = 0, bool recipient = false) {
+                              uint8_t tid = 0, bool recipient = false, bool amsdu = false) {
     StaBaRequest request = {};
     request.header = baRequestHeader();
     request.ba.tag = htole16(STA_REC_BA);
     request.ba.len = htole16(sizeof(request.ba));
     request.ba.tid = tid;
     request.ba.ba_type = recipient ? MT_BA_TYPE_RECIPIENT : MT_BA_TYPE_ORIGINATOR;
+    request.ba.amsdu = (enable && amsdu) ? 1 : 0;
     request.ba.ba_en = enable ? 1u << tid : 0;
     request.ba.ssn = htole16(enable ? ssn : 0);
     request.ba.winsize = htole16(enable ? window : 0);

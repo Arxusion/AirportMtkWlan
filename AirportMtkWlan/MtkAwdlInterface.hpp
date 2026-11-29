@@ -138,7 +138,7 @@ private:
     void resumeTxQueueIfNeeded();
     static void dataPumpFired(OSObject *, IOTimerEventSource *);
     static uint64_t clockUS();
-    enum { dataDoneCapacity = 120, dataCapacity = 512, rxBatchCapacity = 32 };
+    enum { dataDoneCapacity = 120, dataCapacity = 1024, rxBatchCapacity = 32 };
     struct DataFrame { uint16_t length; uint8_t bytes[MtkAwdl::ethernetMax]; };
     DataFrame *dataFrames = nullptr;
     IOSkywalkPacket *dataDone[dataDoneCapacity] = {};

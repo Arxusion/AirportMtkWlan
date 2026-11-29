@@ -56,7 +56,7 @@ static void testBaActionAndState()
     assert(baRequestWindow(true, 30000, 10000));
     ba.request(9, 1000);
     assert(!ba.holdData() && ba.requested());
-    assert(ba.ssn == 4095 && !ba.active() && !ba.expired(400999) && ba.expired(401000));
+    assert(ba.ssn == 4095 && !ba.active() && !ba.expired(1000 + TxBa::timeoutUS - 1) && ba.expired(1000 + TxBa::timeoutUS));
     uint8_t response[baRequestLength];
     buildBaHeader(response, sizeof(response), nextMac, firstMac, baResponse);
     assert(isPeerBaAction(response, sizeof(response), firstMac, nextMac));
@@ -80,9 +80,9 @@ static void testBaActionAndState()
     assert(parseBaResponse(response, sizeof(response), result) && ba.accept(result, 2000));
     assert(!ba.accept(result, 2000) && ba.window == 64 && ba.nextSequence == ba.ssn);
     assert(!ba.activate(0) && (dataBaFlags(0, true, ba, true, MT_PHY_TYPE_VHT) & MT_TXD3_BA_DISABLE));
-    assert(ba.holdData() && !ba.expired(11999) && ba.expired(12000));
+    assert(ba.holdData() && !ba.expired(2000 + TxBa::commitUS - 1) && ba.expired(2000 + TxBa::commitUS));
     ba.firmwareMayExist = true;
-    assert(!ba.holdData() && !ba.expired(12000));
+    assert(!ba.holdData() && !ba.expired(2000 + TxBa::commitUS));
     assert(!ba.activate(EIO) && !ba.active());
     assert(ba.activate(0) && ba.active());
     assert(!(dataBaFlags(MT_TXD3_BA_DISABLE, true, ba, true, MT_PHY_TYPE_VHT) & MT_TXD3_BA_DISABLE));
@@ -115,7 +115,7 @@ using mbuf_t = const Packet *;
 struct ieee80211_node {};
 constexpr int IEEE80211_S_RUN = 4;
 struct mwx_softc {
-    bool sc_awdl_dev_active, sc_awdl_ba_enabled, sc_awdl_rx_ba_enabled, sc_resetting;
+    bool sc_awdl_dev_active, sc_awdl_ba_enabled, sc_awdl_rx_ba_enabled, sc_awdl_tx_amsdu, sc_resetting;
     struct { int ic_state; ieee80211_node *ic_bss; } sc_ic;
     struct { struct { ieee80211_node ni; } vif_mn; } sc_vif;
     uint8_t sc_awdl_mac[6], sc_awdl_tx_channel;
