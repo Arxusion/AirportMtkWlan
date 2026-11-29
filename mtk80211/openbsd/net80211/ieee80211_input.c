@@ -2986,6 +2986,14 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
      */
     if (ic->ic_flags & IEEE80211_F_RSNON) {
         /* XXX ic->ic_mgt_timer = 5; */
+        if (reassoc) {
+            /* AP starts a fresh 4-way handshake on (re)association; drop stale pairwise protection so EAPOL M1 is not rejected as unencrypted. */
+            ni->ni_flags &= ~(IEEE80211_NODE_TXRXPROT | IEEE80211_NODE_TXMGMTPROT);
+            ni->ni_port_valid = 0;
+            ni->ni_replaycnt_ok = 0;
+            if (ic->ic_delete_key != NULL)
+                (*ic->ic_delete_key)(ic, ni, &ni->ni_pairwise_key);
+        }
         ni->ni_rsn_supp_state = RSNA_SUPP_PTKSTART;
     } else if (ic->ic_flags & IEEE80211_F_WEPON)
         ni->ni_flags |= IEEE80211_NODE_TXRXPROT;

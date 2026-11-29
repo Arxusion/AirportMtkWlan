@@ -900,10 +900,18 @@ struct apple80211_nss_data
 struct apple80211_awdl_peer_traffic_registration
 {
     uint32_t    version;
+#if __IO80211_TARGET == __MAC_26_0
+    uint8_t     peer[6], reserved[2];
+    uint32_t    name_len;
+    char        name[128];
+    uint8_t     reserved2[24];
+    uint32_t    active;
+#else
     void        *addr;
     uint32_t    name_len;
     char        name[152];
     uint32_t    active;
+#endif
 } __attribute__((packed));
 
 struct apple80211_awdl_election_metric
@@ -974,6 +982,22 @@ struct apple80211_peer_cache_maximum_size {
     uint32_t    version;
     uint32_t    max_peers;
 } __attribute__((packed));
+
+#if __IO80211_TARGET == __MAC_26_0
+// 25G332 IO80211Family validates 56 bytes at 022818cc / 0228e43f.
+// programChipWithNewMaster copies the election root at 021f1c2c-021f1c3d.
+struct apple80211_peer_cache_control {
+    uint32_t version, operation;
+    uint8_t peer[6];
+} __attribute__((packed));
+
+struct apple80211_awdl_election_params {
+    uint32_t    version;
+    uint8_t     parameters[18];
+    uint8_t     top_master[APPLE80211_ADDR_LEN];
+    uint8_t     trailing[28];
+} __attribute__((packed));
+#endif
 
 struct apple80211_awdl_election_id {
     uint32_t    version;

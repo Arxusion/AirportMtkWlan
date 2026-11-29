@@ -69,6 +69,11 @@ public struct DriverStatus {
     public let isLoaded: Bool
     public let loadedVersion: String?
     public let kextIdentifier: String?
+    public let btPatcherLoaded: Bool
+    public let btPatcherVersion: String?
+    public let btFwLoaded: Bool
+    public let btFwVersion: String?
+    public let awdlActive: Bool
 }
 
 public struct DiagnosticGrabResult {
@@ -179,31 +184,113 @@ public class EFIManager {
     // MARK: - Mount Partition
     
     public func mountPartition(identifier: String) -> String? {
+        if let existing = getMountPoint(identifier: identifier), !existing.isEmpty {
+            return existing
+        }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
         process.arguments = ["mount", identifier]
         let pipe = Pipe()
         process.standardOutput = pipe
+        process.standardError = pipe
         try? process.run()
         process.waitUntilExit()
-        
-        if process.terminationStatus == 0 {
-            // Find mount point
-            let infoProcess = Process()
-            infoProcess.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-            infoProcess.arguments = ["info", "-plist", identifier]
-            let infoPipe = Pipe()
-            infoProcess.standardOutput = infoPipe
-            try? infoProcess.run()
-            infoProcess.waitUntilExit()
-            
-            let data = infoPipe.fileHandleForReading.readDataToEndOfFile()
-            if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-               let mountPoint = plist["MountPoint"] as? String {
-                return mountPoint
+
+        if process.terminationStatus != 0 {
+            let cmd = "/usr/sbin/diskutil mount \(shellQuote(identifier)) 2>&1"
+            let escaped = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            var error: NSDictionary?
+            if let appleScript = NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges") {
+                _ = appleScript.executeAndReturnError(&error)
+                if error != nil {
+                    return nil
+                }
+            } else {
+                return nil
             }
         }
+
+        return getMountPoint(identifier: identifier)
+    }
+
+    private func getMountPoint(identifier: String) -> String? {
+        let infoProcess = Process()
+        infoProcess.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        infoProcess.arguments = ["info", "-plist", identifier]
+        let infoPipe = Pipe()
+        infoProcess.standardOutput = infoPipe
+        try? infoProcess.run()
+        infoProcess.waitUntilExit()
+
+        let data = infoPipe.fileHandleForReading.readDataToEndOfFile()
+        if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let mountPoint = plist["MountPoint"] as? String,
+           !mountPoint.isEmpty {
+            return mountPoint
+        }
         return nil
+    }
+
+    public func mountUnmountedEFIs(preferred: EFIDestination?) -> [(id: String, mountPoint: String)] {
+        var targets: [String] = []
+        if let pref = preferred, !pref.isMounted, let diskId = pref.diskIdentifier, !diskId.isEmpty {
+            targets.append(diskId)
+        } else {
+            let rawDisks = getEFIPartitionsFromDiskutil()
+            for disk in rawDisks where (disk.mountPoint == nil || disk.mountPoint!.isEmpty) && disk.isEFI {
+                targets.append(disk.id)
+            }
+            if targets.isEmpty {
+                for disk in rawDisks where disk.mountPoint == nil || disk.mountPoint!.isEmpty {
+                    targets.append(disk.id)
+                }
+            }
+        }
+
+        var mounted: [(id: String, mountPoint: String)] = []
+        for id in targets {
+            if let mp = mountPartition(identifier: id) {
+                mounted.append((id: id, mountPoint: mp))
+            }
+        }
+        return mounted
+    }
+
+    private func resolveMountedOCURL(for destination: EFIDestination, logger: @escaping (String) -> Void) -> URL? {
+        let fm = FileManager.default
+        if destination.isMounted && !destination.ocPath.isEmpty {
+            let direct = URL(fileURLWithPath: destination.ocPath)
+            let directPlist = direct.appendingPathComponent("config.plist")
+            if fm.fileExists(atPath: directPlist.path) {
+                return direct
+            }
+            let efiOC = direct.appendingPathComponent("EFI/OC")
+            if fm.fileExists(atPath: efiOC.appendingPathComponent("config.plist").path) {
+                return efiOC
+            }
+            return direct
+        }
+
+        guard let diskID = destination.diskIdentifier, !diskID.isEmpty else {
+            logger("ERROR: Selected EFI destination has no valid path or disk identifier.")
+            return nil
+        }
+
+        logger("Mounting unmounted EFI partition \(diskID)...")
+        guard let mountPoint = mountPartition(identifier: diskID) else {
+            logger("ERROR: Failed to mount EFI partition \(diskID).")
+            return nil
+        }
+        logger("Mounted \(diskID) at \(mountPoint)")
+
+        let mountURL = URL(fileURLWithPath: mountPoint)
+        for cand in [mountURL.appendingPathComponent("EFI/OC"), mountURL.appendingPathComponent("OC"), mountURL] {
+            if fm.fileExists(atPath: cand.appendingPathComponent("config.plist").path) {
+                return cand
+            }
+        }
+        return mountURL.appendingPathComponent("EFI/OC")
     }
     
     // MARK: - Install Driver
@@ -244,7 +331,9 @@ public class EFIManager {
         logger: @escaping (String) -> Void
     ) -> Bool {
         let fm = FileManager.default
-        let ocURL = URL(fileURLWithPath: destination.ocPath)
+        guard let ocURL = resolveMountedOCURL(for: destination, logger: logger) else {
+            return false
+        }
         let kextsURL = ocURL.appendingPathComponent("Kexts")
         let plistURL = ocURL.appendingPathComponent("config.plist")
         
@@ -294,18 +383,30 @@ public class EFIManager {
             if let btPatcher = btPatcher {
                 let targetPatcher = kextsURL.appendingPathComponent("AirportMtkBtPatcher.kext")
                 try? fm.removeItem(at: targetPatcher)
-                try? copyDirectory(from: btPatcher, to: targetPatcher)
-                logger("Installed AirportMtkBtPatcher.kext to Kexts/")
+                do {
+                    try copyDirectory(from: btPatcher, to: targetPatcher)
+                    logger("Installed AirportMtkBtPatcher.kext to Kexts/")
+                } catch {
+                    logger("ERROR: Failed to copy AirportMtkBtPatcher.kext: \(error.localizedDescription)")
+                    return false
+                }
             } else {
-                logger("NOTE: AirportMtkBtPatcher.kext not found in bundle, skipping BT patcher.")
+                logger("ERROR: AirportMtkBtPatcher.kext not found in installer bundle.")
+                return false
             }
             if let btFw = btFw {
                 let targetFw = kextsURL.appendingPathComponent("AirportMtkBtFw.kext")
                 try? fm.removeItem(at: targetFw)
-                try? copyDirectory(from: btFw, to: targetFw)
-                logger("Installed AirportMtkBtFw.kext to Kexts/")
+                do {
+                    try copyDirectory(from: btFw, to: targetFw)
+                    logger("Installed AirportMtkBtFw.kext to Kexts/")
+                } catch {
+                    logger("ERROR: Failed to copy AirportMtkBtFw.kext: \(error.localizedDescription)")
+                    return false
+                }
             } else {
-                logger("NOTE: AirportMtkBtFw.kext not found in bundle, skipping BT firmware.")
+                logger("ERROR: AirportMtkBtFw.kext not found in installer bundle.")
+                return false
             }
             // Remove legacy SimpleMtkBt kexts if present
             for old in ["SimpleMtkBtPatcher.kext", "SimpleMtkBtFw.kext"] {
@@ -383,6 +484,30 @@ public class EFIManager {
 
                 // Add or update Bluetooth entries in Kernel -> Add
                 if installBluetooth {
+                    let conflictingBT: Set<String> = [
+                        "BlueToolFixup.kext",
+                        "IntelBTPatcher.kext",
+                        "IntelBluetoothFirmware.kext",
+                        "IntelBluetoothInjector.kext",
+                        "BrcmPatchRAM2.kext",
+                        "BrcmPatchRAM3.kext",
+                        "BrcmFirmwareData.kext",
+                        "BrcmBluetoothInjector.kext"
+                    ]
+                    var liluEnabled = false
+                    for i in 0..<add.count {
+                        let bundle = add[i]["BundlePath"] as? String ?? ""
+                        if bundle == "Lilu.kext" && ((add[i]["Enabled"] as? Bool) ?? false) {
+                            liluEnabled = true
+                        }
+                        if conflictingBT.contains(bundle) && ((add[i]["Enabled"] as? Bool) ?? true) {
+                            add[i]["Enabled"] = false
+                            logger("Disabled conflicting \(bundle) in config.plist")
+                        }
+                    }
+                    if !liluEnabled {
+                        logger("WARNING: Lilu.kext is missing or disabled in config.plist; AirportMtkBtPatcher requires Lilu.kext.")
+                    }
                     add.removeAll { item in
                         let b = item["BundlePath"] as? String ?? ""
                         return b == "AirportMtkBtPatcher.kext" || b == "AirportMtkBtFw.kext" ||
@@ -409,6 +534,25 @@ public class EFIManager {
                         "PlistPath": "Contents/Info.plist"
                     ])
                     logger("Configured AirportMtkBtPatcher and AirportMtkBtFw in config.plist")
+
+                    // Strip legacy Intel BT compat flag if present in NVRAM boot-args
+                    let bootUUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+                    if var nvram = plist["NVRAM"] as? [String: Any],
+                       var nvAdd = nvram["Add"] as? [String: Any],
+                       var bootDict = nvAdd[bootUUID] as? [String: Any],
+                       let bootArgs = bootDict["boot-args"] as? String {
+                        let filtered = bootArgs.split(whereSeparator: { $0.isWhitespace })
+                            .map(String.init)
+                            .filter { $0 != "-ibtcompatbeta" }
+                        let updatedArgs = filtered.joined(separator: " ")
+                        if updatedArgs != bootArgs {
+                            bootDict["boot-args"] = updatedArgs
+                            nvAdd[bootUUID] = bootDict
+                            nvram["Add"] = nvAdd
+                            plist["NVRAM"] = nvram
+                            logger("Removed conflicting -ibtcompatbeta from NVRAM boot-args")
+                        }
+                    }
                 }
                 
                 kernel["Add"] = add
@@ -437,7 +581,9 @@ public class EFIManager {
     
     public func uninstall(destination: EFIDestination, logger: @escaping (String) -> Void) -> Bool {
         let fm = FileManager.default
-        let ocURL = URL(fileURLWithPath: destination.ocPath)
+        guard let ocURL = resolveMountedOCURL(for: destination, logger: logger) else {
+            return false
+        }
         let kextsURL = ocURL.appendingPathComponent("Kexts")
         let plistURL = ocURL.appendingPathComponent("config.plist")
         
@@ -493,7 +639,9 @@ public class EFIManager {
 
     public func revertLatestBackup(destination: EFIDestination, logger: @escaping (String) -> Void) -> Bool {
         let fm = FileManager.default
-        let ocURL = URL(fileURLWithPath: destination.ocPath)
+        guard let ocURL = resolveMountedOCURL(for: destination, logger: logger) else {
+            return false
+        }
         let plistURL = ocURL.appendingPathComponent("config.plist")
         guard let files = try? fm.contentsOfDirectory(atPath: ocURL.path) else {
             logger("ERROR: Cannot read directory \(ocURL.path)")
@@ -528,20 +676,62 @@ public class EFIManager {
         process.standardOutput = pipe
         try? process.run()
         process.waitUntilExit()
-        
+
+        var wifiLoaded = false
+        var wifiVer: String? = nil
+        var wifiIdent: String? = nil
+        var btPatcherLoaded = false
+        var btPatcherVer: String? = nil
+        var btFwLoaded = false
+        var btFwVer: String? = nil
+
+        func parseVersion(in line: String) -> String? {
+            guard let lp = line.firstIndex(of: "("), let rp = line[lp...].firstIndex(of: ")") else {
+                return nil
+            }
+            return String(line[line.index(after: lp)..<rp])
+        }
+
         let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         for line in output.components(separatedBy: .newlines) {
-            if line.contains("AirportMtkWlan") || line.contains("SimpleMtkWlan") {
+            if !wifiLoaded && (line.contains("AirportMtkWlan") || line.contains("SimpleMtkWlan")) {
                 let parts = line.split(whereSeparator: { $0.isWhitespace })
-                let ident = parts.first(where: { $0.contains("AirportMtkWlan") || $0.contains("SimpleMtkWlan") }).map(String.init)
-                var ver: String? = nil
-                if let lp = line.firstIndex(of: "("), let rp = line[lp...].firstIndex(of: ")") {
-                    ver = String(line[line.index(after: lp)..<rp])
-                }
-                return DriverStatus(isLoaded: true, loadedVersion: ver, kextIdentifier: ident)
+                wifiIdent = parts.first(where: { $0.contains("AirportMtkWlan") || $0.contains("SimpleMtkWlan") }).map(String.init)
+                wifiVer = parseVersion(in: line)
+                wifiLoaded = true
+            } else if !btPatcherLoaded && line.contains("AirportMtkBtPatcher") {
+                btPatcherLoaded = true
+                btPatcherVer = parseVersion(in: line)
+            } else if !btFwLoaded && line.contains("AirportMtkBtFw") {
+                btFwLoaded = true
+                btFwVer = parseVersion(in: line)
             }
         }
-        return DriverStatus(isLoaded: false, loadedVersion: nil, kextIdentifier: nil)
+
+        var awdlActive = false
+        let ifProc = Process()
+        ifProc.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")
+        ifProc.arguments = ["awdl0"]
+        let ifPipe = Pipe()
+        ifProc.standardOutput = ifPipe
+        ifProc.standardError = Pipe()
+        try? ifProc.run()
+        ifProc.waitUntilExit()
+        if ifProc.terminationStatus == 0 {
+            let ifOut = String(data: ifPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            awdlActive = ifOut.contains("status: active")
+        }
+
+        return DriverStatus(
+            isLoaded: wifiLoaded,
+            loadedVersion: wifiVer,
+            kextIdentifier: wifiIdent,
+            btPatcherLoaded: btPatcherLoaded,
+            btPatcherVersion: btPatcherVer,
+            btFwLoaded: btFwLoaded,
+            btFwVersion: btFwVer,
+            awdlActive: awdlActive
+        )
     }
     
     // MARK: - Extension Folder Conflict Check & Fix
@@ -727,7 +917,7 @@ public class EFIManager {
         }
     }
     
-    private func getEFIPartitionsFromDiskutil() -> [(id: String, name: String, mountPoint: String?, size: String)] {
+    private func getEFIPartitionsFromDiskutil() -> [(id: String, name: String, mountPoint: String?, size: String, isEFI: Bool)] {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
         task.arguments = ["list", "-plist"]
@@ -742,7 +932,7 @@ public class EFIManager {
             return []
         }
         
-        var partitions: [(id: String, name: String, mountPoint: String?, size: String)] = []
+        var partitions: [(id: String, name: String, mountPoint: String?, size: String, isEFI: Bool)] = []
         for disk in allDisks {
             if let parts = disk["Partitions"] as? [[String: Any]] {
                 for part in parts {
@@ -752,7 +942,7 @@ public class EFIManager {
                         let name = part["VolumeName"] as? String ?? (id.isEmpty ? "EFI" : id)
                         let mount = part["MountPoint"] as? String
                         let size = ByteCountFormatter.string(fromByteCount: (part["Size"] as? Int64) ?? 0, countStyle: .file)
-                        partitions.append((id: id, name: name, mountPoint: mount, size: size))
+                        partitions.append((id: id, name: name, mountPoint: mount, size: size, isEFI: type.contains("EFI")))
                     }
                 }
             }

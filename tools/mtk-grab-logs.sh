@@ -500,23 +500,27 @@ fi
         END { flush() }'
     echo
     echo "=== IORegistry Class Counts ==="
-    for cls in SimpleMtkWlan AirportItlwm AirportItlwmSkywalkInterface AirportItlwmEthernetInterface IOPCIEDeviceWrapper IO80211Controller IO80211InfraInterface Apple80211; do
+    for cls in SimpleMtkWlan AirportItlwm MtkAWDLInterface AirportItlwmSkywalkInterface AirportItlwmEthernetInterface IOPCIEDeviceWrapper IO80211Controller IO80211InfraInterface Apple80211; do
         printf '%-34s %s\n' "$cls" "$(ioclasscount "$cls" 2>/dev/null || echo '?')"
     done
     echo
     echo "=== Driver & IO80211 Registry Objects ==="
-    for cls in AirportItlwm SimpleMtkWlan IOPCIEDeviceWrapper IO80211Controller IO80211InfraInterface IO80211Interface IO80211AWDLPeerManager; do
+    for cls in AirportItlwm MtkAWDLInterface SimpleMtkWlan IOPCIEDeviceWrapper IO80211Controller IO80211InfraInterface IO80211Interface IO80211AWDLPeerManager; do
         echo "-- class: $cls"
-        bounded 5 ioreg -r -c "$cls" -l -w0 2>&1 | grep -v '"MtkDebugLog"' | head -n 160 || true
+        bounded 5 ioreg -r -c "$cls" -l -w0 2>&1 | grep -v '"MtkDebugLog"' | head -n 300 || true
     done
     echo
     echo "=== MTK Wi-Fi Telemetry & Country Properties ==="
-    printf '%s\n' "$IOREG_PCI" | grep -E '"(MTKWiFi|MTKSleep|MTKWake|MtkThroughput|IOClass|CFBundleVersion)' || echo "(no MTK telemetry properties found)"
+    printf '%s\n' "$IOREG_PCI" | grep -E '"(MTKWiFi|MTKSleep|MTKWake|MtkAwdl|MtkThroughput|IOClass|CFBundleVersion)' || echo "(no MTK telemetry properties found)"
     echo
     echo "=== USB MediaTek / Bluetooth Combo Check ==="
-    bounded 15 ioreg -p IOUSB -l -w0 2>&1 | awk '
+    USB_RAW=$(bounded 15 ioreg -p IOUSB -l -w0 2>&1 || true)
+    if [ -z "$FIXTURE_DIR" ] && ! printf '%s\n' "$USB_RAW" | grep -q '\+-o '; then
+        USB_RAW=$(bounded 15 ioreg -r -c IOUSBHostDevice -l -w0 2>&1 || true)
+    fi
+    printf '%s\n' "$USB_RAW" | awk '
         /\+-o / { block=$0; keep=0; next }
-        /(MediaTek|MTK|MT79|RZ6|0x0e8d|idVendor.*3725|14c3|Bluetooth)/ { keep=1 }
+        /(MediaTek|MTK|MT79|RZ6|0x0e8d|idVendor.*(3725|5075)|14c3|Bluetooth)/ { keep=1 }
         /"(USB Product Name|USB Vendor Name|idVendor|idProduct|bcdDevice|locationID|sessionID|kUSBVendorString|kUSBProductString)"/ { block = block "\n" $0 }
         /^ *\}$/ { if (keep) print block "\n"; keep=0 }'
     echo

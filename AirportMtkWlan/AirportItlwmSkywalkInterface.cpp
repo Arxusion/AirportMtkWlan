@@ -51,8 +51,16 @@ IOReturn AirportItlwmSkywalkInterface::getVHT_CAPABILITY(apple80211_vht_capabili
     if (!ic) return kIOReturnNotReady;
     bzero(d, sizeof(*d));
     d->version = APPLE80211_VERSION;
-    d->cap = ic->ic_vhtcaps & 0xffff;
+    // Bytes 4..17 are the 14-byte IEEE 802.11 VHT Capabilities IE (EID 191, len 12),
+    // which IO80211AWDLPeerManager embeds verbatim in AWDL TLV 17.
+    const uint16_t rxMcs = ic->ic_vht_rx_mcs_map ? ic->ic_vht_rx_mcs_map : 0xfffe;
+    const uint16_t txMcs = ic->ic_vht_tx_mcs_map ? ic->ic_vht_tx_mcs_map : rxMcs;
+    d->cap = 0x0cbf;  // EID=191 (0xbf), len=12 (0x0c) in little-endian.
     d->unk1 = ic->ic_vhtcaps;
+    d->unk2 = rxMcs;
+    d->unk3 = 0;
+    d->unk4 = txMcs;
+    d->unk5 = 0;
     return kIOReturnSuccess;
 }
 

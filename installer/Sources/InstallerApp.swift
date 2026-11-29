@@ -7,12 +7,13 @@
 
 import SwiftUI
 import AppKit
+import CoreWLAN
 
 // MARK: - Navigation Tabs
 enum NavigationTab: String, CaseIterable, Identifiable {
     case overview = "Overview"
     #if MTK_AWDL_BETA
-    case deploy = "Deploy to EFI (AWDL Beta)"
+    case deploy = "Deploy All 3 to EFI"
     #else
     case deploy = "Deploy Wi-Fi Driver"
     #endif
@@ -86,6 +87,7 @@ struct ContentView: View {
     #endif
 
     @State private var selectedFlavor: DriverFlavor = .tahoe
+    @State private var includeBluetooth: Bool = true
     @State private var autoConfig: Bool = true
     @State private var backupPlist: Bool = true
 
@@ -184,7 +186,7 @@ struct ContentView: View {
                             .cornerRadius(4)
                     }
 
-                    Text(isAwdlBeta ? "Wi-Fi 6 + AWDL Beta" : "Wi-Fi 6 Driver Suite")
+                    Text(isAwdlBeta ? "All 3: Wi-Fi + BT + AWDL" : "Wi-Fi 6 Driver Suite")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(ThemeColors.textSecondary)
                 }
@@ -292,7 +294,7 @@ struct ContentView: View {
             headerText(
                 title: "Hardware & Driver Overview",
                 subtitle: isAwdlBeta
-                    ? "Experimental AWDL/AirDrop Beta build on top of MediaTek MT7921/MT7922 Wi-Fi 6 driver. For daily stable Wi-Fi without AWDL, use the Wi-Fi Only release."
+                    ? "All-in-One Beta Suite: MediaTek MT7921/MT7922 Wi-Fi 6 + Experimental AWDL/AirDrop + Bluetooth Firmware & Patcher. For daily stable Wi-Fi alone, use the Wi-Fi Only edition."
                     : "Stable Wi-Fi 6 driver suite for MediaTek MT7921 / RZ608 / MT7922 / RZ616 PCIe adapters (Wi-Fi Only edition; AWDL disabled for reliability, Bluetooth untouched)."
             )
 
@@ -301,9 +303,9 @@ struct ContentView: View {
                 specRow(label: "HOST SYSTEM", value: "macOS \(ProcessInfo.processInfo.operatingSystemVersionString) (\(EFIManager.shared.sysctlString("hw.model")))")
                 specRow(label: "PROCESSOR", value: EFIManager.shared.sysctlString("machdep.cpu.brand_string"))
                 specRow(label: "WI-FI CHIPSET", value: "MediaTek MT7921 / MT7921K (RZ608) / MT7922 (RZ616)")
-                specRow(label: "RELEASE MODE", value: isAwdlBeta ? "AWDL Beta Phase (Wi-Fi + Experimental AWDL/AirDrop)" : "Wi-Fi Only Stable (AWDL Disabled · Bluetooth Untouched)")
+                specRow(label: "RELEASE MODE", value: isAwdlBeta ? "All 3 Beta (Wi-Fi 6 + Bluetooth + Experimental AWDL/AirDrop)" : "Wi-Fi Only Stable (AWDL Disabled · Bluetooth Untouched)")
                 specRow(label: "TARGET OPENCORE", value: selectedDestination?.displayName ?? "Auto-detecting EFI...")
-                specRow(label: "DRIVER BUNDLE", value: "AirportMtkWlan v\(appVersion) (Tahoe / Sequoia / SimpleMtkWlan)")
+                specRow(label: "DRIVER BUNDLE", value: isAwdlBeta ? "AirportMtkWlan + AirportMtkBt v\(appVersion) (Tahoe / Sequoia / SimpleMtkWlan)" : "AirportMtkWlan v\(appVersion) (Tahoe / Sequoia / SimpleMtkWlan)")
                 specRow(
                     label: "KERNEL STATUS",
                     value: (driverStatus?.isLoaded ?? false)
@@ -311,6 +313,13 @@ struct ContentView: View {
                         : "Not Loaded in Active Kernel (Deploy to EFI & Reboot)",
                     isHighlight: (driverStatus?.isLoaded ?? false)
                 )
+                if isAwdlBeta || (driverStatus?.btPatcherLoaded ?? false) || (driverStatus?.btFwLoaded ?? false) || (driverStatus?.awdlActive ?? false) {
+                    specRow(
+                        label: "BT & AWDL STATUS",
+                        value: "BT Patcher: \((driverStatus?.btPatcherLoaded ?? false) ? "v\(driverStatus?.btPatcherVersion ?? "Loaded")" : "Not Loaded") · BT FW: \((driverStatus?.btFwLoaded ?? false) ? "v\(driverStatus?.btFwVersion ?? "Loaded")" : "Not Loaded") · awdl0: \((driverStatus?.awdlActive ?? false) ? "Active" : "Inactive")",
+                        isHighlight: (driverStatus?.btPatcherLoaded ?? false) && (driverStatus?.btFwLoaded ?? false)
+                    )
+                }
             }
 
             if EFIManager.shared.hasLibraryExtensionsConflict() {
@@ -343,7 +352,7 @@ struct ContentView: View {
                         .foregroundColor(ThemeColors.greenText)
                         .font(.system(size: 16))
                     Text(isAwdlBeta
-                         ? "AWDL Beta v\(appVersion) ready. Capture logs via Boot Diagnostics if issues occur."
+                         ? "All 3 Beta v\(appVersion) ready (Wi-Fi + Bluetooth + AWDL). Capture logs via Boot Diagnostics if needed."
                          : "Wi-Fi Only v\(appVersion) ready for EFI deployment (Tahoe, Sequoia, SimpleMtkWlan).")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(ThemeColors.textPrimary)
@@ -355,7 +364,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(SecondaryOutlineButtonStyle())
 
-                Button("Deploy Wi-Fi Kext to EFI") {
+                Button(isAwdlBeta ? "Deploy All 3 to EFI" : "Deploy Wi-Fi Kext to EFI") {
                     selectedTab = .deploy
                 }
                 .buttonStyle(PrimaryBlackButtonStyle())
@@ -392,9 +401,9 @@ struct ContentView: View {
     private var deployView: some View {
         VStack(alignment: .leading, spacing: 20) {
             headerText(
-                title: isAwdlBeta ? "Deploy AWDL Beta Wi-Fi Driver" : "Deploy Wi-Fi Driver to EFI",
+                title: isAwdlBeta ? "Deploy All 3 to EFI (AWDL Beta)" : "Deploy Wi-Fi Only to EFI",
                 subtitle: isAwdlBeta
-                    ? "Installs AirportMtkWlan (AWDL Beta build) or SimpleMtkWlan to your OpenCore EFI. Bluetooth kexts are left untouched."
+                    ? "Installs AirportMtkWlan (AWDL Beta) + MediaTek Bluetooth Suite (AirportMtkBtFw & AirportMtkBtPatcher for AirDrop/Continuity BLE) or SimpleMtkWlan to your OpenCore EFI."
                     : "Installs Wi-Fi-only AirportMtkWlan (Tahoe/Sequoia) or SimpleMtkWlan to your OpenCore EFI. AWDL and Bluetooth kexts are omitted."
             )
 
@@ -449,7 +458,11 @@ struct ContentView: View {
                 .pickerStyle(SegmentedPickerStyle())
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Toggle("Auto-configure OpenCore config.plist (Inject Wi-Fi kext entry & DisableIoMapper quirk)", isOn: $autoConfig)
+                    if isAwdlBeta && selectedFlavor != .ethernet {
+                        Toggle("Install MediaTek Bluetooth Suite (AirportMtkBtFw & AirportMtkBtPatcher; disables conflicting BlueToolFixup / Intel / Brcm BT kexts)", isOn: $includeBluetooth)
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    Toggle("Auto-configure OpenCore config.plist (Inject driver entries & DisableIoMapper quirk)", isOn: $autoConfig)
                         .font(.system(size: 12, weight: .medium))
                     Toggle("Backup existing config.plist before making modifications (saved as config.plist.backup-*)", isOn: $backupPlist)
                         .font(.system(size: 12, weight: .medium))
@@ -472,7 +485,11 @@ struct ContentView: View {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 16, weight: .bold))
                     }
-                    Text(isInstalling ? "Deploying Wi-Fi Kext to OpenCore EFI..." : (isAwdlBeta ? "Deploy AWDL Beta Wi-Fi Kext to EFI" : "Deploy Wi-Fi-Only Kext to EFI"))
+                    Text(isInstalling
+                        ? "Deploying Drivers to OpenCore EFI..."
+                        : (isAwdlBeta && includeBluetooth && selectedFlavor != .ethernet
+                            ? "Deploy All 3 (Wi-Fi + BT + AWDL Beta) to EFI"
+                            : (isAwdlBeta ? "Deploy AWDL Beta Wi-Fi Kext to EFI" : "Deploy Wi-Fi-Only Kext to EFI")))
                         .font(.system(size: 14, weight: .semibold))
                 }
                 .frame(maxWidth: .infinity)
@@ -490,7 +507,9 @@ struct ContentView: View {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(ThemeColors.greenText)
                         .font(.system(size: 16))
-                    Text("Wi-Fi driver deployment completed! Reboot your Mac to load the updated kext.")
+                    Text(isAwdlBeta && includeBluetooth && selectedFlavor != .ethernet
+                        ? "All 3 (Wi-Fi + Bluetooth + AWDL Beta) deployment completed! Reboot your Mac to load the updated kexts."
+                        : "Wi-Fi driver deployment completed! Reboot your Mac to load the updated kext.")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(ThemeColors.textPrimary)
                     Spacer()
@@ -713,7 +732,7 @@ struct ContentView: View {
                             .font(.system(size: 10, weight: .bold))
                             .tracking(1.2)
                             .foregroundColor(ThemeColors.sectionHeader)
-                        Text("AirportMtkWlan v\(appVersion) (\(isAwdlBeta ? "AWDL Beta Phase" : "Wi-Fi Only Release"))")
+                        Text("AirportMtkWlan v\(appVersion) (\(isAwdlBeta ? "All 3: Wi-Fi + BT + AWDL Beta" : "Wi-Fi Only Release"))")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(ThemeColors.textPrimary)
                     }
@@ -880,43 +899,74 @@ struct ContentView: View {
     }
 
     private func refreshTelemetry() {
-        driverStatus = EFIManager.shared.checkLoadedDriver()
+        let status = EFIManager.shared.checkLoadedDriver()
+        self.driverStatus = status
 
         DispatchQueue.global(qos: .utility).async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport")
-            task.arguments = ["-I"]
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            try? task.run()
-            task.waitUntilExit()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let output = String(data: data, encoding: .utf8) {
-                var ssid = "--"
-                var rate = "-- Mbps"
-                var rssi = "-- dBm"
-                var channel = "--"
-
-                for line in output.components(separatedBy: .newlines) {
-                    let trim = line.trimmingCharacters(in: .whitespaces)
-                    if trim.starts(with: "SSID: ") {
-                        ssid = trim.replacingOccurrences(of: "SSID: ", with: "")
-                    } else if trim.starts(with: "lastTxRate: ") {
-                        rate = trim.replacingOccurrences(of: "lastTxRate: ", with: "") + " Mbps"
-                    } else if trim.starts(with: "agrCtlRSSI: ") {
-                        rssi = trim.replacingOccurrences(of: "agrCtlRSSI: ", with: "") + " dBm"
-                    } else if trim.starts(with: "channel: ") {
-                        channel = trim.replacingOccurrences(of: "channel: ", with: "")
-                    }
-                }
-
+            guard let iface = CWWiFiClient.shared().interface() else {
                 DispatchQueue.main.async {
-                    self.currentSSID = ssid
-                    self.currentRate = rate
-                    self.currentRSSI = rssi
-                    self.currentChannel = channel
+                    self.currentSSID = status.isLoaded ? "No Interface" : "Driver Inactive"
+                    self.currentRate = "-- Mbps"
+                    self.currentRSSI = "-- dBm"
+                    self.currentChannel = "--"
+                    self.currentNSS = "--"
                 }
+                return
+            }
+
+            let power = iface.powerOn()
+            let rssi = iface.rssiValue()
+            let rate = iface.transmitRate()
+            let chanObj = iface.wlanChannel()
+            let phyMode = iface.activePHYMode()
+            let isAssociated = (rssi != 0 || rate > 0 || chanObj != nil)
+
+            let ssid: String
+            if !power {
+                ssid = "Wi-Fi Off"
+            } else if let s = iface.ssid(), !s.isEmpty {
+                ssid = s
+            } else if isAssociated {
+                ssid = "Connected (SSID Redacted)"
+            } else {
+                ssid = "Not Connected"
+            }
+
+            let rateStr = rate > 0 ? "\(Int(rate.rounded())) Mbps" : "-- Mbps"
+            let rssiStr = rssi != 0 ? "\(rssi) dBm" : "-- dBm"
+
+            let chanStr: String
+            if let ch = chanObj {
+                let bw: String
+                switch ch.channelWidth {
+                case .width160MHz: bw = "160MHz"
+                case .width80MHz: bw = "80MHz"
+                case .width40MHz: bw = "40MHz"
+                case .width20MHz: bw = "20MHz"
+                default: bw = ""
+                }
+                chanStr = bw.isEmpty ? "ch \(ch.channelNumber)" : "ch \(ch.channelNumber) (\(bw))"
+            } else {
+                chanStr = "--"
+            }
+
+            let phyStr: String
+            switch phyMode {
+            case .mode11ax: phyStr = "2x2 HE (ax)"
+            case .mode11ac: phyStr = "2x2 VHT (ac)"
+            case .mode11n:  phyStr = "2x2 HT (n)"
+            case .mode11a:  phyStr = "802.11a"
+            case .mode11g:  phyStr = "802.11g"
+            case .mode11b:  phyStr = "802.11b"
+            default:        phyStr = power ? "2x2 (Idle)" : "Off"
+            }
+
+            DispatchQueue.main.async {
+                self.currentSSID = ssid
+                self.currentRate = rateStr
+                self.currentRSSI = rssiStr
+                self.currentChannel = chanStr
+                self.currentNSS = phyStr
             }
         }
     }
@@ -925,13 +975,16 @@ struct ContentView: View {
         guard let dst = selectedDestination else { return }
         isInstalling = true
         installSuccess = nil
-        appendLog("Initiating Wi-Fi driver installation (\(selectedFlavor.kextName), Bluetooth untouched)...")
+        let deployBt = isAwdlBeta && selectedFlavor != .ethernet && includeBluetooth
+        appendLog(deployBt
+            ? "Initiating AWDL Beta Wi-Fi + Bluetooth installation (\(selectedFlavor.kextName) + AirportMtkBtFw + AirportMtkBtPatcher)..."
+            : "Initiating Wi-Fi driver installation (\(selectedFlavor.kextName), Bluetooth untouched)...")
 
         DispatchQueue.global(qos: .userInitiated).async {
             let success = EFIManager.shared.install(
                 flavor: self.selectedFlavor,
                 destination: dst,
-                installBluetooth: false,
+                installBluetooth: deployBt,
                 autoConfig: self.autoConfig,
                 backupPlist: self.backupPlist
             ) { logLine in
@@ -949,16 +1002,24 @@ struct ContentView: View {
     }
 
     private func mountSystemEFI() {
-        appendLog("Scanning for system EFI partition...")
+        let preferred = selectedDestination
+        appendLog(preferred != nil && !(preferred!.isMounted)
+            ? "Attempting to mount selected EFI (\(preferred!.diskIdentifier ?? "EFI"))..."
+            : "Scanning and mounting unmounted EFI partitions...")
         DispatchQueue.global(qos: .userInitiated).async {
-            if let mountPoint = EFIManager.shared.mountPartition(identifier: "disk0s1") {
-                DispatchQueue.main.async {
-                    self.appendLog("SUCCESS: Mounted system EFI at \(mountPoint)")
+            let mounted = EFIManager.shared.mountUnmountedEFIs(preferred: preferred)
+            DispatchQueue.main.async {
+                if !mounted.isEmpty {
+                    let desc = mounted.map { "\($0.id) -> \($0.mountPoint)" }.joined(separator: ", ")
+                    self.appendLog("SUCCESS: Mounted EFI (\(desc))")
                     self.refreshDestinations()
-                }
-            } else {
-                DispatchQueue.main.async {
-                    self.appendLog("Failed to auto-mount disk0s1. Please mount via diskutil or OpenCore Configurator.")
+                    if let firstMount = mounted.first?.mountPoint,
+                       let match = self.destinations.first(where: { $0.id == firstMount || $0.ocPath.hasPrefix(firstMount) }) {
+                        self.selectedDestination = match
+                    }
+                } else {
+                    self.refreshDestinations()
+                    self.appendLog("No new unmounted EFI partitions could be mounted (already mounted or cancelled).")
                 }
             }
         }
@@ -1084,12 +1145,42 @@ struct ContentView: View {
         }
     }
 
+    private func parseSemver(_ raw: String) -> (nums: [Int], pre: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let noV = trimmed.hasPrefix("v") || trimmed.hasPrefix("V") ? String(trimmed.dropFirst()) : trimmed
+        let parts = noV.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let nums = parts[0].split(separator: ".").map { Int($0) ?? 0 }
+        let pre = parts.count > 1 ? String(parts[1]).lowercased() : ""
+        return (nums, pre)
+    }
+
+    private func isNewerVersion(_ candidate: String, than current: String) -> Bool {
+        let lhs = parseSemver(candidate)
+        let rhs = parseSemver(current)
+        let maxCount = max(lhs.nums.count, rhs.nums.count)
+        for i in 0..<maxCount {
+            let l = i < lhs.nums.count ? lhs.nums[i] : 0
+            let r = i < rhs.nums.count ? rhs.nums[i] : 0
+            if l != r { return l > r }
+        }
+        if lhs.pre == rhs.pre { return false }
+        if lhs.pre.isEmpty { return true }
+        if rhs.pre.isEmpty { return false }
+        let lNum = Int(lhs.pre.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
+        let rNum = Int(rhs.pre.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
+        if lNum != rNum { return lNum > rNum }
+        return lhs.pre > rhs.pre
+    }
+
     private func checkForUpdates() {
         isCheckingUpdate = true
         updateStatusMessage = "Checking GitHub releases for AirportMtkWlan..."
         latestReleaseURL = nil
 
-        guard let apiURL = URL(string: "https://api.github.com/repos/Arxusion/AirportMtkWlan/releases/latest") else {
+        let endpoint = isAwdlBeta
+            ? "https://api.github.com/repos/Arxusion/AirportMtkWlan/releases?per_page=10"
+            : "https://api.github.com/repos/Arxusion/AirportMtkWlan/releases/latest"
+        guard let apiURL = URL(string: endpoint) else {
             isCheckingUpdate = false
             return
         }
@@ -1097,24 +1188,36 @@ struct ContentView: View {
         var request = URLRequest(url: apiURL)
         request.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
 
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        URLSession.shared.dataTask(with: request) { data, _, _ in
             DispatchQueue.main.async {
                 self.isCheckingUpdate = false
-                if let data = data,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                guard let data = data else {
+                    self.updateStatusMessage = "Checked GitHub. Current version: v\(self.appVersion)."
+                    return
+                }
+
+                var release: [String: Any]? = nil
+                if self.isAwdlBeta {
+                    if let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                        release = list.first(where: { ($0["tag_name"] as? String ?? "").lowercased().contains("awdl") }) ?? list.first
+                    }
+                } else {
+                    release = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                }
+
+                if let json = release,
                    let tagName = json["tag_name"] as? String,
                    let htmlUrlStr = json["html_url"] as? String,
                    let releaseURL = URL(string: htmlUrlStr) {
-
                     self.latestReleaseURL = releaseURL
                     self.latestTagFound = tagName
-                    let currentTag = "v\(self.appVersion)"
-                    if tagName != currentTag && tagName > currentTag {
+                    let currentTag = self.isAwdlBeta ? "v\(self.appVersion)-awdl-beta1" : "v\(self.appVersion)"
+                    if self.isNewerVersion(tagName, than: currentTag) {
                         self.updateAvailable = true
-                        self.updateStatusMessage = "New update available: \(tagName)! (Installed: \(currentTag))"
+                        self.updateStatusMessage = "New update available: \(tagName)! (Installed: v\(self.appVersion))"
                     } else {
                         self.updateAvailable = false
-                        self.updateStatusMessage = "You're running the latest version (\(currentTag))!"
+                        self.updateStatusMessage = "You're running the latest version (v\(self.appVersion))!"
                     }
                 } else {
                     self.updateStatusMessage = "Checked GitHub. Current version: v\(self.appVersion)."

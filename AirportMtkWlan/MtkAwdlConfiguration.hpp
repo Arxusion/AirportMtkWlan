@@ -40,6 +40,74 @@ private:
 
 class MtkAwdlConfiguration {
 public:
+#if __IO80211_TARGET == __MAC_26_0
+    static_assert(sizeof(apple80211_awdl_election_params) == 56 &&
+                  __builtin_offsetof(apple80211_awdl_election_params, top_master) == 0x16,
+                  "Tahoe election parameters");
+    static_assert(sizeof(apple80211_awdl_af_tx_mode) == 8 &&
+                  __builtin_offsetof(apple80211_awdl_af_tx_mode, mode) == 4 &&
+                  sizeof(apple80211_awdl_presence_mode) == 8 &&
+                  sizeof(apple80211_awdl_extension_state_machine_parameter) == 20,
+                  "Tahoe AWDL control records");
+
+    // The virtual callback only needs the common prefix of Tahoe's 184-byte IOC 164.
+    static_assert(__builtin_offsetof(apple80211_awdl_peer_traffic_registration, active) == 0xa8 &&
+                  __builtin_offsetof(apple80211_awdl_peer_traffic_registration, name) == 0x10 &&
+                  __builtin_offsetof(apple80211_awdl_peer_traffic_registration, peer) == 4, "Tahoe traffic registration");
+    IOReturn setTraffic(const apple80211_awdl_peer_traffic_registration *p)
+    {
+        if (!p || p->version > APPLE80211_VERSION || !p->name_len || p->name_len > sizeof(p->name))
+            return kIOReturnBadArgument;
+        return traffic.set(p);
+    }
+    MtkAwdlRequestedValue<apple80211_awdl_peer_traffic_registration> traffic;
+    MtkAwdlRequestedValue<apple80211_peer_cache_control> peerCache;
+    MtkAwdlRequestedValue<apple80211_awdl_election_params> electionParams;
+    IOReturn setAfTxMode(const apple80211_awdl_af_tx_mode *request)
+    {
+        if (!request || request->version > APPLE80211_VERSION)
+            return kIOReturnBadArgument;
+        afTxMode = request->mode;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn readAfTxMode(apple80211_awdl_af_tx_mode *reply) const
+    {
+        if (!reply)
+            return kIOReturnBadArgument;
+        *reply = {APPLE80211_VERSION, afTxMode};
+        return kIOReturnSuccess;
+    }
+
+    IOReturn setPresenceMode(const apple80211_awdl_presence_mode *request)
+    {
+        if (!request || request->mode < 1 || request->mode > 4)
+            return kIOReturnBadArgument;
+        return presenceMode.set(request);
+    }
+
+    IOReturn readPresenceMode(apple80211_awdl_presence_mode *reply) const
+    {
+        return presenceMode.read(reply);
+    }
+
+    IOReturn setExtensionParams(const apple80211_awdl_extension_state_machine_parameter *request)
+    {
+        if (!request || request->version > APPLE80211_VERSION)
+            return kIOReturnBadArgument;
+        // PeerManager resolves the retain-current sentinel before calling the
+        // driver and stores the four effective values in byte-wide fields.
+        if (request->unk1 > 255 || request->unk2 > 255 || request->unk3 > 255 || request->unk4 > 255)
+            return kIOReturnBadArgument;
+        return extensionParams.set(request);
+    }
+
+    IOReturn readExtensionParams(apple80211_awdl_extension_state_machine_parameter *reply) const
+    {
+        return extensionParams.read(reply);
+    }
+#endif
+
     void addSupportedChannel(uint32_t channel)
     {
         if (channel && channel < sizeof(supportedChannels))
@@ -159,6 +227,12 @@ private:
     {
         return channel < sizeof(supportedChannels) && supportedChannels[channel];
     }
+
+#if __IO80211_TARGET == __MAC_26_0
+    uint32_t afTxMode = 0;
+    MtkAwdlRequestedValue<apple80211_awdl_presence_mode> presenceMode;
+    MtkAwdlRequestedValue<apple80211_awdl_extension_state_machine_parameter> extensionParams;
+#endif
 
     bool supportedChannels[256] = {};
     MtkAwdlRequestedValue<apple80211_awdl_master_channel> masterChannel;

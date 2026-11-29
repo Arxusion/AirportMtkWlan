@@ -11,7 +11,9 @@ structs = (
     "apple80211_awdl_sync_enabled", "apple80211_awdl_sync_frame_template",
     "apple80211_channel_sequence", "apple80211_awdl_sync_channel_sequence",
     "apple80211_awdl_sync_params", "apple80211_awdl_bssid", "apple80211_awdl_election_metric",
-    "apple80211_awdl_election_id",
+    "apple80211_awdl_peer_traffic_registration", "apple80211_peer_cache_control",
+    "apple80211_awdl_election_id", "apple80211_awdl_election_params",
+    "apple80211_awdl_presence_mode", "apple80211_awdl_extension_state_machine_parameter",
     "apple80211_awdl_master_channel", "apple80211_awdl_secondary_master_channel",
     "apple80211_awdl_sync_state", "apple80211_awdl_election_rssi_thresholds",
     "apple80211_awdl_min_rate", "apple80211_awdl_oob_request", "apple80211_awdl_af_tx_mode",
@@ -25,6 +27,15 @@ defines = "\n".join(
     re.search(r"^#define\s+" + name + r"\s+\d+", ioctl + "\n" + variables, re.M)[0]
     for name in ("APPLE80211_VERSION", "APPLE80211_MAX_CHANNELS", "APPLE80211_ADDR_LEN")
 )
+source = (root / "AirportMtkWlan/MtkAwdlInterface.cpp").read_text()
+callbacks = re.findall(
+    r"IOReturn MtkAWDLInterface::((?:get|set)AWDL_(?:ELECTION_PARAMS|AF_TX_MODE|PRESENCE_MODE|"
+    r"EXTENSION_STATE_MACHINE_PARAMETERS))\(([^)]*)\)\n(\{.*?\n\})", source, re.S)
+assert len(callbacks) == 8
+declarations = "\n".join(f"IOReturn {name}({args});" for name, args, _ in callbacks)
+implementations = "\n".join(f"IOReturn MtkAWDLInterface::{name}({args})\n{body}"
+                            for name, args, body in callbacks)
+
 test = r"""
 #include <cassert>
 #include <cstddef>
@@ -38,6 +49,93 @@ test = r"""
 #include "MtkAwdlConfiguration.hpp"
 
 #if __IO80211_TARGET == __MAC_26_0
+struct MtkAWDLInterface {
+    MtkAwdlConfiguration configuration;
+    bool locked = false;
+    IOReturn record(const char *) { assert(!locked); return kIOReturnUnsupported; }
+    template<class Action> IOReturn configure(const char *, Action run)
+    {
+        assert(!locked);
+        locked = true;
+        auto rv = run();
+        locked = false;
+        return rv;
+    }
+""" + declarations + r"""
+};
+""" + implementations + r"""
+static void testControlCallbacks()
+{
+    MtkAWDLInterface iface;
+    apple80211_awdl_peer_traffic_registration reg{}, saved{};
+    reg.name_len = 7;
+    memcpy(reg.name, "AirDrop", 7);
+    for (uint32_t version : {0u, 1u}) {
+        reg.version = version;
+        memset(reg.peer, version ? 0xff : 0, 6);
+        reg.active = version;
+        assert(iface.configuration.setTraffic(&reg) == kIOReturnSuccess);
+        assert(!iface.configuration.traffic.read(&saved) && saved.active == version &&
+               !memcmp(saved.peer, reg.peer, 6) && !memcmp(saved.name, "AirDrop", 7));
+    }
+    reg.name_len = 129;
+    assert(iface.configuration.setTraffic(&reg) == kIOReturnBadArgument);
+    apple80211_peer_cache_control cache{1, 2, {2,3,4,5,6,7}}, read{};
+    assert(!iface.configuration.peerCache.set(&cache) && !iface.configuration.peerCache.read(&read));
+    assert(read.operation == 2 && !memcmp(cache.peer, read.peer, 6));
+    apple80211_awdl_election_params election = {}, got = {};
+    static_assert(sizeof(election) == 56 && offsetof(apple80211_awdl_election_params, top_master) == 0x16,
+                  "25G332 IOC 155 envelope");
+    assert(iface.getAWDL_ELECTION_PARAMS(&got) == kIOReturnNotReady);
+    auto *bytes = reinterpret_cast<uint8_t *>(&election);
+    for (size_t i = 4; i < sizeof(election); ++i) bytes[i] = uint8_t(i + 1);
+    assert(iface.setAWDL_ELECTION_PARAMS(&election) == kIOReturnSuccess);
+    election.version = 2;
+    assert(iface.setAWDL_ELECTION_PARAMS(&election) == kIOReturnBadArgument);
+    election.version = 1;
+    assert(iface.getAWDL_ELECTION_PARAMS(&got) == kIOReturnSuccess);
+    assert(std::memcmp(&got, &election, sizeof(got)) == 0);
+    assert(iface.getAWDL_ELECTION_PARAMS(nullptr) == kIOReturnBadArgument);
+    assert(iface.setAWDL_ELECTION_PARAMS(nullptr) == kIOReturnBadArgument);
+
+    apple80211_awdl_af_tx_mode af = {0, 0xfedcba98}, afReply = {};
+    assert(iface.getAWDL_AF_TX_MODE(&afReply) == kIOReturnSuccess && !afReply.mode);
+    assert(iface.setAWDL_AF_TX_MODE(&af) == kIOReturnSuccess);
+    af = {2, 0};
+    assert(iface.setAWDL_AF_TX_MODE(&af) == kIOReturnBadArgument);
+    assert(iface.setAWDL_AF_TX_MODE(nullptr) == kIOReturnBadArgument);
+    assert(iface.getAWDL_AF_TX_MODE(nullptr) == kIOReturnBadArgument);
+    assert(iface.getAWDL_AF_TX_MODE(&afReply) == kIOReturnSuccess && afReply.version == 1 &&
+           afReply.mode == 0xfedcba98);
+
+    apple80211_awdl_presence_mode presence = {0, 4}, presenceReply = {};
+    assert(iface.getAWDL_PRESENCE_MODE(&presenceReply) == kIOReturnNotReady);
+    assert(iface.setAWDL_PRESENCE_MODE(&presence) == kIOReturnSuccess);
+    presence.mode = 5;
+    assert(iface.setAWDL_PRESENCE_MODE(&presence) == kIOReturnBadArgument);
+    presence.mode = 0;
+    assert(iface.setAWDL_PRESENCE_MODE(&presence) == kIOReturnBadArgument);
+    presence = {2, 1};
+    assert(iface.setAWDL_PRESENCE_MODE(&presence) == kIOReturnBadArgument);
+    assert(iface.getAWDL_PRESENCE_MODE(&presenceReply) == kIOReturnSuccess && presenceReply.version == 1 &&
+           presenceReply.mode == 4);
+    assert(iface.setAWDL_PRESENCE_MODE(nullptr) == kIOReturnBadArgument);
+    assert(iface.getAWDL_PRESENCE_MODE(nullptr) == kIOReturnBadArgument);
+
+    apple80211_awdl_extension_state_machine_parameter ext = {1, 0, 15, 64, 255}, extReply = {};
+    assert(iface.getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(&extReply) == kIOReturnNotReady);
+    assert(iface.setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(&ext) == kIOReturnSuccess);
+    ext.unk3 = 256;
+    assert(iface.setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(&ext) == kIOReturnBadArgument);
+    ext.unk3 = 64;
+    ext.version = 2;
+    assert(iface.setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(&ext) == kIOReturnBadArgument);
+    ext.version = 1;
+    assert(iface.getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(&extReply) == kIOReturnSuccess);
+    assert(std::memcmp(&ext, &extReply, sizeof(ext)) == 0);
+    assert(iface.setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(nullptr) == kIOReturnBadArgument);
+    assert(iface.getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(nullptr) == kIOReturnBadArgument);
+}
 static_assert(sizeof(apple80211_channel_sequence) == 12, "Tahoe sequence entry");
 static_assert(sizeof(apple80211_awdl_sync_state) == 24, "Tahoe sync state");
 static_assert(offsetof(apple80211_awdl_sync_state, flags) == 16, "Tahoe sync flags");
@@ -56,6 +154,9 @@ static_assert(offsetof(apple80211_awdl_oob_request, data) == 48, "Sequoia inline
 static_assert(sizeof(apple80211_awdl_sync_channel_sequence) == 0x190, "Sequence envelope");
 int main()
 {
+#if __IO80211_TARGET == __MAC_26_0
+    testControlCallbacks();
+#endif
     MtkAwdlConfiguration config;
     apple80211_awdl_sync_channel_sequence sequence = {}, reply = {};
     assert(config.readSequence(&reply) == kIOReturnNotReady);
@@ -221,7 +322,7 @@ with tempfile.TemporaryDirectory(prefix="mtk-awdl-config-") as temporary:
     (directory / "Airport/apple80211_ioctl.h").touch()
     (directory / "IOKit/IOReturn.h").write_text(
         "#pragma once\nusing IOReturn = int;\n"
-        "enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnNotReady };\n"
+        "enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnNotReady, kIOReturnUnsupported };\n"
     )
     source = directory / "test.cpp"
     source.write_text(test)

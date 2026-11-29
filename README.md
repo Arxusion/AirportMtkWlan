@@ -31,8 +31,8 @@ The repository builds two front-ends:
 | **Network Roaming** | ✅ | Band steering preferring 5 GHz when within 15 dBm RSSI of 2.4 GHz |
 | **802.11ax (HE)** | ✅ | Wi-Fi 6 HE association, 256 BlockAck window, and A-MSDU reassembly enabled |
 | **Apple Instant Hotspot** | ✅ | Native Apple Device (`0x0A`) & Hotspot (`0x0B`) Vendor IEs in 802.11 Association Requests |
-| **Apple Continuity / AWDL** | 🧪 Beta (`v2.3.3-awdl-beta1`) | Native virtual `awdl0` (`IO80211AWDLProtocol` + HW OMAC `HW_BSSID_1`), scoped `fe80::%awdl0/64` & peer NDP neighbor routing, Connac2 OFDM/HT rate ladder, Tahoe ABI structs (disabled in `v2.3.2` Wi-Fi Only) |
-| **Bluetooth Companion** | ✅ | Supported via companion `SimpleMtkBtFw.kext` and `SimpleMtkBtPatcher.kext` |
+| **Apple Continuity / AWDL** | 🧪 Beta (`v2.3.5-awdl-beta1`) | Native virtual `awdl0` (`IO80211AWDLProtocol` + HW OMAC `HW_BSSID_1`), VHT80 2SS + single-channel HE negotiation, hardware A-MPDU (`WCID 14`), `fe80::%awdl0/64` NDP routing, and live `MtkAwdlTune` diagnostics (disabled in `v2.3.4` Wi-Fi Only) |
+| **Bluetooth Companion** | ✅ | Unified `AirportMtkBtFw.kext` + `AirportMtkBtPatcher.kext` v2.3.5 (WMT/HCI handoff + Tahoe `SRS_7922` Continuity ExtAdv BLE for MT7921/MT7922; bundled in `v2.3.5-awdl-beta1` and standalone `AirportMtkBt-v2.3.5.zip`, replaces `BlueToolFixup`) |
 
 ---
 
@@ -54,23 +54,23 @@ The repository builds two front-ends:
 ## Installation Guide (OpenCore)
 
 ### Option A: Graphical OpenCore Installer (Recommended)
-Download **`AirportMtkWlan-WiFi-Installer-v2.3.2.zip`** (for daily Wi-Fi) or **`AirportMtkWlan-AWDL-Beta-Installer-v2.3.3.zip`** (for AWDL testing) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
+Download **`AirportMtkWlan-WiFi-Installer-v2.3.4.zip`** (for daily Wi-Fi) or **`AirportMtkWlan-AWDL-Beta-Installer-v2.3.5.zip`** (All 3: Wi-Fi + Bluetooth + AWDL Beta) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
 > [!TIP]
 > **Two Release Tracks**:
-> * Use the **Wi-Fi Only Stable Release (`v2.3.2`)** if you need working daily Wi-Fi and do not want to test AWDL right now (AWDL is disabled and Bluetooth kexts are left untouched).
-> * Use the separate **AWDL Beta Phase Release (`v2.3.3-awdl-beta1`)** only if you want to test experimental AirDrop / Continuity / AWDL (requires OpenCore `DisableIoMapper`, macOS 15.2+ Sequoia or macOS 26 Tahoe; Bluetooth remains untouched), and attach a redacted archive from **Grab Full Logs (Admin · Recommended)** / `sudo ./tools/mtk-grab-logs.sh` if any issue occurs.
+> * Use the **Wi-Fi Only Stable Release (`v2.3.4`)** if you need fast, reliable daily Wi-Fi without experimental AWDL (AWDL is disabled and Bluetooth kexts are left untouched). Includes raw cacheable RX ring + TX/RX Block Ack throughput fixes.
+> * Use the separate **All 3 Beta Release (`v2.3.5-awdl-beta1`)** to test experimental AirDrop / Continuity / AWDL (requires OpenCore `DisableIoMapper`, macOS 15.2+ Sequoia or macOS 26 Tahoe). **`v2.3.5-awdl-beta1` bundles `AirportMtkBtFw.kext` and `AirportMtkBtPatcher.kext`** for native Continuity BLE discovery (replaces `BlueToolFixup.kext`, Intel/Broadcom BT kexts, and `-ibtcompatbeta`). Attach a redacted archive from **Grab Full Logs (Admin · Recommended)** / `sudo ./tools/mtk-grab-logs.sh` if any issue occurs.
 
 - Launch `AirportMtkWlan Installer.app`
-- Select your target OpenCore EFI partition (or click **Browse...** to locate your `EFI/OC` folder)
+- Select your target OpenCore EFI partition (or click **Mount System EFI** / **Browse...** to locate `EFI/OC`)
 - Choose your OS flavor (`macOS 26 Tahoe` or `macOS 15 Sequoia`, or `SimpleMtkWlan`)
-- Click **Deploy Wi-Fi-Only Kext to EFI** (or **Deploy AWDL Beta Wi-Fi Kext to EFI** in the AWDL Beta app) — the app installs the matching Wi-Fi kext, enables `DisableIoMapper`, backs up `config.plist`, and configures OpenCore automatically (leaving Bluetooth untouched).
+- Click **Deploy Wi-Fi-Only Kext to EFI** (or **Deploy All 3 (Wi-Fi + BT + AWDL Beta) to EFI** in the All-3 Beta app) — the app installs the matching Wi-Fi kext (and Bluetooth suite in All-3 Beta while disabling conflicting BT kexts), enables `DisableIoMapper`, backs up `config.plist`, and configures OpenCore automatically.
 
 ### Option B: Manual Installation
 
 1. Download the release package matching your macOS version and track from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases):
-   * **Daily Wi-Fi (Recommended)**: `AirportMtkWlan-Tahoe-WiFi-v2.3.2.zip` (**macOS 26 Tahoe**), `AirportMtkWlan-Sequoia-WiFi-v2.3.2.zip` (**macOS 15 Sequoia 15.2+**), or `SimpleMtkWlan-v2.3.2.zip` (**macOS 14 Sonoma / 13 Ventura or earlier** with [SimpleMTK](https://github.com/laobamac/SimpleMTKClient))
-   * **AWDL Beta Phase (`v2.3.3-awdl-beta1`)**: `AirportMtkWlan-Tahoe-AWDL-Beta-v2.3.3.zip` (**macOS 26 Tahoe**) or `AirportMtkWlan-Sequoia-AWDL-Beta-v2.3.3.zip` (**macOS 15 Sequoia 15.2+**)
-2. Extract and place `AirportMtkWlan.kext` into your EFI directory: `EFI/OC/Kexts/`.
+   * **Daily Wi-Fi (Recommended, `v2.3.4`)**: `AirportMtkWlan-Tahoe-WiFi-v2.3.4.zip` (**macOS 26 Tahoe**), `AirportMtkWlan-Sequoia-WiFi-v2.3.4.zip` (**macOS 15 Sequoia 15.2+**), or `SimpleMtkWlan-v2.3.4.zip` (**macOS 14 Sonoma / 13 Ventura or earlier** with [SimpleMTK](https://github.com/laobamac/SimpleMTKClient))
+   * **All 3 Beta (`v2.3.5-awdl-beta1`)**: `AirportMtkWlan-Tahoe-AWDL-Beta-v2.3.5.zip` (**macOS 26 Tahoe**) or `AirportMtkWlan-Sequoia-AWDL-Beta-v2.3.5.zip` (**macOS 15 Sequoia 15.2+**), plus **`AirportMtkBt-v2.3.5.zip`** (`AirportMtkBtFw.kext` + `AirportMtkBtPatcher.kext` — load `Lilu.kext` before `AirportMtkBtPatcher.kext`, and remove/disable `BlueToolFixup.kext`)
+2. Extract and place the `.kext` bundles into your EFI directory: `EFI/OC/Kexts/`.
 3. Add the kernel extension entry to your `config.plist` under `Kernel -> Add`:
 
 #### For macOS 15 Sequoia:
@@ -150,10 +150,16 @@ Optional boot arguments can be added to `boot-args` in OpenCore:
 * `-noht40` — Restricts 802.11n to 20 MHz channel width.
 * `-mtknoamsdu` — Disables hardware TX A-MSDU inside A-MPDU aggregation.
 * `-mtknoawdl` — Disables virtual `awdl0` interface initialization even in the AWDL Beta build.
+* `-mtkawdlforce` — *(AWDL Beta)* Allows AWDL arming on unverified Tahoe minor builds when vtable validation passes.
+* `amtk_awdl_he=0|1` — *(AWDL Beta, default `1`)* Enables single-channel Wi-Fi 6 HE negotiation with automatic VHT fallback.
+* `amtk_awdl_ba=0|1` / `amtk_awdl_rx_ba=0|1` — *(AWDL Beta, default `1`)* Controls AWDL TX/RX Block Ack sessions on `WCID 14`.
+* `amtk_awdl_bw=20|40|80` — *(AWDL Beta, default `80`)* Caps AWDL channel bandwidth (MHz).
 * `amtk_awdl_ndp=0` — *(AWDL Beta)* Disables kernel `PF_ROUTE` `fe80::%awdl0/64` & permanent peer NDP neighbor injection.
 * `amtk_awdl_rate=0` — *(AWDL Beta)* Disables adaptive AWDL unicast TX rate scaling (pins to 6 Mbps OFDM).
 * `amtk_awdl_ht=0` — *(AWDL Beta)* Caps adaptive AWDL unicast TX rates at 54 Mbps OFDM (disables 5 GHz HT MCS7).
 * `amtk_awdl_standalone=0` — *(AWDL Beta)* Disables unassociated / standalone AWDL TX & action RX on channel `6`.
+* `-mtkbtno7921srs` — *(Bluetooth)* Disables mapping non-BAM MT7921 USB IDs to Apple `SRS_7922` (falls back to third-party BCM mode).
+* `-smbtcompatoff` — Disables `AirportMtkBtPatcher` hooks cleanly.
 * `-mtkwlanoff` — Emergency safe-boot flag: parks the driver and halts initialization without panicking.
 
 ---
@@ -193,19 +199,17 @@ AIRPORT_OS=tahoe ./build-macos.sh Release AirportMtkWlan
 
 ---
 
-## Credits & Upstream Acknowledgements
+## Upstream Credits & License
 
-* **[laobamac (王孝慈)](https://github.com/laobamac)** — Original creator of SimpleMtkWlan, SimpleMTK, and contributor to Tahoe/Sequoia WCL native Wi-Fi architecture.
-* **[zxystd (钟先耀)](https://github.com/OpenIntelWireless/itlwm)** — Pioneer of the macOS `net80211` kernel port and AirportItlwm framework.
-* **[pengubow](https://github.com/pengubow/SimpleMtkWlan)** — MediaTek HAL integration for AirportItlwm WCL front-end.
-* **[flxxxxddd](https://github.com/flxxxxddd/SimpleMtkWlan)** — MT7921/RZ608 bringing up, 802.11n/ac aggregation, and initial Tahoe build support.
-* **[Aswini Soni (Arxusion)](https://github.com/Arxusion)** — WPA2/WPA3 transition mode & WPA2-Enterprise fixes, PMF/MFP & WCL stability improvements, country/band NVRAM fixes, and release packaging.
-* **[yusufcanyavic](https://github.com/yusufcanyavic/YYavicWiFi)** (`GPL-3.0-or-later`) — 256-entry RX BlockAck reorder window and 100 ms gap timeout, HE STA firmware TLV builder (`mwx_yy_sta_he_tlv`), and RX A-MSDU reassembly (`mwx_amsdu_*`).
-* **OpenBSD & Linux mt76 Developers** — Hardware reference and `mwx(4)` driver implementation.
-* **[Acidanthera](https://github.com/acidanthera)** — `MacKernelSDK` and the OpenCore bootloader ecosystem.
+**AirportMtkWlan** (`AirportMtkWlan`, `AirportMtkBt`, and the OpenCore Graphical Installer) is developed and maintained by **[Aswini Soni (Arxusion)](https://github.com/Arxusion)** and distributed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.
 
----
+Upstream open-source foundations and license notices preserved in this repository:
 
-## License
+* **[laobamac (王孝慈)](https://github.com/laobamac)** — Upstream `SimpleMtkWlan` (`GPL-3.0`) and Sequoia/Tahoe WCL Wi-Fi architecture.
+* **[zxystd (钟先耀)](https://github.com/OpenIntelWireless/itlwm)** — Upstream `net80211` / `AirportItlwm` (`GPL-2.0` / `GPL-3.0`).
+* **[pengubow](https://github.com/pengubow/SimpleMtkWlan)** & **[flxxxxddd](https://github.com/flxxxxddd/SimpleMtkWlan)** — Upstream MediaTek WCL bring-up work.
+* **[yusufcanyavic](https://github.com/yusufcanyavic/YYavicWiFi)** (`GPL-3.0-or-later`) — 256-entry RX BlockAck reorder window, HE STA firmware TLV builder, and RX A-MSDU reassembly.
+* **OpenBSD & Linux `mt76`** — Hardware register/programming reference and `mwx(4)` driver (`ISC` / `GPL-2.0`).
+* **[Acidanthera](https://github.com/acidanthera)** — `MacKernelSDK` and `OpenCore` (`BSD-3-Clause`).
 
-This project is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)**. See [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md) for complete terms and upstream source attributions. Individual files retain their original copyright and license notices, and embedded MediaTek firmware binaries remain under their respective vendor redistribution licenses.
+See [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md) for complete terms and upstream source attributions. Individual files retain their original copyright and license notices, and embedded MediaTek firmware binaries remain under their respective vendor redistribution licenses.
