@@ -326,4 +326,17 @@ done
 grep -q "oc-space-ok" "$OUT_SPACE/disk0s1-opencore-2026-11-11_01.txt_" || grep -q "oc-space-ok" "$OUT_SPACE"/disk0s1-opencore-*
 grep -q "panic-space-ok" "$OUT_SPACE"/disk0s1-panic-*
 
-echo "PASS: grab-logs-test verified collection, verdicts, repeat squashing, and secret redaction"
+# 5. Assert AuxKC/boot-log collision detection catches duplicate kexts (e.g. mtkwm/AirportMtkWlan)
+COLLISION_FX="$TMP/collision-fixture"
+cp -R "$FX" "$COLLISION_FX"
+echo "2026-11-11 10:01:05.000 Df kernel: OSMetaClass: Kext com.mt76wm.mtkwm class MtkHalService is a duplicate; kext com.flxxxxddd.AirportMtkWlan already has a class by that name." >> "$COLLISION_FX/kernel_log.txt"
+COLLISION_TAR="$TMP/collision.tar.gz"
+COLLISION_EXTRACT="$TMP/collision-extract"
+mkdir -p "$COLLISION_EXTRACT"
+MTK_DIAG_FIXTURE_DIR="$COLLISION_FX" "$GRABBER" --quiet --no-efi --timeout 30 --session-log "$COLLISION_FX/session.log" --out "$COLLISION_TAR" >/dev/null
+tar -xzf "$COLLISION_TAR" -C "$COLLISION_EXTRACT"
+COLLISION_BUNDLE=$(find "$COLLISION_EXTRACT" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+grep -q "diag: auxkc-conflict present" "$COLLISION_BUNDLE/00-summary.txt"
+grep -q "boot-collision:" "$COLLISION_BUNDLE/00-summary.txt"
+
+echo "PASS: grab-logs-test verified collection, verdicts, repeat squashing, collision detection, and secret redaction"

@@ -740,19 +740,113 @@ public class EFIManager {
     }
     
     // MARK: - Extension Folder Conflict Check & Fix
-    
-    public func hasLibraryExtensionsConflict() -> Bool {
-        let fm = FileManager.default
-        return fm.fileExists(atPath: "/Library/Extensions/AirportMtkWlan.kext") ||
-               fm.fileExists(atPath: "/Library/Extensions/SimpleMtkWlan.kext")
+
+    private static let conflictingKextNames: Set<String> = [
+        "airportmtkwlan", "simplemtkwlan", "mtkwm", "mtkwirelesswifi"
+    ]
+
+    private static let conflictingBundleIDs: Set<String> = [
+        "com.flxxxxddd.AirportMtkWlan",
+        "com.mt76wm.mtkwm",
+        "com.zxystd.AirportMtkWlan",
+        "com.arxusion.AirportMtkWlan",
+        "org.arxusion.AirportMtkWlan"
+    ]
+
+    private let auxKCConflictLock = NSLock()
+    private var cachedAuxKCConflicts: [String]?
+
+    private static func isConflictingIdentifier(_ bundleID: String) -> Bool {
+        return conflictingBundleIDs.contains(bundleID) ||
+            bundleID.localizedCaseInsensitiveContains("AirportMtkWlan") ||
+            bundleID.localizedCaseInsensitiveContains("SimpleMtkWlan") ||
+            bundleID.localizedCaseInsensitiveContains("mtkwm")
     }
-    
+
+    /// Returns paths to MediaTek Wi-Fi/HAL kext bundles in `/Library/Extensions` that collide with OpenCore injection.
+    public func conflictingLibraryExtensionPaths() -> [String] {
+        let fm = FileManager.default
+        let baseDir = "/Library/Extensions"
+        guard let entries = try? fm.contentsOfDirectory(atPath: baseDir) else {
+            return []
+        }
+        var conflicts: [String] = []
+        for entry in entries.sorted() where entry.lowercased().hasSuffix(".kext") {
+            let fullPath = "\(baseDir)/\(entry)"
+            let stem = String(entry.dropLast(5)).lowercased()
+            let nameMatched = Self.conflictingKextNames.contains { stem == $0 || stem.hasPrefix($0) }
+            let plistPath = "\(fullPath)/Contents/Info.plist"
+            let bundleID = (NSDictionary(contentsOfFile: plistPath)?["CFBundleIdentifier"] as? String) ?? ""
+            if nameMatched || (!bundleID.isEmpty && Self.isConflictingIdentifier(bundleID)) {
+                conflicts.append(fullPath)
+            }
+        }
+        return conflicts
+    }
+
+    /// Returns cached conflicting MediaTek entries baked into `/Library/KernelCollections/AuxiliaryKernelExtensions.kc`.
+    public func conflictingAuxKCEntries(forceRefresh: Bool = false) -> [String] {
+        auxKCConflictLock.lock()
+        if !forceRefresh, let cached = cachedAuxKCConflicts {
+            auxKCConflictLock.unlock()
+            return cached
+        }
+        auxKCConflictLock.unlock()
+
+        let auxkcPath = "/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+        var entries: [String] = []
+        if FileManager.default.fileExists(atPath: auxkcPath) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/kmutil")
+            process.arguments = ["inspect", "-a", "x86_64", "-A", auxkcPath]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = Pipe()
+            if (try? process.run()) != nil {
+                process.waitUntilExit()
+                let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                for raw in output.components(separatedBy: CharacterSet.newlines) {
+                    let line = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+                    guard !line.isEmpty else { continue }
+                    let cols = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+                    if let bid = cols.first.map(String.init), Self.isConflictingIdentifier(bid) {
+                        entries.append(line)
+                    }
+                }
+            }
+        }
+
+        auxKCConflictLock.lock()
+        cachedAuxKCConflicts = entries
+        auxKCConflictLock.unlock()
+        return entries
+    }
+
+    public func hasLibraryExtensionsConflict() -> Bool {
+        return !conflictingLibraryExtensionPaths().isEmpty || !conflictingAuxKCEntries().isEmpty
+    }
+
     public func purgeLibraryExtensionsConflict(logger: @escaping (String) -> Void) -> Bool {
-        logger("Purging conflicting kexts from /Library/Extensions (AuxKC)...")
+        let paths = conflictingLibraryExtensionPaths()
+        let auxEntries = conflictingAuxKCEntries(forceRefresh: true)
+        guard !paths.isEmpty || !auxEntries.isEmpty else {
+            logger("No conflicting MediaTek Wi-Fi kexts found in /Library/Extensions or AuxKC.")
+            return true
+        }
+        if !paths.isEmpty {
+            logger("Purging conflicting kexts from /Library/Extensions (AuxKC): \(paths.joined(separator: ", "))")
+        }
+        if !auxEntries.isEmpty {
+            logger("Detected AuxKC entries to clear via rebuild: \(auxEntries.joined(separator: " | "))")
+        }
+        let quotedPaths = paths.map { "'\($0.replacingOccurrences(of: "'", with: "'\\''"))'" }.joined(separator: " ")
+        let removeCmd = paths.isEmpty ? "" : "rm -rf \(quotedPaths) && "
+        let shellCmd = "\(removeCmd)kmutil clear-staging 2>&1"
+        let escapedCmd = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
-        do shell script "rm -rf /Library/Extensions/AirportMtkWlan.kext /Library/Extensions/SimpleMtkWlan.kext && kmutil clear-staging 2>&1" with administrator privileges
+        do shell script "\(escapedCmd)" with administrator privileges
         """
-        
+
         var error: NSDictionary?
         if let appleScript = NSAppleScript(source: script) {
             appleScript.executeAndReturnError(&error)
@@ -761,7 +855,11 @@ public class EFIManager {
                 logger("ERROR: Failed to clean /Library/Extensions: \(msg)")
                 return false
             } else {
-                logger("Successfully removed conflicting /Library/Extensions kexts and cleared AuxKC staging cache!")
+                let remaining = conflictingAuxKCEntries(forceRefresh: true)
+                logger("Cleared /Library/Extensions conflicts and AuxKC staging cache.")
+                if !remaining.isEmpty {
+                    logger("NOTE: Remove or disable remaining external kext approvals shown by AuxKC, then rebuild AuxKC (`sudo kmutil install --update-all --volume-root /` or toggle Extensions in System Settings): \(remaining.joined(separator: " | "))")
+                }
                 return true
             }
         }

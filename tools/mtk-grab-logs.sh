@@ -467,9 +467,15 @@ fi
     printf '%s\n' "$KMUTIL_LOADED" | grep -iE 'mtk|airport|itlwm|80211|skywalk|lilu|amfi|restrict|virtualsmc|smc|whatevergreen|bluetool|brcm|usb|ethernet|pci|vtd' || echo "(no matching loaded kexts)"
     echo
     echo "== /Library/Extensions Conflict Check (AuxKC vs OpenCore)"
-    ls -la /Library/Extensions 2>&1 | grep -iE 'total|mtk|airport|itlwm|brcm|80211' || echo "(no Wi-Fi kexts in /Library/Extensions)"
-    if [ -f /Library/KernelCollections/AuxiliaryKernelExtensions.kc ]; then
+    if [ -z "$FIXTURE_DIR" ] && [ -d /Library/Extensions ]; then
+        ls -la /Library/Extensions 2>&1 | grep -iE 'total|mtk|airport|itlwm|brcm|80211' || echo "(no Wi-Fi kexts in /Library/Extensions)"
+    else
+        echo "(skipped live /Library/Extensions scan in fixture mode)"
+    fi
+    if [ -z "$FIXTURE_DIR" ] && [ -f /Library/KernelCollections/AuxiliaryKernelExtensions.kc ]; then
         bounded 20 kmutil inspect -a x86_64 -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc 2>&1 | grep -iE 'mtk|airport|itlwm' || echo "(no MediaTek kext in AuxKC)"
+    elif [ -n "$FIXTURE_DIR" ] && [ -f "$FIXTURE_DIR/auxkc_inspect.txt" ]; then
+        cat "$FIXTURE_DIR/auxkc_inspect.txt"
     else
         echo "(AuxiliaryKernelExtensions.kc not present)"
     fi
@@ -1156,9 +1162,38 @@ PCI_SUMMARY=$(awk '
 [ -n "$PCI_SUMMARY" ] || PCI_SUMMARY="none"
 MTK_PCI_COUNT=$(grep -c '"vendor-id" = <c3140000>' "$ROOT_DIR/02-hardware-pci-ioreg.txt" 2>/dev/null || true)
 [ -n "$MTK_PCI_COUNT" ] || MTK_PCI_COUNT=0
+AUXKC_CONFLICT_ITEMS=""
+if [ -z "$FIXTURE_DIR" ] && [ -d /Library/Extensions ]; then
+    for kext in /Library/Extensions/*.kext; do
+        [ -d "$kext" ] || continue
+        kname=$(basename "$kext")
+        kbid=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$kext/Contents/Info.plist" 2>/dev/null || true)
+        kver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$kext/Contents/Info.plist" 2>/dev/null || true)
+        case "${kname}:${kbid}" in
+            *AirportMtkWlan*|*SimpleMtkWlan*|*mtkwm*|*MtkWireless*|*com.flxxxxddd.AirportMtkWlan*|*com.mt76wm.mtkwm*|*com.zxystd.AirportMtkWlan*|*arxusion.AirportMtkWlan*)
+                item="$kname${kbid:+[$kbid${kver:+ $kver}]}"
+                AUXKC_CONFLICT_ITEMS="${AUXKC_CONFLICT_ITEMS:+$AUXKC_CONFLICT_ITEMS, }$item"
+                ;;
+        esac
+    done
+fi
+AUXKC_EMBEDDED=$(awk '
+    /^== \/Library\/Extensions Conflict Check/ { in_sec=1; next }
+    in_sec && /^$/ { exit }
+    in_sec && /(AirportMtkWlan|SimpleMtkWlan|com\.mt76wm\.mtkwm|mtkwm|MtkWireless)/ && !/^\(/ {
+        gsub(/[[:space:]]+/, " "); gsub(/^ | $/, "")
+        out = out (out ? ", " : "") $1 "(" $2 ")"
+    }
+    END { print out }
+' "$ROOT_DIR/01-system-boot.txt" 2>/dev/null || true)
+BOOT_COLLISION=$(grep -m1 -E "(AirportMtkWlan|SimpleMtkWlan|mtkwm|MtkHalService).*(Refusing new kext|already have loaded|already has a class by that name)|(Refusing new kext|already has a class by that name).*(AirportMtkWlan|SimpleMtkWlan|mtkwm|MtkHalService)" "$ROOT_DIR/05-kernel-log-boot.txt" 2>/dev/null | tr -s ' ' | cut -c1-120 || true)
 AUXKC_CONFLICT="none"
-if ls /Library/Extensions/AirportMtkWlan.kext /Library/Extensions/SimpleMtkWlan.kext >/dev/null 2>&1; then
-    AUXKC_CONFLICT="present (/Library/Extensions)"
+if [ -n "$AUXKC_CONFLICT_ITEMS" ] || [ -n "$AUXKC_EMBEDDED" ] || [ -n "$BOOT_COLLISION" ]; then
+    parts=""
+    [ -n "$AUXKC_CONFLICT_ITEMS" ] && parts="/Library/Extensions: $AUXKC_CONFLICT_ITEMS"
+    [ -n "$AUXKC_EMBEDDED" ] && parts="${parts:+$parts; }auxkc: $AUXKC_EMBEDDED"
+    [ -n "$BOOT_COLLISION" ] && parts="${parts:+$parts; }boot-collision: $BOOT_COLLISION"
+    AUXKC_CONFLICT="present ($parts)"
 fi
 OC_VER=$(nvram 4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:opencore-version 2>/dev/null | cut -f2- || echo "absent")
 BOOT_ARGS_RAW=$(nvram boot-args 2>/dev/null | cut -f2- || echo "none")
