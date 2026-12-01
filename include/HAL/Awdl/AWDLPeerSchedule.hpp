@@ -109,7 +109,7 @@ struct PeerWindowEvidence {
     bool reliable() const { return samples >= 8 && matches() * 4 >= unsigned(samples) * 3; }
 
     bool reanchor(bool continuousSequence) {
-        if (continuousSequence && reliable()) return true;
+        if (continuousSequence && samples > 0) return true;
         *this = {};
         return false;
     }

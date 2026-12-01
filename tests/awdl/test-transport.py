@@ -118,6 +118,15 @@ static void testSequenceTransition()
     assert(evidence.reanchor(peer.known()) && evidence.matches() == 8);
     state.refreshLimit(switched, peer.pauseLimitDataUS(switched, earlyUS, lateUS));
 
+    // Warmup evidence (1..7 samples) before a continuous sequence update is preserved.
+    PeerWindowEvidence warmup;
+    for (unsigned i = 0; i < 4; ++i)
+        warmup.add(true);
+    assert(!warmup.reliable() && warmup.reanchor(true) && warmup.samples == 4);
+    for (unsigned i = 0; i < 4; ++i)
+        warmup.add(true);
+    assert(warmup.reliable() && warmup.matches() == 8);
+
     const uint64_t resume = away + 6 * peer.eawUS + lateUS;
     assert(state.limitUS > oldLimit && start + state.limitUS == resume + 4000);
     for (uint64_t now = switched; now < resume; ++now) {

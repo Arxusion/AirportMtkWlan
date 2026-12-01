@@ -16,8 +16,10 @@
    - Enables 3839 B hardware TX A-MSDU inside AWDL A-MPDU (`amtk_awdl_amsdu=1` by default; `amtk_awdl_amsdu=0` to opt out), synchronous `onTxCompleted()` data pump, batched AWDL RX delivery, and widened `TxBa` drain/commit windows.
 2. **Bluetooth `STATUS 712` / `reason=654` Crash-Loop Fix (`AirportMtkBtPatcher` v2.3.7)** *(PR #44)*:
    - Patches `DisableEnhancedConnections` (`0x2043` / `0x2085`) in `bluetoothd` alongside `DisableExtScans` so LE connections use Legacy `LE Create Connection` (`0x200D`), preventing 10-second `bluetoothd` restarts on Wi-Fi switches while keeping native `SRS_7922` extended advertising sets enabled.
-3. **RX A-MSDU Subframe Validation & Installer NVRAM Automation**:
+3. **RX A-MSDU Subframe Validation, AWDL Warmup Fix & Installer/Diagnostics Hardening**:
    - Includes all **`v2.3.6`** Wi-Fi RX A-MSDU length (`8..2304 B`) and LLC/SNAP (`0xaa 0xaa 0x03`) validation fixes (`PR #42` by `Giraffe12311`) plus automatic `bt_pcie_srs=1 bt-transport-override=0` injection in `EFIManager.swift`.
+   - Preserves `PeerWindowEvidence` warmup samples across continuous `Update::Sequence` slot changes so `MtkAwdlDataPauses` converges faster when peers adjust slots.
+   - Expands `EFIManager.swift` and `mtk-grab-logs.sh` to detect conflicting `com.mt76wm.mtkwm` (`mtkwm.kext`), `/Library/Extensions/*.kext`, and embedded `AuxiliaryKernelExtensions.kc` entries.
 
 ---
 
@@ -29,7 +31,9 @@
 ### What's New in v2.3.6
 1. **RX A-MSDU Subframe Length & LLC/SNAP Validation (`mt7921_mac_fill_rx`)**:
    - Rejects malformed hardware-split A-MSDU subframes whose candidate offset produces an invalid MSDU length (`< 8` or `> 2304` bytes) or lacks the `0xaa 0xaa 0x03` LLC/SNAP header before trimming, preventing corrupt frames from reaching `net80211` (*PR #42 by Giraffe12311*, verified with host ASan/UBSan test `test_amsdu_sublen.py`).
-2. **Credits & Release Notes Attribution**:
+2. **Installer & Diagnostics AuxKC Conflict Detection**:
+   - Updated Graphical Installer (`EFIManager.swift`) and `mtk-grab-logs.sh` to catch conflicting `mtkwm` / `AirportMtkWlan` copies in `/Library/Extensions` or `AuxiliaryKernelExtensions.kc` plus boot-log collision lines.
+3. **Credits & Release Notes Attribution**:
    - Integrates `PR #40` attribution in `CREDITS.md` and `dist/RELEASE_NOTES.md`.
 
 ---
