@@ -39,7 +39,7 @@ int main() {
         m.bytes[0] = 0x88; m.bytes[4] = 2;
         auto *sub = m.bytes.data() + 26 + pad;
         sub[0] = group ? 0x33 : 0x06;
-        sub[6] = 0x42; sub[13] = 71; sub[14] = 0xaa;
+        sub[6] = 0x42; sub[13] = 71; sub[14] = 0xaa; sub[15] = 0xaa; sub[16] = 0x03;
         Info info{};
         assert(fill(&sc, &m, 1, &info) == 0 && info.rxi_flags == 16);
         assert(m.start == pad && mbuf_len(&m) == 26 + 14 + 71);

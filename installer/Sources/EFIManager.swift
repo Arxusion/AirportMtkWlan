@@ -535,23 +535,28 @@ public class EFIManager {
                     ])
                     logger("Configured AirportMtkBtPatcher and AirportMtkBtFw in config.plist")
 
-                    // Strip legacy Intel BT compat flag if present in NVRAM boot-args
+                    // Ensure required Tahoe SRS_7922 Bluetooth flags and strip legacy Intel BT compat flag
                     let bootUUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
-                    if var nvram = plist["NVRAM"] as? [String: Any],
-                       var nvAdd = nvram["Add"] as? [String: Any],
-                       var bootDict = nvAdd[bootUUID] as? [String: Any],
-                       let bootArgs = bootDict["boot-args"] as? String {
-                        let filtered = bootArgs.split(whereSeparator: { $0.isWhitespace })
-                            .map(String.init)
-                            .filter { $0 != "-ibtcompatbeta" }
-                        let updatedArgs = filtered.joined(separator: " ")
-                        if updatedArgs != bootArgs {
-                            bootDict["boot-args"] = updatedArgs
-                            nvAdd[bootUUID] = bootDict
-                            nvram["Add"] = nvAdd
-                            plist["NVRAM"] = nvram
-                            logger("Removed conflicting -ibtcompatbeta from NVRAM boot-args")
-                        }
+                    var nvram = (plist["NVRAM"] as? [String: Any]) ?? [:]
+                    var nvAdd = (nvram["Add"] as? [String: Any]) ?? [:]
+                    var bootDict = (nvAdd[bootUUID] as? [String: Any]) ?? [:]
+                    let origArgs = (bootDict["boot-args"] as? String) ?? ""
+                    var argTokens = origArgs.split(whereSeparator: { $0.isWhitespace })
+                        .map(String.init)
+                        .filter { $0 != "-ibtcompatbeta" }
+                    if !argTokens.contains(where: { $0.hasPrefix("bt_pcie_srs=") }) {
+                        argTokens.append("bt_pcie_srs=1")
+                    }
+                    if !argTokens.contains(where: { $0.hasPrefix("bt-transport-override=") }) {
+                        argTokens.append("bt-transport-override=0")
+                    }
+                    let updatedArgs = argTokens.joined(separator: " ")
+                    if updatedArgs != origArgs {
+                        bootDict["boot-args"] = updatedArgs
+                        nvAdd[bootUUID] = bootDict
+                        nvram["Add"] = nvAdd
+                        plist["NVRAM"] = nvram
+                        logger("Configured NVRAM boot-args for SRS_7922 Bluetooth (bt_pcie_srs=1 bt-transport-override=0)")
                     }
                 }
                 

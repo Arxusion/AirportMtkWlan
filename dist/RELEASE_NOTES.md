@@ -1,3 +1,39 @@
+## AirportMtkWlan v2.3.7-awdl-beta1 (All 3 Beta: Wi-Fi + Bluetooth + AWDL)
+
+### Overview
+**`v2.3.7-awdl-beta1`** is the updated **All 3 Beta** release bundling:
+- **`AirportMtkWlan.kext` v2.3.7** (Tahoe/Sequoia Wi-Fi 6 + AWDL/AirDrop Beta, plus `SimpleMtkWlan.kext`)
+- **`AirportMtkBtFw.kext` & `AirportMtkBtPatcher.kext` v2.3.7** (with `DisableEnhancedConnections` fix for Tahoe `STATUS 712` crash loops)
+- **Updated Graphical OpenCore Installer v2.3.7** (`AirportMtkWlan-AWDL-Beta-Installer-v2.3.7.zip`), now automatically adding `bt_pcie_srs=1 bt-transport-override=0` to OpenCore NVRAM `boot-args` when deploying Bluetooth.
+
+> [!IMPORTANT]
+> **Tahoe Bluetooth Continuity Requirement**: Make sure `BlueToolFixup.kext` is disabled and `bt_pcie_srs=1 bt-transport-override=0` is present in OpenCore `boot-args` (applied automatically by the GUI Installer).
+> If you only need stable daily Wi-Fi without experimental AWDL or Bluetooth changes, install **`v2.3.6` (Wi-Fi Only Stable)** instead.
+
+### What's New in v2.3.7-awdl-beta1
+1. **Bidirectional Wi-Fi 6 HE80 2SS + Hardware TX A-MSDU on AWDL** *(PR #44 by yuanshuai2017)*:
+   - Advertises 80 MHz `OpClass 128` (`0x80`) in AWDL `TLV 18`, aligns `getVHT_CAPABILITY()` to Apple AWDL peers, returns `kIOReturnUnsupported` from `getHE_CAPABILITY()`, and upgrades `WCID 14` in-place to `HE-SU 80 MHz 2SS` upon hardware `P-RXV` verification.
+   - Enables 3839 B hardware TX A-MSDU inside AWDL A-MPDU (`amtk_awdl_amsdu=1` by default; `amtk_awdl_amsdu=0` to opt out), synchronous `onTxCompleted()` data pump, batched AWDL RX delivery, and widened `TxBa` drain/commit windows.
+2. **Bluetooth `STATUS 712` / `reason=654` Crash-Loop Fix (`AirportMtkBtPatcher` v2.3.7)** *(PR #44)*:
+   - Patches `DisableEnhancedConnections` (`0x2043` / `0x2085`) in `bluetoothd` alongside `DisableExtScans` so LE connections use Legacy `LE Create Connection` (`0x200D`), preventing 10-second `bluetoothd` restarts on Wi-Fi switches while keeping native `SRS_7922` extended advertising sets enabled.
+3. **RX A-MSDU Subframe Validation & Installer NVRAM Automation**:
+   - Includes all **`v2.3.6`** Wi-Fi RX A-MSDU length (`8..2304 B`) and LLC/SNAP (`0xaa 0xaa 0x03`) validation fixes (`PR #42` by `Giraffe12311`) plus automatic `bt_pcie_srs=1 bt-transport-override=0` injection in `EFIManager.swift`.
+
+---
+
+## AirportMtkWlan v2.3.6 (Wi-Fi Only Stable)
+
+### Overview
+**`v2.3.6`** is the updated daily-driver **Wi-Fi Only** release for **macOS 26 Tahoe**, **macOS 15.2+ Sequoia**, and legacy **SimpleMtkWlan** setups (`WIFI_ONLY=1`, AWDL disabled, Bluetooth untouched).
+
+### What's New in v2.3.6
+1. **RX A-MSDU Subframe Length & LLC/SNAP Validation (`mt7921_mac_fill_rx`)**:
+   - Rejects malformed hardware-split A-MSDU subframes whose candidate offset produces an invalid MSDU length (`< 8` or `> 2304` bytes) or lacks the `0xaa 0xaa 0x03` LLC/SNAP header before trimming, preventing corrupt frames from reaching `net80211` (*PR #42 by Giraffe12311*, verified with host ASan/UBSan test `test_amsdu_sublen.py`).
+2. **Credits & Release Notes Attribution**:
+   - Integrates `PR #40` attribution in `CREDITS.md` and `dist/RELEASE_NOTES.md`.
+
+---
+
 ## AirportMtkWlan v2.3.5-awdl-beta1 (All 3 Beta: Wi-Fi + Bluetooth + AWDL)
 
 ### Overview

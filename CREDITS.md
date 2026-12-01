@@ -49,15 +49,17 @@ files.
   - SevenStar77777 / yuanshuai2017 (PR #27): lockless 3-state CAS descriptor cleanup, bgscan cancellation & scan-abort event notification, scan sequence masking, and association-defer state safety.
   - yuanshuai2017 (PR #28): Tahoe `IO80211AWDLProtocol` / HW OMAC bidirectional AWDL integration (for the separate AWDL Beta track).
   - netsflex (PR #29): `mwx_dma_rx_dequeue` cached `dm_mapsize` fix before `bus_dmamap_unload` (`v2.3.2` critical RX fix).
-  - Giraffe12311 (PRs #30 / #31 / #34 / #35 / #37): RX-direction WTBL
+  - Giraffe12311 (PRs #30 / #31 / #34 / #35 / #37 / #42): RX-direction WTBL
     Block Ack programming (`mwx_alloc_wtbl_ba`), open-network TX A-MPDU aggregation
     (`ieee80211_can_use_ampdu` relaxation + deferred EBUSY WTBL BA handshake via
     `mwx_ba_task`), per-frame `MT_TXD3_BA_DISABLE` removal, raw contiguous
     cacheable RX data ring (8 KB slots, slot-spanning bounded record reassembly),
     cacheable descriptor/TXWI memory + `bus_dmamap_sync` ordering +
-    `MT_DMA_CTL_DMA_DONE` dequeue guard + TXWI management-frame reserve, and
-    per-TID RX A-MSDU reassembly identity (`sc_amsdu_tid`), each with host
+    `MT_DMA_CTL_DMA_DONE` dequeue guard + TXWI management-frame reserve,
+    per-TID RX A-MSDU reassembly identity (`sc_amsdu_tid`), and RX A-MSDU
+    subframe bounds (`8..2304 B`) & LLC/SNAP header validation, each with host
     ASan/UBSan tests.
+  - yuanshuai2017 (PR #44): bidirectional Wi-Fi 6 HE80 2SS AWDL (`OpClass 128`, P-RXV HE upgrade), hardware TX A-MSDU (`3839B`) + direct TX pump, and `AirportMtkBtPatcher` `DisableEnhancedConnections` fix for Tahoe `STATUS 712` crash loops.
   - yunssahn (Issue #22): AMD Ryzen / MT7922 diagnostic logs pinpointing attach ASPM ordering, PCIe FLR D0 + WFSYS reset recovery, `IOPCIEDeviceWrapper` workloop lifetime, and `mtk-grab-logs.sh` budget scheduling.
   - Arxusion (`AppleSunriseWLAN`) & `morluto/rea`: reverse-engineering validation
     of native macOS Sequoia/Tahoe Apple80211/IO80211AWDLProtocol vtables,

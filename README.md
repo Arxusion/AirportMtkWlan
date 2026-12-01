@@ -31,8 +31,8 @@ The repository builds two front-ends:
 | **Network Roaming** | ✅ | Band steering preferring 5 GHz when within 15 dBm RSSI of 2.4 GHz |
 | **802.11ax (HE)** | ✅ | Wi-Fi 6 HE association, 256 BlockAck window, and A-MSDU reassembly enabled |
 | **Apple Instant Hotspot** | ✅ | Native Apple Device (`0x0A`) & Hotspot (`0x0B`) Vendor IEs in 802.11 Association Requests |
-| **Apple Continuity / AWDL** | 🧪 Beta (`v2.3.5-awdl-beta1`) | Native virtual `awdl0` (`IO80211AWDLProtocol` + HW OMAC `HW_BSSID_1`), VHT80 2SS + single-channel HE negotiation, hardware A-MPDU (`WCID 14`), `fe80::%awdl0/64` NDP routing, and live `MtkAwdlTune` diagnostics (disabled in `v2.3.4` Wi-Fi Only) |
-| **Bluetooth Companion** | ✅ | Unified `AirportMtkBtFw.kext` + `AirportMtkBtPatcher.kext` v2.3.5 (WMT/HCI handoff + Tahoe `SRS_7922` Continuity ExtAdv BLE for MT7921/MT7922; bundled in `v2.3.5-awdl-beta1` and standalone `AirportMtkBt-v2.3.5.zip`, replaces `BlueToolFixup`) |
+| **Apple Continuity / AWDL** | 🧪 Beta (`v2.3.7-awdl-beta1`) | Native virtual `awdl0` (`IO80211AWDLProtocol` + HW OMAC `HW_BSSID_1`), bidirectional Wi-Fi 6 HE80 2SS + VHT80 fallback, HW TX A-MSDU (`3839B`), `WCID 14` A-MPDU, `fe80::%awdl0/64` NDP routing, and live `MtkAwdlTune` diagnostics (disabled in `v2.3.6` Wi-Fi Only) |
+| **Bluetooth Companion** | ✅ | Unified `AirportMtkBtFw.kext` + `AirportMtkBtPatcher.kext` v2.3.7 (WMT/HCI handoff + Tahoe `SRS_7922` Continuity ExtAdv BLE + Enhanced Connections `STATUS 712` crash-loop fix; bundled in `v2.3.7-awdl-beta1` and `AirportMtkBt-v2.3.7.zip`, replaces `BlueToolFixup`) |
 
 ---
 
@@ -54,22 +54,22 @@ The repository builds two front-ends:
 ## Installation Guide (OpenCore)
 
 ### Option A: Graphical OpenCore Installer (Recommended)
-Download **`AirportMtkWlan-WiFi-Installer-v2.3.4.zip`** (for daily Wi-Fi) or **`AirportMtkWlan-AWDL-Beta-Installer-v2.3.5.zip`** (All 3: Wi-Fi + Bluetooth + AWDL Beta) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
+Download **`AirportMtkWlan-WiFi-Installer-v2.3.6.zip`** (for daily Wi-Fi) or **`AirportMtkWlan-AWDL-Beta-Installer-v2.3.7.zip`** (All 3: Wi-Fi + Bluetooth + AWDL Beta) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
 > [!TIP]
 > **Two Release Tracks**:
-> * Use the **Wi-Fi Only Stable Release (`v2.3.4`)** if you need fast, reliable daily Wi-Fi without experimental AWDL (AWDL is disabled and Bluetooth kexts are left untouched). Includes raw cacheable RX ring + TX/RX Block Ack throughput fixes.
-> * Use the separate **All 3 Beta Release (`v2.3.5-awdl-beta1`)** to test experimental AirDrop / Continuity / AWDL (requires OpenCore `DisableIoMapper`, macOS 15.2+ Sequoia or macOS 26 Tahoe). **`v2.3.5-awdl-beta1` bundles `AirportMtkBtFw.kext` and `AirportMtkBtPatcher.kext`** for native Continuity BLE discovery (replaces `BlueToolFixup.kext`, Intel/Broadcom BT kexts, and `-ibtcompatbeta`). Attach a redacted archive from **Grab Full Logs (Admin · Recommended)** / `sudo ./tools/mtk-grab-logs.sh` if any issue occurs.
+> * Use the **Wi-Fi Only Stable Release (`v2.3.6`)** if you need fast, reliable daily Wi-Fi without experimental AWDL (AWDL is disabled and Bluetooth kexts are left untouched). Includes raw cacheable RX ring, TX/RX Block Ack throughput fixes, and A-MSDU RX subframe validation.
+> * Use the separate **All 3 Beta Release (`v2.3.7-awdl-beta1`)** to test experimental AirDrop / Continuity / AWDL (requires OpenCore `DisableIoMapper`, macOS 15.2+ Sequoia or macOS 26 Tahoe). **`v2.3.7-awdl-beta1` bundles `AirportMtkBtFw.kext` and `AirportMtkBtPatcher.kext`** for native Continuity BLE discovery (replaces `BlueToolFixup.kext`, Intel/Broadcom BT kexts, and `-ibtcompatbeta`, and automatically injects `bt_pcie_srs=1 bt-transport-override=0`). Attach a redacted archive from **Grab Full Logs (Admin · Recommended)** / `sudo ./tools/mtk-grab-logs.sh` if any issue occurs.
 
 - Launch `AirportMtkWlan Installer.app`
 - Select your target OpenCore EFI partition (or click **Mount System EFI** / **Browse...** to locate `EFI/OC`)
 - Choose your OS flavor (`macOS 26 Tahoe` or `macOS 15 Sequoia`, or `SimpleMtkWlan`)
-- Click **Deploy Wi-Fi-Only Kext to EFI** (or **Deploy All 3 (Wi-Fi + BT + AWDL Beta) to EFI** in the All-3 Beta app) — the app installs the matching Wi-Fi kext (and Bluetooth suite in All-3 Beta while disabling conflicting BT kexts), enables `DisableIoMapper`, backs up `config.plist`, and configures OpenCore automatically.
+- Click **Deploy Wi-Fi-Only Kext to EFI** (or **Deploy All 3 (Wi-Fi + BT + AWDL Beta) to EFI** in the All-3 Beta app) — the app installs the matching Wi-Fi kext (and Bluetooth suite in All-3 Beta while disabling conflicting BT kexts and adding required `bt_pcie_srs=1 bt-transport-override=0`), enables `DisableIoMapper`, backs up `config.plist`, and configures OpenCore automatically.
 
 ### Option B: Manual Installation
 
 1. Download the release package matching your macOS version and track from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases):
-   * **Daily Wi-Fi (Recommended, `v2.3.4`)**: `AirportMtkWlan-Tahoe-WiFi-v2.3.4.zip` (**macOS 26 Tahoe**), `AirportMtkWlan-Sequoia-WiFi-v2.3.4.zip` (**macOS 15 Sequoia 15.2+**), or `SimpleMtkWlan-v2.3.4.zip` (**macOS 14 Sonoma / 13 Ventura or earlier** with [SimpleMTK](https://github.com/laobamac/SimpleMTKClient))
-   * **All 3 Beta (`v2.3.5-awdl-beta1`)**: `AirportMtkWlan-Tahoe-AWDL-Beta-v2.3.5.zip` (**macOS 26 Tahoe**) or `AirportMtkWlan-Sequoia-AWDL-Beta-v2.3.5.zip` (**macOS 15 Sequoia 15.2+**), plus **`AirportMtkBt-v2.3.5.zip`** (`AirportMtkBtFw.kext` + `AirportMtkBtPatcher.kext` — load `Lilu.kext` before `AirportMtkBtPatcher.kext`, and remove/disable `BlueToolFixup.kext`)
+   * **Daily Wi-Fi (Recommended, `v2.3.6`)**: `AirportMtkWlan-Tahoe-WiFi-v2.3.6.zip` (**macOS 26 Tahoe**), `AirportMtkWlan-Sequoia-WiFi-v2.3.6.zip` (**macOS 15 Sequoia 15.2+**), or `SimpleMtkWlan-v2.3.6.zip` (**macOS 14 Sonoma / 13 Ventura or earlier** with [SimpleMTK](https://github.com/laobamac/SimpleMTKClient))
+   * **All 3 Beta (`v2.3.7-awdl-beta1`)**: `AirportMtkWlan-Tahoe-AWDL-Beta-v2.3.7.zip` (**macOS 26 Tahoe**) or `AirportMtkWlan-Sequoia-AWDL-Beta-v2.3.7.zip` (**macOS 15 Sequoia 15.2+**), plus **`AirportMtkBt-v2.3.7.zip`** (`AirportMtkBtFw.kext` + `AirportMtkBtPatcher.kext` — load `Lilu.kext` before `AirportMtkBtPatcher.kext`, **disable/remove `BlueToolFixup.kext`**, and add **`bt_pcie_srs=1 bt-transport-override=0`** to `boot-args` on macOS Tahoe for native `SRS_7922` Continuity BLE advertising)
 2. Extract and place the `.kext` bundles into your EFI directory: `EFI/OC/Kexts/`.
 3. Add the kernel extension entry to your `config.plist` under `Kernel -> Add`:
 
@@ -152,12 +152,14 @@ Optional boot arguments can be added to `boot-args` in OpenCore:
 * `-mtknoawdl` — Disables virtual `awdl0` interface initialization even in the AWDL Beta build.
 * `-mtkawdlforce` — *(AWDL Beta)* Allows AWDL arming on unverified Tahoe minor builds when vtable validation passes.
 * `amtk_awdl_he=0|1` — *(AWDL Beta, default `1`)* Enables single-channel Wi-Fi 6 HE negotiation with automatic VHT fallback.
+* `amtk_awdl_amsdu=0|1` — *(AWDL Beta, default `1`)* Enables 3839 B hardware TX A-MSDU inside AWDL A-MPDU frames.
 * `amtk_awdl_ba=0|1` / `amtk_awdl_rx_ba=0|1` — *(AWDL Beta, default `1`)* Controls AWDL TX/RX Block Ack sessions on `WCID 14`.
 * `amtk_awdl_bw=20|40|80` — *(AWDL Beta, default `80`)* Caps AWDL channel bandwidth (MHz).
 * `amtk_awdl_ndp=0` — *(AWDL Beta)* Disables kernel `PF_ROUTE` `fe80::%awdl0/64` & permanent peer NDP neighbor injection.
 * `amtk_awdl_rate=0` — *(AWDL Beta)* Disables adaptive AWDL unicast TX rate scaling (pins to 6 Mbps OFDM).
 * `amtk_awdl_ht=0` — *(AWDL Beta)* Caps adaptive AWDL unicast TX rates at 54 Mbps OFDM (disables 5 GHz HT MCS7).
 * `amtk_awdl_standalone=0` — *(AWDL Beta)* Disables unassociated / standalone AWDL TX & action RX on channel `6`.
+* `bt_pcie_srs=1 bt-transport-override=0` — *(Bluetooth, required on macOS Tahoe)* Enables native `SRS_7922` extended BLE Continuity advertising over USB when using `AirportMtkBtFw` + `AirportMtkBtPatcher` (with `BlueToolFixup.kext` disabled). Automatically added by the All-3 Beta GUI Installer.
 * `-mtkbtno7921srs` — *(Bluetooth)* Disables mapping non-BAM MT7921 USB IDs to Apple `SRS_7922` (falls back to third-party BCM mode).
 * `-smbtcompatoff` — Disables `AirportMtkBtPatcher` hooks cleanly.
 * `-mtkwlanoff` — Emergency safe-boot flag: parks the driver and halts initialization without panicking.
