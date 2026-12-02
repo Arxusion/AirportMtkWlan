@@ -209,7 +209,7 @@ Standing on the shoulders of open-source work preserved in this repository:
 * **[zxystd (钟先耀)](https://github.com/OpenIntelWireless/itlwm)** — Upstream `net80211` / `AirportItlwm`.
 * **[pengubow](https://github.com/pengubow/SimpleMtkWlan)** & **[flxxxxddd](https://github.com/flxxxxddd/SimpleMtkWlan)** — Upstream MediaTek WCL adaptations.
 * **[yusufcanyavic](https://github.com/yusufcanyavic/YYavicWiFi)** — 256-entry RX BlockAck reorder window, HE STA TLVs, and RX A-MSDU reassembly (`GPL-3.0-or-later`).
-* **Community contributors** — `Giraffe12311` (RX WTBL BA, raw cacheable RX ring, TX A-MPDU & A-MSDU validation), `yuanshuai2017` (HE80 AWDL, HW TX A-MSDU, BT `STATUS 712` fix), `XiaoweiTSN`, `SevenStar77777`, `netsflex`, `yunssahn`, and `Dino-VN`.
+* **Community contributors** — `Giraffe12311` (RX WTBL BA, raw cacheable RX ring, TX A-MPDU & A-MSDU validation), `yuanshuai2017` (HE80 AWDL, HW TX A-MSDU, BT `STATUS 712` fix), `XiaoweiTSN`, `SevenStar77777`, `netsflex`, and `yunssahn`.
 * **OpenBSD & Linux `mt76`** (`mwx(4)`) and **[Acidanthera](https://github.com/acidanthera)** (`MacKernelSDK`, `OpenCore`).
 
 See [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md) for full details.
