@@ -7,7 +7,7 @@ set -u
 set -o pipefail
 umask 077
 
-TOOL_VERSION="2.3.9"
+TOOL_VERSION="2.4.0"
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
@@ -292,6 +292,8 @@ redact_file_inplace() {
         $in =~ s{(Current Wi-Fi Network:\s*).+}{$1<SSID_REDACTED>}gi;
         $in =~ s{(\b(?:SSID|ssid|nwid|networkName|Network Name|nwName)\s*[:=]\s*)"[^"]*"}{$1"<SSID_REDACTED>"}gi;
         $in =~ s{(\b(?:SSID|ssid|nwid)\s*[:=]\s*)\x27[^\x27]*\x27}{$1\x27<SSID_REDACTED>\x27}gi;
+        $in =~ s{\b((?:ssid|selbs|nwid)\s*=\s*)(?!["\x27<])[^\r\n]*?(?=\s*,\s*(?:bssid|mac|chan|rssi)=|\s+(?:mac|bssid|chan|rssi|protos|akms|ciphers)=|$)}{$1<SSID_REDACTED>}gi;
+        $in =~ s{\b((?:ssid|selbs|nwid)\s*=\s*)(?!["\x27<])\S+}{$1<SSID_REDACTED>}gi;
         $in =~ s{^(\s*(?:SSID|Network Name)\s*:\s*).+$}{$1<SSID_REDACTED>}gim;
         # Redact Current Network Name heading inside system_profiler SPAirPortDataType
         $in =~ s{(^\s*Current Network Information:\s*\r?\n)(\s*)([^\r\n:]+):(\s*\r?\n)}{$1$2<SSID_REDACTED>:$4}gm;

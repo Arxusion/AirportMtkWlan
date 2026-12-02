@@ -1326,7 +1326,9 @@ mwx_init_hw(struct ifnet *ifp)
 	sc->sc_awdl_peer = {};
 	sc->sc_awdl_peer_requested_channel = 0;
 	if (!sc->sc_awdl_tune_gen) {
-		int he = 1;
+		// MT7922 is verified with HE80 + 3839B HW TX A-MSDU; MT7921 drops HE80/HW-AMSDU frames on WCID 14 (#39) so defaults to VHT80.
+		const int mt7922Default = (sc->sc_hwtype == MWX_HW_MT7922) ? 1 : 0;
+		int he = mt7922Default;
 		PE_parse_boot_argn("amtk_awdl_he", &he, sizeof(he));
 		sc->sc_awdl_he.configure(he != 0, ic->ic_caps & IEEE80211_C_HE);
 		int awdlBa = 1;
@@ -1357,7 +1359,7 @@ mwx_init_hw(struct ifnet *ifp)
 		int awdlBw = 80;
 		PE_parse_boot_argn("amtk_awdl_bw", &awdlBw, sizeof(awdlBw));
 		sc->sc_awdl_max_bw = MwxAwdlPeer::sanitizeMaxBw(awdlBw);
-		int awdlAmsdu = 1;
+		int awdlAmsdu = mt7922Default;
 		PE_parse_boot_argn("amtk_awdl_amsdu", &awdlAmsdu, sizeof(awdlAmsdu));
 		sc->sc_awdl_tx_amsdu = awdlAmsdu != 0;
 		sc->sc_awdl_station_config.txAmsdu = sc->sc_awdl_tx_amsdu;

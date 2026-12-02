@@ -10,7 +10,7 @@ DIST_DIR="$REPO_ROOT/dist"
 echo "=== Building AirportMtkWlan Installer ==="
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
-VERSION="${1:-2.3.6}"
+VERSION="${1:-2.4.0}"
 WIFI_ONLY="${WIFI_ONLY:-1}"
 if [ "${AWDL:-0}" = "1" ]; then
     WIFI_ONLY=0
@@ -23,8 +23,8 @@ if [ "$WIFI_ONLY" = "1" ]; then
     echo "Mode: Wi-Fi Only (Bluetooth untouched, AWDL disabled)"
 else
     SWIFT_FLAGS="$SWIFT_FLAGS -DMTK_AWDL_BETA"
-    ZIP_NAME="AirportMtkWlan-AWDL-Beta-Installer-v${VERSION}.zip"
-    echo "Mode: AWDL Beta (Wi-Fi + Experimental AWDL + Bluetooth)"
+    ZIP_NAME="AirportMtkWlan-Installer-v${VERSION}.zip"
+    echo "Mode: Unified All-3 Suite (Wi-Fi 6 + AWDL/AirDrop + Bluetooth)"
 fi
 
 # 1. Compile Swift executable

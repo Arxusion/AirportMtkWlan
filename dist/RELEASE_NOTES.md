@@ -1,3 +1,26 @@
+## AirportMtkWlan v2.4.0 (Unified Production Release: Wi-Fi 6 + Bluetooth + AirDrop)
+
+### Overview
+**`v2.4.0`** graduates the **Full Suite (`Wi-Fi 6 + Bluetooth + AWDL/AirDrop`)** out of `-awdl-beta` alongside the standalone **Wi-Fi Only** build in one unified release:
+- **`AirportMtkWlan.kext` v2.4.0** (macOS 26 Tahoe & macOS 15.2+ Sequoia native Wi-Fi 6 + `awdl0`, plus `SimpleMtkWlan.kext`)
+- **`AirportMtkBtFw.kext` & `AirportMtkBtPatcher.kext` v2.4.0** (`SRS_7922` extended Continuity BLE advertising + `DisableEnhancedConnections` fix for `STATUS 712`)
+- **Graphical OpenCore Installers v2.4.0** (`AirportMtkWlan-Installer-v2.4.0.zip` Full Suite & `AirportMtkWlan-WiFi-Installer-v2.4.0.zip` Wi-Fi Only)
+
+### What's New Since v2.3.8 / v2.3.9-awdl-beta1
+1. **Out-of-the-Box MT7921 (`14c3:7961` / `14c3:0608`) AirDrop & AWDL Fix (`MtkMwx.cpp`, Issue #39)**:
+   - MT7921 cards previously dropped `WCID 14` hardware-aggregated TX frames (`0/138` ACK) when AWDL defaulted to HE80 + HW TX A-MSDU, whereas forcing VHT80 (`amtk_awdl_he=0 amtk_awdl_amsdu=0`) unlocked `7791/7834` AggTx (`99.45%` ACK), `TxRateIdx = 10`, Block Ack (`tx_ba=2`, `rx_agreements=1`), and bidirectional AirDrop (`Mac <-> iPad` and `Mac <-> iPhone`).
+   - `mwx_init()` now defaults `amtk_awdl_he` and `amtk_awdl_amsdu` to `1` on **MT7922** and `0` on **MT7921** automatically (boot-arg overrides still supported).
+2. **Diagnostic Log Redaction Hardening (`tools/mtk-grab-logs.sh`, Issue #33)**:
+   - Redacts unquoted `ssid=`, `selbs=`, and `nwid=` network names emitted by `ieee80211_node_join_bss` / `ieee80211_node_choose_bss` / `ieee80211_match_bss` before `mac=`/`bssid=`/`chan=`, verified with automated regression tests in `tests/diagnostics/grab-logs-test.sh`.
+3. **Unified Non-Beta Release & Installer Update (`InstallerApp.swift`, Issue #41)**:
+   - Carries forward the asynchronous `EFIManager` / `kmutil` / `diskutil` Installer UI freeze fix, switches Full Suite updater checks cleanly to `/releases/latest` (`v2.4.0`), and packages both **Full Suite** (`AirportMtkWlan-Installer-v2.4.0.zip`) and **Wi-Fi Only** (`AirportMtkWlan-WiFi-Installer-v2.4.0.zip`) assets under one release.
+
+### Known Behavior / Requirements
+- **OpenCore & Bluetooth Continuity**: Keep `DisableIoMapper = true` enabled; with the Full Suite, keep `bt_pcie_srs=1 bt-transport-override=0` in NVRAM `boot-args` (auto-injected by the Installer) and disable/remove `BlueToolFixup.kext`.
+- **Single-Channel AWDL**: `awdl0` operates on the active associated Wi-Fi channel (or ch 6 standalone when disassociated); same-network transfers work at full speed on both MT7921 and MT7922, whereas cross-network AirDrop peers camping on an unrelated RF channel remain outside single-channel scope for now.
+
+---
+
 ## AirportMtkWlan v2.3.9-awdl-beta1 (All 3 Beta: Wi-Fi + Bluetooth + AWDL)
 
 ### Overview

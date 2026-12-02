@@ -13,9 +13,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ aNotification: Notification) {
         let contentView = ContentView()
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.0"
         #if MTK_AWDL_BETA
-        let editionSuffix = "AWDL Beta"
+        let editionSuffix = "Full Suite"
         #else
         let editionSuffix = "Wi-Fi Only"
         #endif

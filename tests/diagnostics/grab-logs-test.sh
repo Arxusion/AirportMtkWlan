@@ -58,6 +58,9 @@ EOF
 cat > "$FX/dmesg.txt" <<'EOF'
 mtk: firmware loaded MT7921
 AppleVTD: IOMMU enabled password=Hunter2
+ieee80211_node_join_bss selbs=SecretJoinNet mac=12:34:56:78:9a:bc chan=44 rssi=48
+ieee80211_node_choose_bss 5ghz ssid=My Spaced SSID mac=12:34:56:78:9a:bc rssi=48
+ieee80211_match_bss==FALSE, ssid=MatchFailNet, bssid=12:34:56:78:9a:bc, 2
 EOF
 
 cat > "$FX/networksetup_ports.txt" <<'EOF'
@@ -263,6 +266,9 @@ for secret in \
     NeighborNet1 \
     NeighborNet2 \
     SecretWdutilSSID \
+    SecretJoinNet \
+    "My Spaced SSID" \
+    MatchFailNet \
     aa:bb:cc:11:22:33 \
     C02SECRET999 \
     C02PLIST123 \

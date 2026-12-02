@@ -79,7 +79,7 @@ struct ContentView: View {
     // Deployment State
     @State private var destinations: [EFIDestination] = []
     @State private var selectedDestination: EFIDestination?
-    private let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.2"
+    private let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.0"
     #if MTK_AWDL_BETA
     private let isAwdlBeta: Bool = true
     #else
@@ -298,7 +298,7 @@ struct ContentView: View {
             headerText(
                 title: "Hardware & Driver Overview",
                 subtitle: isAwdlBeta
-                    ? "All-in-One Beta Suite: MediaTek MT7921/MT7922 Wi-Fi 6 + Experimental AWDL/AirDrop + Bluetooth Firmware & Patcher. For daily stable Wi-Fi alone, use the Wi-Fi Only edition."
+                    ? "All-in-One Suite: MediaTek MT7921/MT7922 Wi-Fi 6 + AWDL/AirDrop + Bluetooth Firmware & Patcher. For daily Wi-Fi alone without BT or AWDL, use the Wi-Fi Only edition."
                     : "Stable Wi-Fi 6 driver suite for MediaTek MT7921 / RZ608 / MT7922 / RZ616 PCIe adapters (Wi-Fi Only edition; AWDL disabled for reliability, Bluetooth untouched)."
             )
 
@@ -307,7 +307,7 @@ struct ContentView: View {
                 specRow(label: "HOST SYSTEM", value: "macOS \(ProcessInfo.processInfo.operatingSystemVersionString) (\(EFIManager.shared.sysctlString("hw.model")))")
                 specRow(label: "PROCESSOR", value: EFIManager.shared.sysctlString("machdep.cpu.brand_string"))
                 specRow(label: "WI-FI CHIPSET", value: "MediaTek MT7921 / MT7921K (RZ608) / MT7922 (RZ616)")
-                specRow(label: "RELEASE MODE", value: isAwdlBeta ? "All 3 Beta (Wi-Fi 6 + Bluetooth + Experimental AWDL/AirDrop)" : "Wi-Fi Only Stable (AWDL Disabled · Bluetooth Untouched)")
+                specRow(label: "RELEASE MODE", value: isAwdlBeta ? "Full Suite (Wi-Fi 6 + Bluetooth + AWDL/AirDrop)" : "Wi-Fi Only (AWDL Disabled · Bluetooth Untouched)")
                 specRow(label: "TARGET OPENCORE", value: selectedDestination?.displayName ?? "Auto-detecting EFI...")
                 specRow(label: "DRIVER BUNDLE", value: isAwdlBeta ? "AirportMtkWlan + AirportMtkBt v\(appVersion) (Tahoe / Sequoia / SimpleMtkWlan)" : "AirportMtkWlan v\(appVersion) (Tahoe / Sequoia / SimpleMtkWlan)")
                 specRow(
@@ -360,7 +360,7 @@ struct ContentView: View {
                         .foregroundColor(ThemeColors.greenText)
                         .font(.system(size: 16))
                     Text(isAwdlBeta
-                         ? "All 3 Beta v\(appVersion) ready (Wi-Fi + Bluetooth + AWDL). Capture logs via Boot Diagnostics if needed."
+                         ? "Unified Suite v\(appVersion) ready (Wi-Fi + Bluetooth + AWDL). Capture logs via Boot Diagnostics if needed."
                          : "Wi-Fi Only v\(appVersion) ready for EFI deployment (Tahoe, Sequoia, SimpleMtkWlan).")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(ThemeColors.textPrimary)
@@ -409,9 +409,9 @@ struct ContentView: View {
     private var deployView: some View {
         VStack(alignment: .leading, spacing: 20) {
             headerText(
-                title: isAwdlBeta ? "Deploy All 3 to EFI (AWDL Beta)" : "Deploy Wi-Fi Only to EFI",
+                title: isAwdlBeta ? "Deploy All 3 to EFI" : "Deploy Wi-Fi Only to EFI",
                 subtitle: isAwdlBeta
-                    ? "Installs AirportMtkWlan (AWDL Beta) + MediaTek Bluetooth Suite (AirportMtkBtFw & AirportMtkBtPatcher for AirDrop/Continuity BLE) or SimpleMtkWlan to your OpenCore EFI."
+                    ? "Installs AirportMtkWlan + MediaTek Bluetooth Suite (AirportMtkBtFw & AirportMtkBtPatcher for AirDrop/Continuity BLE) or SimpleMtkWlan to your OpenCore EFI."
                     : "Installs Wi-Fi-only AirportMtkWlan (Tahoe/Sequoia) or SimpleMtkWlan to your OpenCore EFI. AWDL and Bluetooth kexts are omitted."
             )
 
@@ -496,8 +496,8 @@ struct ContentView: View {
                     Text(isInstalling
                         ? "Deploying Drivers to OpenCore EFI..."
                         : (isAwdlBeta && includeBluetooth && selectedFlavor != .ethernet
-                            ? "Deploy All 3 (Wi-Fi + BT + AWDL Beta) to EFI"
-                            : (isAwdlBeta ? "Deploy AWDL Beta Wi-Fi Kext to EFI" : "Deploy Wi-Fi-Only Kext to EFI")))
+                            ? "Deploy All 3 (Wi-Fi + BT + AWDL) to EFI"
+                            : (isAwdlBeta ? "Deploy Wi-Fi + AWDL Kext to EFI" : "Deploy Wi-Fi-Only Kext to EFI")))
                         .font(.system(size: 14, weight: .semibold))
                 }
                 .frame(maxWidth: .infinity)
@@ -516,7 +516,7 @@ struct ContentView: View {
                         .foregroundColor(ThemeColors.greenText)
                         .font(.system(size: 16))
                     Text(isAwdlBeta && includeBluetooth && selectedFlavor != .ethernet
-                        ? "All 3 (Wi-Fi + Bluetooth + AWDL Beta) deployment completed! Reboot your Mac to load the updated kexts."
+                        ? "All 3 (Wi-Fi + Bluetooth + AWDL) deployment completed! Reboot your Mac to load the updated kexts."
                         : "Wi-Fi driver deployment completed! Reboot your Mac to load the updated kext.")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(ThemeColors.textPrimary)
@@ -740,7 +740,7 @@ struct ContentView: View {
                             .font(.system(size: 10, weight: .bold))
                             .tracking(1.2)
                             .foregroundColor(ThemeColors.sectionHeader)
-                        Text("AirportMtkWlan v\(appVersion) (\(isAwdlBeta ? "All 3: Wi-Fi + BT + AWDL Beta" : "Wi-Fi Only Release"))")
+                        Text("AirportMtkWlan v\(appVersion) (\(isAwdlBeta ? "Full Suite: Wi-Fi + BT + AWDL" : "Wi-Fi Only"))")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(ThemeColors.textPrimary)
                     }
@@ -1008,7 +1008,7 @@ struct ContentView: View {
         installSuccess = nil
         let deployBt = isAwdlBeta && selectedFlavor != .ethernet && includeBluetooth
         appendLog(deployBt
-            ? "Initiating AWDL Beta Wi-Fi + Bluetooth installation (\(selectedFlavor.kextName) + AirportMtkBtFw + AirportMtkBtPatcher)..."
+            ? "Initiating Full Suite Wi-Fi + AWDL + Bluetooth installation (\(selectedFlavor.kextName) + AirportMtkBtFw + AirportMtkBtPatcher)..."
             : "Initiating Wi-Fi driver installation (\(selectedFlavor.kextName), Bluetooth untouched)...")
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1214,9 +1214,7 @@ struct ContentView: View {
         updateStatusMessage = "Checking GitHub releases for AirportMtkWlan..."
         latestReleaseURL = nil
 
-        let endpoint = isAwdlBeta
-            ? "https://api.github.com/repos/Arxusion/AirportMtkWlan/releases?per_page=10"
-            : "https://api.github.com/repos/Arxusion/AirportMtkWlan/releases/latest"
+        let endpoint = "https://api.github.com/repos/Arxusion/AirportMtkWlan/releases/latest"
         guard let apiURL = URL(string: endpoint) else {
             isCheckingUpdate = false
             return
@@ -1233,14 +1231,7 @@ struct ContentView: View {
                     return
                 }
 
-                var release: [String: Any]? = nil
-                if self.isAwdlBeta {
-                    if let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                        release = list.first(where: { ($0["tag_name"] as? String ?? "").lowercased().contains("awdl") }) ?? list.first
-                    }
-                } else {
-                    release = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                }
+                let release = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 
                 if let json = release,
                    let tagName = json["tag_name"] as? String,
@@ -1248,7 +1239,7 @@ struct ContentView: View {
                    let releaseURL = URL(string: htmlUrlStr) {
                     self.latestReleaseURL = releaseURL
                     self.latestTagFound = tagName
-                    let currentTag = self.isAwdlBeta ? "v\(self.appVersion)-awdl-beta1" : "v\(self.appVersion)"
+                    let currentTag = "v\(self.appVersion)"
                     if self.isNewerVersion(tagName, than: currentTag) {
                         self.updateAvailable = true
                         self.updateStatusMessage = "New update available: \(tagName)! (Installed: v\(self.appVersion))"
