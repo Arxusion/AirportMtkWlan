@@ -99,8 +99,11 @@ struct ContentView: View {
     @State private var bootLogsExportMessage: String = ""
     @State private var lastExportedURL: URL? = nil
 
-    // Live Telemetry State
+    // Live Telemetry & Background Scan State
     @State private var driverStatus: DriverStatus?
+    @State private var hasAuxKCConflict: Bool = false
+    @State private var isRefreshingDestinations: Bool = false
+    @State private var isCheckingStatus: Bool = false
     @State private var currentSSID: String = "Scanning..."
     @State private var currentRate: String = "-- Mbps"
     @State private var currentRSSI: String = "-- dBm"
@@ -152,6 +155,7 @@ struct ContentView: View {
         }
         .onAppear {
             refreshDestinations()
+            refreshAuxKCConflict()
             refreshTelemetry()
         }
         .onReceive(timer) { _ in
@@ -322,7 +326,7 @@ struct ContentView: View {
                 }
             }
 
-            if EFIManager.shared.hasLibraryExtensionsConflict() {
+            if hasAuxKCConflict {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(ThemeColors.redText)
@@ -334,6 +338,10 @@ struct ContentView: View {
                         DispatchQueue.global(qos: .userInitiated).async {
                             _ = EFIManager.shared.purgeLibraryExtensionsConflict { line in
                                 DispatchQueue.main.async { self.appendLog(line) }
+                            }
+                            let remaining = EFIManager.shared.hasLibraryExtensionsConflict()
+                            DispatchQueue.main.async {
+                                self.hasAuxKCConflict = remaining
                             }
                         }
                     }
@@ -890,26 +898,47 @@ struct ContentView: View {
         logs.append("[\(timestamp)] \(message)")
     }
 
+    private func refreshAuxKCConflict() {
+        DispatchQueue.global(qos: .utility).async {
+            let conflict = EFIManager.shared.hasLibraryExtensionsConflict()
+            DispatchQueue.main.async {
+                self.hasAuxKCConflict = conflict
+            }
+        }
+    }
+
     private func refreshDestinations() {
-        let mgr = EFIManager.shared
-        destinations = mgr.scanDestinations()
-        if selectedDestination == nil || !destinations.contains(selectedDestination!) {
-            selectedDestination = destinations.first
+        guard !isRefreshingDestinations else { return }
+        isRefreshingDestinations = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scanned = EFIManager.shared.scanDestinations()
+            DispatchQueue.main.async {
+                self.destinations = scanned
+                if let current = self.selectedDestination, scanned.contains(current) {
+                    // Keep valid user selection
+                } else {
+                    self.selectedDestination = scanned.first
+                }
+                self.isRefreshingDestinations = false
+            }
         }
     }
 
     private func refreshTelemetry() {
-        let status = EFIManager.shared.checkLoadedDriver()
-        self.driverStatus = status
+        guard !isCheckingStatus else { return }
+        isCheckingStatus = true
 
         DispatchQueue.global(qos: .utility).async {
+            let status = EFIManager.shared.checkLoadedDriver()
             guard let iface = CWWiFiClient.shared().interface() else {
                 DispatchQueue.main.async {
+                    self.driverStatus = status
                     self.currentSSID = status.isLoaded ? "No Interface" : "Driver Inactive"
                     self.currentRate = "-- Mbps"
                     self.currentRSSI = "-- dBm"
                     self.currentChannel = "--"
                     self.currentNSS = "--"
+                    self.isCheckingStatus = false
                 }
                 return
             }
@@ -962,11 +991,13 @@ struct ContentView: View {
             }
 
             DispatchQueue.main.async {
+                self.driverStatus = status
                 self.currentSSID = ssid
                 self.currentRate = rateStr
                 self.currentRSSI = rssiStr
                 self.currentChannel = chanStr
                 self.currentNSS = phyStr
+                self.isCheckingStatus = false
             }
         }
     }
@@ -997,6 +1028,7 @@ struct ContentView: View {
                 self.isInstalling = false
                 self.installSuccess = success
                 self.refreshTelemetry()
+                self.refreshAuxKCConflict()
             }
         }
     }
@@ -1008,17 +1040,22 @@ struct ContentView: View {
             : "Scanning and mounting unmounted EFI partitions...")
         DispatchQueue.global(qos: .userInitiated).async {
             let mounted = EFIManager.shared.mountUnmountedEFIs(preferred: preferred)
+            let scanned = EFIManager.shared.scanDestinations()
             DispatchQueue.main.async {
+                self.destinations = scanned
                 if !mounted.isEmpty {
                     let desc = mounted.map { "\($0.id) -> \($0.mountPoint)" }.joined(separator: ", ")
                     self.appendLog("SUCCESS: Mounted EFI (\(desc))")
-                    self.refreshDestinations()
                     if let firstMount = mounted.first?.mountPoint,
-                       let match = self.destinations.first(where: { $0.id == firstMount || $0.ocPath.hasPrefix(firstMount) }) {
+                       let match = scanned.first(where: { $0.id == firstMount || $0.ocPath.hasPrefix(firstMount) }) {
                         self.selectedDestination = match
+                    } else if self.selectedDestination == nil || !scanned.contains(self.selectedDestination!) {
+                        self.selectedDestination = scanned.first
                     }
                 } else {
-                    self.refreshDestinations()
+                    if self.selectedDestination == nil || !scanned.contains(self.selectedDestination!) {
+                        self.selectedDestination = scanned.first
+                    }
                     self.appendLog("No new unmounted EFI partitions could be mounted (already mounted or cancelled).")
                 }
             }

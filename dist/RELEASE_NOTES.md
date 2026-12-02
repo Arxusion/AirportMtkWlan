@@ -1,3 +1,38 @@
+## AirportMtkWlan v2.3.9-awdl-beta1 (All 3 Beta: Wi-Fi + Bluetooth + AWDL)
+
+### Overview
+**`v2.3.9-awdl-beta1`** is the updated **All 3 Beta** suite bundling:
+- **`AirportMtkWlan.kext` v2.3.9** (macOS 26 Tahoe / macOS 15.2+ Sequoia Wi-Fi 6 + `awdl0` Beta, plus `SimpleMtkWlan.kext`)
+- **`AirportMtkBtFw.kext` & `AirportMtkBtPatcher.kext` v2.3.9** (`SRS_7922` extended Continuity BLE advertising + `DisableEnhancedConnections` fix for Tahoe `STATUS 712`)
+- **Fixed Graphical OpenCore Installer v2.3.9** (`AirportMtkWlan-AWDL-Beta-Installer-v2.3.9.zip`)
+
+### What's New in v2.3.9-awdl-beta1
+1. **Graphical Installer UI Freeze Fix (`InstallerApp.swift`, Issue #41)**:
+   - Removed synchronous `/usr/bin/kmutil inspect` (`hasLibraryExtensionsConflict()`), `diskutil list -plist` (`scanDestinations()`), and `kmutil showloaded` / `ifconfig awdl0` calls from SwiftUI `var body` and the main UI thread. All conflict checks, EFI scans, and live status polling now run asynchronously with overlap guards so the installer stays responsive and never hangs in `"Auto-detecting EFI..."`.
+2. **Real-World Validation & Status**:
+   - **MT7922 / RZ616**: Bidirectional AirDrop (`Mac <-> iPhone`) verified on 5 GHz HE80 (**500 MB video in under 1 minute both ways** + working sleep/wake, `#43`; up to **693 Mbps TX / 579 Mbps RX** peak in HE80, `PR #44`).
+   - **MT7921 / RZ608**: Daily Wi-Fi and Bluetooth are stable; 80 MHz `HE` AirDrop peer aggregation remains in active tuning under Beta (`#39`).
+3. **Includes Everything From `v2.3.8` & `v2.3.7-awdl-beta1`**:
+   - RX A-MSDU subframe length/LLC validation (`PR #42`), continuous `PeerWindowEvidence` warmup preservation (`55c1294`), `AuxKC`/`mtkwm` diagnostics, automatic `bt_pcie_srs=1 bt-transport-override=0` injection, and `DisableEnhancedConnections`.
+
+> [!IMPORTANT]
+> If you only need stable daily Wi-Fi without experimental AWDL or Bluetooth changes, install **`v2.3.8` (Wi-Fi Only Stable)** instead.
+
+---
+
+## AirportMtkWlan v2.3.8 (Wi-Fi Only Stable)
+
+### Overview
+**`v2.3.8`** is the updated daily-driver **Wi-Fi Only** release for **macOS 26 Tahoe**, **macOS 15.2+ Sequoia**, and legacy **SimpleMtkWlan** setups (`WIFI_ONLY=1`, AWDL disabled, Bluetooth untouched).
+
+### What's New in v2.3.8
+1. **Graphical Installer UI Freeze Fix (`InstallerApp.swift`, Issue #41)**:
+   - Moved `hasLibraryExtensionsConflict()` (`/usr/bin/kmutil inspect`), `scanDestinations()` (`diskutil list -plist`), and `checkLoadedDriver()` (`kmutil showloaded`) cleanly onto background queues so the app never freezes at startup (`"Auto-detecting EFI..."`) or leaves sidebar buttons unresponsive.
+2. **All `v2.3.6` Stability & Diagnostics Included**:
+   - RX A-MSDU subframe length (`8..2304 B`) and LLC/SNAP (`0xaa 0xaa 0x03`) header validation (`PR #42` by `Giraffe12311`), plus `AuxKC` / `mtkwm` conflict detection in `EFIManager.swift` and `mtk-grab-logs.sh`.
+
+---
+
 ## AirportMtkWlan v2.3.7-awdl-beta1 (All 3 Beta: Wi-Fi + Bluetooth + AWDL)
 
 ### Overview
