@@ -79,7 +79,7 @@ struct ContentView: View {
     // Deployment State
     @State private var destinations: [EFIDestination] = []
     @State private var selectedDestination: EFIDestination?
-    private let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.0"
+    private let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.1"
     #if MTK_AWDL_BETA
     private let isAwdlBeta: Bool = true
     #else
@@ -467,7 +467,7 @@ struct ContentView: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     if isAwdlBeta && selectedFlavor != .ethernet {
-                        Toggle("Install MediaTek Bluetooth Suite (AirportMtkBtFw & AirportMtkBtPatcher; disables conflicting BlueToolFixup / Intel / Brcm BT kexts)", isOn: $includeBluetooth)
+                        Toggle("Install MediaTek Bluetooth Suite (AirportMtkBtFw & AirportMtkBtPatcher; disables conflicting BlueToolFixup / MtkWirelessBT / Intel / Brcm BT kexts)", isOn: $includeBluetooth)
                             .font(.system(size: 12, weight: .medium))
                     }
                     Toggle("Auto-configure OpenCore config.plist (Inject driver entries & DisableIoMapper quirk)", isOn: $autoConfig)

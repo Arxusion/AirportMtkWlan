@@ -465,42 +465,52 @@ public class EFIManager {
                 ]
                 add.append(newEntry)
                 
-                // If installing AirportMtkWlan, disable SimpleMtkWlan to avoid conflict
-                if flavor != .ethernet {
-                    for i in 0..<add.count {
-                        if (add[i]["BundlePath"] as? String) == "SimpleMtkWlan.kext" {
-                            add[i]["Enabled"] = false
-                            logger("Disabled conflicting SimpleMtkWlan.kext in config.plist")
-                        }
-                    }
-                } else {
-                    for i in 0..<add.count {
-                        if (add[i]["BundlePath"] as? String) == "AirportMtkWlan.kext" {
-                            add[i]["Enabled"] = false
-                            logger("Disabled conflicting AirportMtkWlan.kext in config.plist")
-                        }
+                // Disable conflicting third-party or alternate-flavor MediaTek Wi-Fi kexts
+                let conflictingWifi: Set<String> = [
+                    "mtkwireless.kext",
+                    "mtkwirelesswifi.kext",
+                    "mtkwirelesswlan.kext",
+                    "mtkwm.kext"
+                ]
+                let inactiveFlavorName = (flavor == .ethernet ? "airportmtkwlan.kext" : "simplemtkwlan.kext")
+                for i in 0..<add.count {
+                    let bundle = add[i]["BundlePath"] as? String ?? ""
+                    let leaf = (bundle as NSString).lastPathComponent.lowercased()
+                    if (leaf == inactiveFlavorName || conflictingWifi.contains(leaf)) &&
+                       ((add[i]["Enabled"] as? Bool) ?? true) {
+                        add[i]["Enabled"] = false
+                        logger("Disabled conflicting \(bundle) in config.plist")
                     }
                 }
 
                 // Add or update Bluetooth entries in Kernel -> Add
                 if installBluetooth {
                     let conflictingBT: Set<String> = [
-                        "BlueToolFixup.kext",
-                        "IntelBTPatcher.kext",
-                        "IntelBluetoothFirmware.kext",
-                        "IntelBluetoothInjector.kext",
-                        "BrcmPatchRAM2.kext",
-                        "BrcmPatchRAM3.kext",
-                        "BrcmFirmwareData.kext",
-                        "BrcmBluetoothInjector.kext"
+                        "bluetoolfixup.kext",
+                        "mtkwirelessbt.kext",
+                        "mtkbtpatcher.kext",
+                        "mtkbtfw.kext",
+                        "mtkbluetoothpatcher.kext",
+                        "mtkbluetoothfirmware.kext",
+                        "simplemtkbtpatcher.kext",
+                        "simplemtkbtfw.kext",
+                        "intelbtpatcher.kext",
+                        "intelbluetoothfirmware.kext",
+                        "intelbluetoothinjector.kext",
+                        "brcmpatchram.kext",
+                        "brcmpatchram2.kext",
+                        "brcmpatchram3.kext",
+                        "brcmfirmwaredata.kext",
+                        "brcmbluetoothinjector.kext"
                     ]
                     var liluEnabled = false
                     for i in 0..<add.count {
                         let bundle = add[i]["BundlePath"] as? String ?? ""
-                        if bundle == "Lilu.kext" && ((add[i]["Enabled"] as? Bool) ?? false) {
+                        let leaf = (bundle as NSString).lastPathComponent.lowercased()
+                        if leaf == "lilu.kext" && ((add[i]["Enabled"] as? Bool) ?? false) {
                             liluEnabled = true
                         }
-                        if conflictingBT.contains(bundle) && ((add[i]["Enabled"] as? Bool) ?? true) {
+                        if conflictingBT.contains(leaf) && ((add[i]["Enabled"] as? Bool) ?? true) {
                             add[i]["Enabled"] = false
                             logger("Disabled conflicting \(bundle) in config.plist")
                         }
@@ -742,7 +752,7 @@ public class EFIManager {
     // MARK: - Extension Folder Conflict Check & Fix
 
     private static let conflictingKextNames: Set<String> = [
-        "airportmtkwlan", "simplemtkwlan", "mtkwm", "mtkwirelesswifi"
+        "airportmtkwlan", "simplemtkwlan", "mtkwm", "mtkwirelesswifi", "mtkwireless", "mtkwirelessbt"
     ]
 
     private static let conflictingBundleIDs: Set<String> = [
@@ -760,7 +770,8 @@ public class EFIManager {
         return conflictingBundleIDs.contains(bundleID) ||
             bundleID.localizedCaseInsensitiveContains("AirportMtkWlan") ||
             bundleID.localizedCaseInsensitiveContains("SimpleMtkWlan") ||
-            bundleID.localizedCaseInsensitiveContains("mtkwm")
+            bundleID.localizedCaseInsensitiveContains("mtkwm") ||
+            bundleID.localizedCaseInsensitiveContains("MtkWireless")
     }
 
     /// Returns paths to MediaTek Wi-Fi/HAL kext bundles in `/Library/Extensions` that collide with OpenCore injection.

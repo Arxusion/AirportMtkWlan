@@ -7,7 +7,7 @@ set -u
 set -o pipefail
 umask 077
 
-TOOL_VERSION="2.4.0"
+TOOL_VERSION="2.4.1"
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
@@ -730,7 +730,7 @@ progress "Inspecting OpenCore config and kext inventory..."
                 if [ -d "$cand/Kexts" ]; then
                     echo "  Kexts/ listing:"
                     ls -la "$cand/Kexts" 2>/dev/null | sed 's/^/    /'
-                    for k in AirportMtkWlan.kext SimpleMtkWlan.kext itlwm.kext AirportMtkBtPatcher.kext AirportMtkBtFw.kext SimpleMtkBtPatcher.kext SimpleMtkBtFw.kext; do
+                    for k in Lilu.kext AirportMtkWlan.kext SimpleMtkWlan.kext itlwm.kext AirportMtkBtPatcher.kext AirportMtkBtFw.kext SimpleMtkBtPatcher.kext SimpleMtkBtFw.kext MtkWireless.kext MtkWirelessBT.kext BlueToolFixup.kext; do
                         if [ -d "$cand/Kexts/$k" ]; then
                             ver=$(plutil -extract CFBundleShortVersionString raw -o - "$cand/Kexts/$k/Contents/Info.plist" 2>/dev/null || echo "?")
                             bin="$cand/Kexts/$k/Contents/MacOS/${k%.kext}"
@@ -764,7 +764,7 @@ progress "Inspecting OpenCore config and kext inventory..."
                             sanitize_config_plist "$cur_mp/$ocrel/config.plist" "$ROOT_DIR/08-efi-opencore/${bpart}-config.plist.xml" || true
                             if [ -d "$cur_mp/$ocrel/Kexts" ]; then
                                 ls -la "$cur_mp/$ocrel/Kexts" 2>/dev/null | sed 's/^/    /'
-                                for k in AirportMtkWlan.kext SimpleMtkWlan.kext itlwm.kext AirportMtkBtPatcher.kext AirportMtkBtFw.kext SimpleMtkBtPatcher.kext SimpleMtkBtFw.kext; do
+                                for k in Lilu.kext AirportMtkWlan.kext SimpleMtkWlan.kext itlwm.kext AirportMtkBtPatcher.kext AirportMtkBtFw.kext SimpleMtkBtPatcher.kext SimpleMtkBtFw.kext MtkWireless.kext MtkWirelessBT.kext BlueToolFixup.kext; do
                                     if [ -d "$cur_mp/$ocrel/Kexts/$k" ]; then
                                         ver=$(plutil -extract CFBundleShortVersionString raw -o - "$cur_mp/$ocrel/Kexts/$k/Contents/Info.plist" 2>/dev/null || echo "?")
                                         bin="$cur_mp/$ocrel/Kexts/$k/Contents/MacOS/${k%.kext}"

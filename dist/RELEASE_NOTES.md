@@ -1,3 +1,19 @@
+## AirportMtkWlan v2.4.1 (Hotfix: Prevent Lilu Short-Jump Boot Panic with Legacy BT Patchers)
+
+### Overview
+**`v2.4.1`** resolves the macOS boot kernel panic reported right after `v2.4.0` when upgrading an OpenCore EFI that previously had **`MtkWirelessBT.kext`** (or another Lilu USB-routing Bluetooth patcher) enabled (`#46`).
+
+### What's Fixed Since v2.4.0
+1. **Installer Auto-Disables `MtkWirelessBT.kext` & Conflicting MediaTek Kexts (`installer/Sources/EFIManager.swift`, Issue #46)**:
+   - Deploying the Full Suite now automatically disables `MtkWirelessBT.kext`, `MtkBtPatcher.kext`, `MtkBtFw.kext`, `SimpleMtkBtPatcher.kext`, `SimpleMtkBtFw.kext`, and `BrcmPatchRAM.kext` alongside `BlueToolFixup.kext` / Intel / Broadcom BT kexts (case-insensitively and across nested `Kexts/` subdirectories), and disables competing `MtkWireless*.kext` / `mtkwm.kext` Wi-Fi entries.
+   - `/Library/Extensions` and `AuxKC` conflict scanning also covers `MtkWireless` / `MtkWirelessBT`.
+2. **Panic-Proof Lilu Route Guard in `AirportMtkBtPatcher` (`bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp`, Issue #46)**:
+   - `routeIfSafe()` now resolves each symbol first, skips routing with a clear syslog warning instead of triggering Lilu's `previous plugin had short jump type on a multiroute function` panic if an external plugin already wrote an `0xE9` jump at entry, and uses `routeMultipleLong` for `IOUSBHostDevice::deviceRequest` / `FindQueuedRequest` as well as `_cs_validate_page`.
+3. **Diagnostic Grabber Coverage (`tools/mtk-grab-logs.sh`)**:
+   - Inspects and hashes `Lilu.kext`, `MtkWireless.kext`, `MtkWirelessBT.kext`, and `BlueToolFixup.kext` inside OpenCore `Kexts/`.
+
+---
+
 ## AirportMtkWlan v2.4.0 (Unified Production Release: Wi-Fi 6 + Bluetooth + AirDrop)
 
 ### Overview
