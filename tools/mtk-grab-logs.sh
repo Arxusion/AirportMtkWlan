@@ -7,7 +7,7 @@ set -u
 set -o pipefail
 umask 077
 
-TOOL_VERSION="2.4.1"
+TOOL_VERSION="2.4.2"
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 

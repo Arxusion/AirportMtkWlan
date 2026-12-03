@@ -1598,7 +1598,7 @@ getCARD_CAPABILITIES(OSObject *object,
             setProperty("MtkAwdlDualBandAdvertised", dualBand);
         IOLog("MTK AWDL: CARD_CAPABILITIES replied, AWDL=%u dualBand=%u\n", awdlProbe, dualBand);
     }
-#elif !defined(MTK_WIFI_ONLY)
+#elif !defined(MTK_WIFI_ONLY) && !defined(AIRPORT_WCL)
     if (!no_awdl) {
         cd->capabilities[4] |= (1 << 0);
         cd->capabilities[9] |= (1 << 0);
@@ -2194,9 +2194,9 @@ __asm__(".globl __ZN23IO80211VirtualInterfaceC1EPK11OSMetaClass\n"
 IO80211VirtualInterface* AirportItlwm::createVirtualInterface(ether_addr *ea, UInt role)
 {
     XYLog("%s: requested role %u\n", __FUNCTION__, role);
-#ifdef MTK_WIFI_ONLY
+#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && __IO80211_TARGET != __MAC_26_0)
     if (role == APPLE80211_VIF_AWDL || role == 6 || role == 4 || role == 9 || role == 10) {
-        XYLog("%s: Wi-Fi-only build, rejecting AWDL/NAN role %u\n", __FUNCTION__, role);
+        XYLog("%s: AWDL/NAN virtual interface unsupported on this target (role %u)\n", __FUNCTION__, role);
         return NULL;
     }
 #endif

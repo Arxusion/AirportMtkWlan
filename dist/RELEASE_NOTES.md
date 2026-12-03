@@ -1,3 +1,18 @@
+## AirportMtkWlan v2.4.2 (Hotfix: Fix Sequoia `wifip2pd` / `IOSkywalkNetworkInterface::getBSDInterface()` Kernel Panic)
+
+### Overview
+**`v2.4.2`** resolves the macOS 15.x Sequoia Full Suite kernel panic reported in `#45` (`Kernel-2026-12-03-104123.panic`: `CR2: 0x8`, `IOSkywalkNetworkInterface::getBSDInterface()` ~20 seconds after boot when `wifip2pd` initializes `awdl0`).
+
+### What's Fixed Since v2.4.1
+1. **Sequoia `WCL` Full-Suite AWDL Panic Guard (`AirportItlwmV2.cpp`, `AirportItlwmSkywalkInterface.cpp`, Issue #45)**:
+   - Native `MtkAWDLInterface` (`IO80211AWDLProtocol`) is supported only on macOS 26 Tahoe (`__IO80211_TARGET == __MAC_26_0`).
+   - Previously, Sequoia Full Suite builds (`AIRPORT_WCL=1`, `__IO80211_TARGET == __MAC_15_2`, `AWDL=1`) still advertised AWDL capabilities in `getCARD_CAPABILITIES` (`#elif !defined(MTK_WIFI_ONLY)`), accepted `setVIRTUAL_IF_CREATE`, and instantiated a pre-WCL `new IO80211VirtualInterface(&IO80211VirtualInterface::gMetaClass)` whose `IOSkywalkNetworkInterface::mExpansionData` (`+0xb8`) was `NULL`—panicking inside `IOSkywalkNetworkInterface::getBSDInterface()` when `wifip2pd` enabled the virtual interface.
+   - `getCARD_CAPABILITIES`, `getAWDL_RSDB_CAPS`, `setVIRTUAL_IF_CREATE`, and `createVirtualInterface` now safely reject AWDL virtual interface creation on non-Tahoe `AIRPORT_WCL` builds, matching `Wi-Fi Only` behavior while preserving full Wi-Fi 6 + Bluetooth support on Sequoia.
+2. **Regression Test Coverage (`tests/awdl/test-sequoia-awdl-guard.py`)**:
+   - Verifies that non-Tahoe `AIRPORT_WCL` targets neither advertise AWDL capabilities nor allocate raw `IO80211VirtualInterface` instances.
+
+---
+
 ## AirportMtkWlan v2.4.1 (Hotfix: Prevent Lilu Short-Jump Boot Panic with Legacy BT Patchers)
 
 ### Overview

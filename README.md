@@ -13,15 +13,15 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ## Which Download Should You Pick?
 
-`v2.4.1` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
+`v2.4.2` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
 
-| Track | Release Asset (`v2.4.1`) | What's Included | Best For |
+| Track | Release Asset (`v2.4.2`) | What's Included | Best For |
 |---|---|---|---|
-| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.1.zip`** | `AirportMtkWlan.kext` (Tahoe / Sequoia with `awdl0`), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay |
-| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.1.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
+| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.2.zip`** | `AirportMtkWlan.kext` (Tahoe with `awdl0` / Sequoia Wi-Fi 6), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay (macOS 26 Tahoe) |
+| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.2.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
 
 > [!TIP]
-> **Verified AirDrop & AWDL status (`v2.4.1`)**:
+> **Verified AirDrop & AWDL status (`v2.4.2`)**:
 > - **MT7922 / RZ616 (`14c3:7922`, `14c3:0616`)**: HE80 + HW TX A-MSDU enabled by default — **693 Mbps TX / 579 Mbps RX** peak in iOS 27 testing (`PR #44`), **500 MB `Mac ↔ iPhone` AirDrop transfers in under 1 minute both ways** with working sleep/wake (`#43`).
 > - **MT7921 / RZ608 (`14c3:7961`, `14c3:0608`)**: Automatically defaults AWDL to VHT80 2SS (`amtk_awdl_he=0`, `amtk_awdl_amsdu=0`) with zero boot-args needed (`#39`) — bidirectional AirDrop verified (`Mac ↔ iPhone` and `Mac ↔ iPad`).
 > - *Single-channel note*: `awdl0` operates on the active Wi-Fi channel (or ch 6 standalone when disassociated); both devices work best on the same Wi-Fi channel/network.
@@ -55,7 +55,7 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ### Option A — Graphical OpenCore Installer (Recommended)
 
-Download either **`AirportMtkWlan-Installer-v2.4.1.zip`** (Full Suite: Wi-Fi + Bluetooth + AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.1.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
+Download either **`AirportMtkWlan-Installer-v2.4.2.zip`** (Full Suite: Wi-Fi + Bluetooth + Tahoe AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.2.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
 
 1. Launch **`AirportMtkWlan Installer.app`**.
 2. Pick your EFI partition (or click **Mount System EFI** / **Browse...** to point at `EFI/OC`).
