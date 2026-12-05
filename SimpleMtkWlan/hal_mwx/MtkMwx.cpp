@@ -3461,7 +3461,17 @@ mwx_preinit(struct mwx_softc *sc)
 		sc->sc_hard_reset = 0;
 	}
 
-	if ((rv = mwx_init_hardware(sc)) != 0) {
+	for (i = 0; i < 3; i++) {
+		rv = mwx_init_hardware(sc);
+		if (rv != EAGAIN || sc->sc_detaching)
+			break;
+		MWX_DEV_LOG(sc,
+		    "preinit hardware init returned EAGAIN (attempt=%d), retrying\n",
+		    i + 1);
+		if (i + 1 < 3)
+			delay(250 * 1000);
+	}
+	if (rv != 0) {
 		MWX_DEV_LOG(sc, "preinit hardware init failed error=%d\n", rv);
 		return rv;
 	}
@@ -6596,7 +6606,26 @@ mwx_load_firmware(struct mwx_softc *sc)
 	MWX_DEV_LOG(sc, "firmware blobs loaded patch_size=%zu wm_size=%zu\n",
 	    buflen, fwlen);
 
-	rv = mwx_mcu_patch_sem_ctrl(sc, 1);
+	/*
+	 * On MT7921/MT7922 combo chips, the Bluetooth USB driver shares the
+	 * ROM patch semaphore with Wi-Fi during cold boot.  Retry transient
+	 * contention (EAGAIN) and skip the ROM patch upload when the MCU
+	 * reports PATCH_IS_DL (-1).
+	 */
+	for (i = 0; i < 10; i++) {
+		rv = mwx_mcu_patch_sem_ctrl(sc, 1);
+		if (rv != EAGAIN || sc->sc_detaching)
+			break;
+		MWX_DEV_LOG(sc,
+		    "patch semaphore busy (attempt=%d), retrying\n", i + 1);
+		if (i + 1 < 10)
+			delay(200 * 1000);
+	}
+	if (rv == -1) {
+		MWX_DEV_LOG(sc, "patch already downloaded, skipping ROM patch\n");
+		rv = 0;
+		goto load_wm;
+	}
 	if (rv != 0) {
 		MWX_DEV_LOG(sc, "patch semaphore acquire failed error=%d\n", rv);
 		goto fail;
@@ -6680,6 +6709,7 @@ out:
 	if (rv != 0)
 		goto fail;
 
+load_wm:
 	if (fwlen < sizeof(*fwhdr)) {
 		MWX_DEV_LOG(sc, "invalid WM firmware size=%zu min=%zu\n",
 		    fwlen, sizeof(*fwhdr));
@@ -6863,7 +6893,7 @@ mwx_mcu_patch_sem_ctrl(struct mwx_softc *sc, int semget)
 	if (rv != 0)
 		return rv;
 
-	rv = mwx_mcu_wait_resp_int(sc, MCU_CMD_PATCH_SEM_CONTROL, seq, &sem);
+	rv = mwx_mcu_wait_resp_int(sc, MCU_CMD_PATCH_SEM_CONTROL, seq, &sem, false);
 	if (rv != 0)
 		return rv;
 
