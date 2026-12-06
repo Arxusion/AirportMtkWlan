@@ -1,5 +1,9 @@
 ## AirportMtkWlan v2.4.3 (Fix Cold-Boot Wi-Fi + Bluetooth Firmware Semaphore Race & `cmd=0x10` Timeout)
 
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
 ### Overview
 **`v2.4.3`** resolves the cold-boot Wi-Fi initialization failure seen on MediaTek **MT7921 / MT7922** combo cards when running the Full Suite (`AirportMtkWlan` + `AirportMtkBtFw` + `AirportMtkBtPatcher`) on both macOS Tahoe (`#46`) and macOS Sequoia (`#47`, `PR #48`), where `mwx0` logged `command 10 timeout (seq=1)` / `preinit hardware init failed error=35` / `Skywalk interface init fail` and left Wi-Fi unable to turn on while Bluetooth worked.
 

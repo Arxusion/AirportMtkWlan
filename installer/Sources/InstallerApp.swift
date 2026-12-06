@@ -465,6 +465,10 @@ struct ContentView: View {
                 }
                 .pickerStyle(SegmentedPickerStyle())
 
+                Text("Incompatible with SimpleMtkWlan.kext: remove SimpleMtkWlan.kext from EFI/OC/Kexts, config.plist, and /Library/Extensions when using AirportMtkWlan.")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(ThemeColors.redText)
+
                 VStack(alignment: .leading, spacing: 10) {
                     if isAwdlBeta && selectedFlavor != .ethernet {
                         Toggle("Install MediaTek Bluetooth Suite (AirportMtkBtFw & AirportMtkBtPatcher; disables conflicting BlueToolFixup / MtkWirelessBT / Intel / Brcm BT kexts)", isOn: $includeBluetooth)

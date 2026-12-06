@@ -20,6 +20,10 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 | **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.3.zip`** | `AirportMtkWlan.kext` (Tahoe with `awdl0` / Sequoia Wi-Fi 6), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay (macOS 26 Tahoe) |
 | **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.3.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
 
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> Before booting `AirportMtkWlan.kext`, **completely remove `SimpleMtkWlan.kext`** (and legacy `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`) from `EFI/OC/Kexts/`, disable or remove it in `EFI/OC/config.plist`, and remove any copy from `/Library/Extensions/` (then run `sudo kmutil clear-staging` if `/Library/Extensions/` had it). Running or leaving both kexts active breaks Wi-Fi attach and kext loading.
+
 > [!TIP]
 > **Verified AirDrop & AWDL status (`v2.4.3`)**:
 > - **MT7922 / RZ616 (`14c3:7922`, `14c3:0616`)**: HE80 + HW TX A-MSDU enabled by default — **693 Mbps TX / 579 Mbps RX** peak in iOS 27 testing (`PR #44`), **500 MB `Mac ↔ iPhone` AirDrop transfers in under 1 minute both ways** with working sleep/wake (`#43`).
@@ -125,8 +129,8 @@ Download either **`AirportMtkWlan-Installer-v2.4.3.zip`** (Full Suite: Wi-Fi + B
 > [!IMPORTANT]
 > 1. **`Kernel -> Quirks -> DisableIoMapper = true`** is required — the card uses direct physical DMA rings without AppleVTD remapping.
 > 2. **Match your macOS build**: Injecting the Sequoia kext on Tahoe (or vice versa) breaks `IO80211SkywalkInterface` vtables.
-> 3. **Keep `/Library/Extensions` & `AuxKC` clean**: Never install Wi-Fi kexts into `/Library/Extensions` alongside OpenCore injection (and remove old `mtkwm` / conflicting copies).
-> 4. **Never load `AirportMtkWlan.kext` and `SimpleMtkWlan.kext` together**, and disable any SSDT that hides `14C3` Wi-Fi devices (e.g. `SSDT-Disable_Network_*.aml`).
+> 3. **Keep `/Library/Extensions` & `AuxKC` clean**: Never install Wi-Fi kexts into `/Library/Extensions` alongside OpenCore injection (and remove old `SimpleMtkWlan.kext` / `mtkwm` / conflicting copies).
+> 4. **Remove `SimpleMtkWlan.kext` completely**: `AirportMtkWlan.kext` does **not** work alongside `SimpleMtkWlan.kext` — remove `SimpleMtkWlan.kext` from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/`, and disable any SSDT that hides `14C3` Wi-Fi devices (e.g. `SSDT-Disable_Network_*.aml`).
 > 5. **AMD Ryzen Laptops**: Disable PCIe ASPM in BIOS/DeviceProperties for the Wi-Fi root port if wake drops the card, and do not add `-wegnoigpu` on APUs using NootedRed.
 
 ---

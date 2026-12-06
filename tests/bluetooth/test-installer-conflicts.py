@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix="amtk-efi-test-") as tmpdir:
 
     oc = tmp / "EFI/OC"
     (oc / "Kexts").mkdir(parents=True, exist_ok=True)
-    for k in ["Lilu.kext", "MtkWirelessBT.kext", "BlueToolFixup.kext"]:
+    for k in ["Lilu.kext", "MtkWirelessBT.kext", "BlueToolFixup.kext", "SimpleMtkWlan.kext"]:
         (oc / "Kexts" / k).mkdir()
 
     initial_plist = {
@@ -116,6 +116,7 @@ with tempfile.TemporaryDirectory(prefix="amtk-efi-test-") as tmpdir:
     ]:
         assert entries[disabled]["Enabled"] is False, f"{disabled} should have been disabled"
     assert "SimpleMtkBtPatcher.kext" not in entries, "SimpleMtkBtPatcher.kext should be replaced/removed"
+    assert not (oc / "Kexts" / "SimpleMtkWlan.kext").exists(), "Incompatible SimpleMtkWlan.kext should be removed from Kexts/"
 
     for enabled in ["AirportMtkWlan.kext", "AirportMtkBtPatcher.kext", "AirportMtkBtFw.kext"]:
         assert entries[enabled]["Enabled"] is True, f"{enabled} should be enabled"

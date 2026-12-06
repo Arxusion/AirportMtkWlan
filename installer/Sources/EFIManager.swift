@@ -377,6 +377,14 @@ public class EFIManager {
             return false
         }
 
+        // AirportMtkWlan.kext does not work with SimpleMtkWlan.kext (or vice versa): purge the inactive bundle from Kexts/
+        let conflictingBundleOnDisk = (flavor == .ethernet) ? "AirportMtkWlan.kext" : "SimpleMtkWlan.kext"
+        let conflictingURL = kextsURL.appendingPathComponent(conflictingBundleOnDisk)
+        if fm.fileExists(atPath: conflictingURL.path) {
+            try? fm.removeItem(at: conflictingURL)
+            logger("Removed incompatible \(conflictingBundleOnDisk) from Kexts/")
+        }
+
         // Install Bluetooth companion drivers if requested
         if installBluetooth {
             let (btPatcher, btFw) = findBluetoothKexts()
