@@ -60,6 +60,7 @@ files.
     subframe bounds (`8..2304 B`) & LLC/SNAP header validation, each with host
     ASan/UBSan tests.
   - yuanshuai2017 (PR #44): bidirectional Wi-Fi 6 HE80 2SS AWDL (`OpClass 128`, P-RXV HE upgrade), hardware TX A-MSDU (`3839B`) + direct TX pump, and `AirportMtkBtPatcher` `DisableEnhancedConnections` fix for Tahoe `STATUS 712` crash loops.
+  - KagamineHaku (`kagaminehaku`, PR #48): cold-boot ROM patch semaphore contention retry (`EAGAIN`), `PATCH_IS_DL` (`-1`) skip-to-WM handling, non-resetting semaphore timeout (`resetOnTimeout = false`), and `mwx_preinit()` DMA/WFSYS recovery retry.
   - yunssahn (Issue #22): AMD Ryzen / MT7922 diagnostic logs pinpointing attach ASPM ordering, PCIe FLR D0 + WFSYS reset recovery, `IOPCIEDeviceWrapper` workloop lifetime, and `mtk-grab-logs.sh` budget scheduling.
   - Arxusion (`AppleSunriseWLAN`) & `morluto/rea`: reverse-engineering validation
     of native macOS Sequoia/Tahoe Apple80211/IO80211AWDLProtocol vtables,

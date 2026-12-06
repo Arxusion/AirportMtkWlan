@@ -1,3 +1,18 @@
+## AirportMtkWlan v2.4.3 (Fix Cold-Boot Wi-Fi + Bluetooth Firmware Semaphore Race & `cmd=0x10` Timeout)
+
+### Overview
+**`v2.4.3`** resolves the cold-boot Wi-Fi initialization failure seen on MediaTek **MT7921 / MT7922** combo cards when running the Full Suite (`AirportMtkWlan` + `AirportMtkBtFw` + `AirportMtkBtPatcher`) on both macOS Tahoe (`#46`) and macOS Sequoia (`#47`, `PR #48`), where `mwx0` logged `command 10 timeout (seq=1)` / `preinit hardware init failed error=35` / `Skywalk interface init fail` and left Wi-Fi unable to turn on while Bluetooth worked.
+
+### What's Fixed Since v2.4.2
+1. **Cold-Boot Patch Semaphore Contention & `PATCH_IS_DL` Recovery (`SimpleMtkWlan/hal_mwx/MtkMwx.cpp`, PR #48 by `@kagaminehaku`, Issues #46, #47)**:
+   - **`mwx_load_firmware()` EAGAIN Retry**: Retries `mwx_mcu_patch_sem_ctrl(sc, 1)` up to 10 times (200 ms interval, aborting immediately on `sc->sc_detaching`) when `AirportMtkBtFw` currently holds the shared chip ROM patch semaphore (`PATCH_NOT_DL_SEM_FAIL` / `EAGAIN`).
+   - **`PATCH_IS_DL` (`-1`) Handling**: When `AirportMtkBtFw` has already downloaded the shared ROM patch, `mwx_load_firmware()` now skips ROM patch upload and jumps cleanly to WM firmware upload (`load_wm:`) without releasing an unheld semaphore.
+   - **Non-Resetting Semaphore Wait & `mwx_preinit()` Recovery Retry**: `mwx_mcu_patch_sem_ctrl()` now passes `resetOnTimeout = false` to `mwx_mcu_wait_resp_int()` so transient semaphore contention never triggers an asynchronous `mwx_reset()` mid-attach, and `mwx_preinit()` retries `mwx_init_hardware(sc)` up to 3 attempts (250 ms interval) when a recovery DMA/WFSYS reset returns `EAGAIN`.
+2. **Regression Test Coverage (`tests/lifecycle/test-firmware-semaphore.py`)**:
+   - Host ASan/UBSan test verifying contention retries, `PATCH_IS_DL` skip-to-WM path without semaphore release or buffer leaks, 10-attempt exhaustion, non-resetting `ETIMEDOUT`, and immediate `sc_detaching` abort.
+
+---
+
 ## AirportMtkWlan v2.4.2 (Hotfix: Fix Sequoia `wifip2pd` / `IOSkywalkNetworkInterface::getBSDInterface()` Kernel Panic)
 
 ### Overview
