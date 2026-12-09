@@ -99,6 +99,7 @@ OSDefineMetaClassAndStructors(MtkMwx, MtkHalService)
 #define PCI_PRODUCT_MEDIATEK_MT7921K   0x0608
 #define PCI_PRODUCT_MEDIATEK_MT7922    0x7922
 #define PCI_PRODUCT_MEDIATEK_MT7922K   0x0616
+#define PCI_PRODUCT_MEDIATEK_MT7920    0x7920	/* MT7921 family, own firmware (Linux mt7921 'introduce mt7920 PCIe support') */
 
 /*
  * RX rate histogram from the P-RXV (RXD group 3) of unicast frames, to see
@@ -395,6 +396,7 @@ static const struct pci_matchid mwx_devices[] = {
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7921K },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7922 },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7922K },
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7920 },
 };
 
 /* Keep the OpenBSD DPRINTF path available, but do not enable it by default.
@@ -405,6 +407,9 @@ static const struct pci_matchid mwx_devices[] = {
 #define	MT7921_FIRMWARE_WM	"mwx-mt7961_ram_code_1"
 #define	MT7922_ROM_PATCH	"mwx-mt7922_patch_mcu_1_1_hdr"
 #define	MT7922_FIRMWARE_WM	"mwx-mt7922_ram_code_1"
+/* MT7920: same MT7961 silicon family, "1a" firmware (linux-firmware WIFI_*_MT7961_1a*) */
+#define	MT7920_ROM_PATCH	"mwx-mt7961_patch_mcu_1a_2_hdr"
+#define	MT7920_FIRMWARE_WM	"mwx-mt7961_ram_code_1a"
 
 #if NBPFILTER > 0
 struct mwx_rx_radiotap_header {
@@ -548,6 +553,7 @@ struct mwx_softc {
 	struct ieee80211com	sc_ic;
 
 	enum mwx_hw_type	sc_hwtype;
+	bool			sc_is_mt7920;	/* MT7921 code paths, MT7920 firmware */
 
 	struct mwx_queue	sc_txq;
 	struct mwx_queue	sc_txmcuq;
@@ -3634,6 +3640,7 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 		sc->sc_hwtype = MWX_HW_MT7922;
 	else
 		sc->sc_hwtype = MWX_HW_MT7921;
+	sc->sc_is_mt7920 = (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7920);
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
 	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
 
@@ -3667,6 +3674,11 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 
 	hwid = mwx_read(sc, MT_HW_CHIPID) & 0xffff;
 	hwrev = mwx_read(sc, MT_HW_REV) & 0xff;
+	if (sc->sc_hwtype == MWX_HW_MT7921 && hwid == 0x7961 &&
+	    (mwx_read(sc, MT_HW_BOUND) & (1U << 7)))
+		sc->sc_is_mt7920 = true;
+	MWX_DEV_LOG(sc, "attach mt7920=%d (pci product 0x%04x, hw_bound bit7)\n",
+	    sc->sc_is_mt7920 ? 1 : 0, PCI_PRODUCT(pa->pa_id));
 
 	MWX_DEV_LOG(sc, "attach chip id=0x%04x hwrev=0x%02x interrupt=%s\n",
 	    hwid, hwrev, pci_intr_string(pa->pa_pc, ih));
@@ -6582,8 +6594,13 @@ mwx_load_firmware(struct mwx_softc *sc)
 
 	switch (sc->sc_hwtype) {
 	case MWX_HW_MT7921:
-		rompatch = MT7921_ROM_PATCH;
-		fw = MT7921_FIRMWARE_WM;
+		if (sc->sc_is_mt7920) {
+			rompatch = MT7920_ROM_PATCH;
+			fw = MT7920_FIRMWARE_WM;
+		} else {
+			rompatch = MT7921_ROM_PATCH;
+			fw = MT7921_FIRMWARE_WM;
+		}
 		break;
 	case MWX_HW_MT7922:
 		rompatch = MT7922_ROM_PATCH;
@@ -10031,7 +10048,9 @@ MtkMwx::getFirmwareVersion()
 {
 	if (com == NULL)
 		return "MT792x";
-	return com->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921";
+	if (com->sc_hwtype == MWX_HW_MT7922)
+		return "MT7922";
+	return com->sc_is_mt7920 ? "MT7920" : "MT7921";
 }
 
 int16_t
@@ -10064,6 +10083,8 @@ MtkMwx::getFirmwareName()
 {
 	if (com == NULL || com->sc_hwtype == MWX_HW_MT7922)
 		return MT7922_FIRMWARE_WM;
+	if (com->sc_is_mt7920)
+		return MT7920_FIRMWARE_WM;
 	return MT7921_FIRMWARE_WM;
 }
 
