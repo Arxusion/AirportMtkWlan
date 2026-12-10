@@ -127,13 +127,23 @@ inline bool parseBar(const uint8_t *frame, size_t length, uint8_t &tid, uint16_t
 // The MCU sends Block Ack. The host still orders the MPDUs before feeding
 // Skywalk, including a finite wait for a missing MPDU or a lost BAR.
 template <typename Packet>
+struct ReorderEntry {
+    Packet packet{};
+    uint8_t channel = 0;
+    uint64_t rxTimeUS = 0;
+    explicit operator bool() const { return bool(packet); }
+};
+
+template <typename Packet>
 struct RxReorder {
     // Must exceed at least two AWDL extended availability windows (~131 ms) so
     // an MPDU awaiting retransmission across a peer's 65.5 ms social-channel hop
     // is not prematurely skipped and later dropped as DropOld.
     static constexpr uint64_t gapTimeoutUS = 150000;
+    static constexpr uint16_t resyncZeroThreshold = 8;
+    static constexpr uint16_t resyncFarThreshold = 16;
     Packet frames[baWindow] = {};
-    uint16_t head = 0, window = 0, queued = 0;
+    uint16_t head = 0, window = 0, queued = 0, consecutiveDropOld = 0;
     uint64_t gapSince = 0;
 
     static uint16_t distance(uint16_t sn, uint16_t from) { return (sn - from) & 0xfff; }
@@ -168,19 +178,37 @@ struct RxReorder {
 
     template <typename Deliver>
     void bar(uint16_t ssn, uint64_t now, Deliver deliver) {
+        consecutiveDropOld = 0;
         advance(ssn, deliver);
         contiguous(now, deliver);
     }
 
-    enum class ReceiveOutcome : uint8_t { InOrder, Buffered, DropOld, DropDup };
+    enum class ReceiveOutcome : uint8_t { InOrder, Buffered, DropOld, DropDup, Desync };
 
     template <typename Deliver, typename Discard>
     ReceiveOutcome receive(Packet packet, uint16_t sn, uint64_t now, Deliver deliver, Discard discard) {
         const auto delta = distance(sn, head);
         if (!window || delta >= 2048) {
+            // Within a single BA agreement, consumed sequence numbers must never move
+            // head backwards or be re-delivered. Keep DropOld and signal Desync only so
+            // the caller can send DELBA and let the peer renegotiate a fresh SSN via ADDBA.
+            const uint16_t behind = distance(head, sn);
+            const bool zeroReset = sn <= 4 && behind > 0;
+            const bool farDesync = behind > baWindow;
+            bool desync = false;
+            if (window && !queued && (zeroReset || farDesync)) {
+                const uint16_t limit = zeroReset ? resyncZeroThreshold : resyncFarThreshold;
+                if (++consecutiveDropOld >= limit) {
+                    consecutiveDropOld = 0;
+                    desync = true;
+                }
+            } else {
+                consecutiveDropOld = 0;
+            }
             discard(packet);
-            return ReceiveOutcome::DropOld;
+            return desync ? ReceiveOutcome::Desync : ReceiveOutcome::DropOld;
         }
+        consecutiveDropOld = 0;
         if (delta >= window)
             advance((sn - window + 1) & 0xfff, deliver);
         auto &entry = frames[sn % baWindow];
@@ -199,6 +227,7 @@ struct RxReorder {
     void finish(Deliver deliver) {
         while (queued)
             advance((head + 1) & 0xfff, deliver);
+        consecutiveDropOld = 0;
         gapSince = 0;
     }
 

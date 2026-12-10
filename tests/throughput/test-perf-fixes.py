@@ -304,9 +304,13 @@ struct mwx_softc {
     MwxOffchannel::State sc_offchan{};
     uint8_t sc_awdl_tx_channel = 0, sc_awdl_mac[6]{};
     bool sc_offchan_bgscan = false;
+    int sc_stopping = 0;
     ieee80211com sc_ic;
     int sc_ns_state = 0;
-    struct { bool active = false; uint64_t lastDataAckUS = 0, lastDataRxUS = 0; } sc_awdl_peer;
+    struct { bool active = false; bool bssMayExist = false; uint64_t lastDataAckUS = 0, lastDataRxUS = 0; } sc_awdl_peer;
+    bool sc_awdl_peer_busy = false;
+    void *sc_nswq = nullptr;
+    int sc_offchan_task = 0;
     struct { unsigned bgScanDeferred = 0; unsigned dataInFlight = 0; } sc_awdl_completions;
     uint32_t sc_awdl_last_pkt_rxv0 = 0;
     struct { uint8_t num_streams = 0; } sc_capa;
@@ -315,6 +319,7 @@ struct mwx_softc {
     uint32_t sc_intr_mask = MT_INT_RX_DONE_ALL_STUB;
     uint32_t sc_intr_pending = 0;
     bool sc_suspended = false;
+    bool sc_dma_resetting = false;
     bool sc_detaching = false;
     void *sc_dmat = nullptr;
     CTimeout *sc_intr_to = nullptr;
@@ -350,6 +355,8 @@ static inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns =
 static inline uint64_t mach_absolute_time() { return g_fake_ns; }
 static uint64_t mwx_now_us() { return g_fake_ns / 1000; }
 static void mwx_offchan_cancel(mwx_softc *) {}
+static int g_task_add_calls = 0;
+static inline void task_add(void *, int *) { ++g_task_add_calls; }
 
 static int g_timeout_add_calls = 0;
 static int g_timeout_last_val = 0;
@@ -694,6 +701,25 @@ static void test_edca_and_bgscan() {
     awdl.sc_ns_state = IEEE80211_S_RUN;
     awdl.sc_ic.ic_wcl_scan_cache_ok = false;
     assert(mwx_bgscan(&awdl.sc_ic) == 0 && g_hw_scan_calls == 5);
+
+    // When an AWDL peer BSS (bss_idx=1) is installed (or busy), mwx_bgscan must
+    // hand off to sc_offchan_task on sc_nswq for on-demand BSS teardown before
+    // MCU_CE_CMD_START_HW_SCAN instead of invoking hw_scan directly.
+    awdl.sc_flags = 0;
+    awdl.sc_offchan_bgscan = false;
+    awdl.sc_awdl_peer.bssMayExist = true;
+    int dummyWq = 1;
+    awdl.sc_nswq = &dummyWq;
+    const int taskCallsBefore = g_task_add_calls;
+    assert(mwx_bgscan(&awdl.sc_ic) == 0);
+    assert(awdl.sc_offchan_bgscan && g_hw_scan_calls == 5 &&
+           g_task_add_calls == taskCallsBefore + 1);
+    awdl.sc_awdl_peer.bssMayExist = false;
+    awdl.sc_offchan_bgscan = false;
+    awdl.sc_awdl_peer_busy = true;
+    assert(mwx_bgscan(&awdl.sc_ic) == 0);
+    assert(awdl.sc_offchan_bgscan && g_hw_scan_calls == 5 &&
+           g_task_add_calls == taskCallsBefore + 2);
 }
 
 static void test_aspm_disable() {

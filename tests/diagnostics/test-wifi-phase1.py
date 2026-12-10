@@ -78,6 +78,19 @@ int main() {
         assert(mtkcc::appleLocaleForCountry("KR") == 4);
         assert(mtkcc::appleLocaleForCountry("US") == 1);
         assert(mtkcc::appleLocaleForCountry("00") == 1);
+        assert(mtkcc::awdlAllowsChannel149("CN"));
+        assert(mtkcc::awdlAllowsChannel149("US"));
+        assert(mtkcc::awdlAllowsChannel149("CA"));
+        assert(mtkcc::awdlAllowsChannel149("AU"));
+        assert(mtkcc::awdlAllowsChannel149("KR"));
+        assert(mtkcc::awdlAllowsChannel149("00"));
+        assert(!mtkcc::awdlAllowsChannel149("DE"));
+        assert(!mtkcc::awdlAllowsChannel149("FR"));
+        assert(!mtkcc::awdlAllowsChannel149("GB"));
+        assert(!mtkcc::awdlAllowsChannel149("EU"));
+        assert(!mtkcc::awdlAllowsChannel149("CH"));
+        assert(!mtkcc::awdlAllowsChannel149("NO"));
+        assert(!mtkcc::awdlAllowsChannel149("JP"));
     }
 
     // 3. Tahoe SCAN_SSID_LIST decoding & Instant Hotspot / SAE passphrase handling

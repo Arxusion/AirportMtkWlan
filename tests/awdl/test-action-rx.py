@@ -187,7 +187,24 @@ int main()
 
     data.assign(capture, capture + sizeof(capture));
     data.back() ^= 0x80;
-    assert(!MtkAwdl::actionFrameLength(data.data(), data.size()));
+    MtkAwdl::ActionRejectReason reason = MtkAwdl::ActionRejectReason::None;
+    assert(!MtkAwdl::actionFrameLength(data.data(), data.size(), &reason));
+    assert(reason == MtkAwdl::ActionRejectReason::BadTlv);
+
+    // Trailing zero padding (1, 2, or 8 zero bytes after the last valid TLV) must be trimmed cleanly.
+    for (size_t pad : {size_t(1), size_t(2), size_t(8)}) {
+        data.assign(capture, capture + length);
+        data.insert(data.end(), pad, 0);
+        reason = MtkAwdl::ActionRejectReason::BadTlv;
+        assert(MtkAwdl::actionFrameLength(data.data(), data.size(), &reason) == length);
+        assert(reason == MtkAwdl::ActionRejectReason::None);
+    }
+    // Non-zero trailing byte after zero padding must still be rejected.
+    data.assign(capture, capture + length);
+    data.push_back(0);
+    data.push_back(0x5a);
+    assert(!MtkAwdl::actionFrameLength(data.data(), data.size(), &reason));
+    assert(reason == MtkAwdl::ActionRejectReason::BadTlv);
 }
 """
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-action-") as temporary:

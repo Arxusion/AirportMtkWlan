@@ -240,6 +240,7 @@ struct AnnouncementCompletions {
     VisitTraffic awayAck{};
     uint64_t visitTxUntil = 0;
     bool offchan = false, offchan2g = false, offchanRxOpen = false, offchanRxBa = false, offchanNormalSwitch = false, visitsAvailable = false;
+    bool ch149Allowed = true, ch44Allowed = true, ch6Allowed = true;
     uint16_t dwellMs = 0, homeMs = 0;
     uint32_t sent = 0;
     uint32_t failed = 0;
@@ -316,6 +317,7 @@ struct AnnouncementCompletions {
     uint32_t peerBaErrors = 0;
     uint32_t peerBaLastError = 0;
     uint32_t peerWcidErrors = 0;
+    uint32_t peerWcidEvicts = 0;
     uint32_t peerWcidLastError = 0;
     uint8_t peerWcidFailStep = 0;
     RxBaDiag rxBaDiag;
@@ -459,6 +461,7 @@ struct AnnouncementTiming {
     uint8_t awayWidthMhz = 20;
     AwayTlv18Mode awayTlv18 = AwayTlv18Mode::MinimalSocialWithHome;
     const Tlv18Plan *tlv18 = nullptr;
+    uint64_t maxPeerAgeUS = ItlAWDL::kPeerScheduleStaleUS;
 };
 
 struct AdvertisedElection {
@@ -531,8 +534,9 @@ inline bool buildAnnouncement(const uint8_t *source, uint8_t channel, uint16_t s
     if (peer && peer->treeSize < syncTreeCapacity)
         for (unsigned i = 0; i < peer->treeSize; ++i)
             loop |= !memcmp(source, peer->tree[i], 6);
+    const uint64_t maxAgeUS = timing.maxPeerAgeUS ? timing.maxPeerAgeUS : ItlAWDL::kPeerScheduleStaleUS;
     if (peer && peer->heardUS && nowUS >= peer->heardUS &&
-        nowUS - peer->heardUS < ItlAWDL::kPeerScheduleStaleUS && peer->metric &&
+        nowUS - peer->heardUS < maxAgeUS && peer->metric &&
         peer->hops < electionMaxHops && !loop && electionAddress(peer->master) &&
         electionAddress(peer->peer) && memcmp(source, peer->master, 6) && memcmp(source, peer->peer, 6)) {
         election.following = true;
@@ -640,7 +644,7 @@ inline bool buildAnnouncement(const uint8_t *source, uint8_t channel, uint16_t s
     if (election.following && timing.sync && timing.sync->masterChannel)
         schedule.masterChannel = timing.sync->masterChannel;
     if (election.following && timing.clock && timing.sync && timing.clock->awUS() &&
-        timing.clock->fresh(nowUS) && !memcmp(timing.sync->master, election.master, 6)) {
+        timing.clock->fresh(nowUS, maxAgeUS) && !memcmp(timing.sync->master, election.master, 6)) {
         const auto awUS = timing.clock->awUS();
         uint64_t into;
         const auto eaw = timing.clock->eawAt(nowUS, &into);

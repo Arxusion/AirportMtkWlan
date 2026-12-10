@@ -58,6 +58,9 @@ extern struct taskq *const systq;
 
 bool taskq_init();
 void taskq_quiesce(struct taskq *);
+bool taskq_on_thread(struct taskq *);
+bool taskq_is_running(struct taskq *);
+void taskq_set_idle_hook(struct taskq *, void (*)(void *), void *);
 struct taskq    *taskq_create(const char *, unsigned int, int, unsigned int);
 void         taskq_destroy(struct taskq *);
 void         taskq_barrier(struct taskq *);

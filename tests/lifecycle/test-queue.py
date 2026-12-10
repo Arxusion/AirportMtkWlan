@@ -22,6 +22,9 @@ void IORecursiveLockLock(IORecursiveLock*p){p->lock();}
 void IORecursiveLockUnlock(IORecursiveLock*p){p->unlock();}
 void* IOMalloc(size_t n){return malloc(n);}void IOFree(void*p,size_t){free(p);}
 using thread_call_param_t=void*;
+using thread_t=void*;
+static thread_local char tl_thread_id;
+static thread_t current_thread(){return &tl_thread_id;}
 struct Call{void(*fn)(void*,void*);void*arg;std::mutex m;std::condition_variable cv;bool pending=false,running=false,resched=false,stop=false;std::thread worker;};
 using thread_call_t=Call*;
 #define THREAD_CALL_PRIORITY_KERNEL 1
@@ -41,22 +44,25 @@ TAILQ_HEAD(task_list,task);
 #define TASK_ONQUEUE 1
 '''
 tests=r'''
-struct Block{std::atomic<bool> entered{false},release{false};};
-void block(void*p){auto*b=(Block*)p;b->entered=true;while(!b->release)std::this_thread::yield();}
+struct Block{std::atomic<bool> entered{false},release{false},saw_on_thread{false},saw_running{false};struct taskq*q{nullptr};};
+void block(void*p){auto*b=(Block*)p;b->saw_on_thread=taskq_on_thread(b->q);b->saw_running=taskq_is_running(b->q);b->entered=true;while(!b->release)std::this_thread::yield();}
 void count(void*p){++*(std::atomic<int>*)p;}
 void wait(std::atomic<bool>&b){auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);while(!b){assert(std::chrono::steady_clock::now()<end);std::this_thread::yield();}}
 int main(){
  for(int iteration=0;iteration<30;iteration++){
   assert(taskq_init());assert(!taskq_init());
-  auto*q=taskq_create("test",1,0,0);assert(q);Block b;task busy{},pending{};std::atomic<int> calls{0};
+  auto*q=taskq_create("test",1,0,0);assert(q);Block b;b.q=q;task busy{},pending{};std::atomic<int> calls{0},idle_hooks{0};
+  taskq_set_idle_hook(q,[](void*p){++*(std::atomic<int>*)p;},&idle_hooks);
+  assert(!taskq_on_thread(q)&&!taskq_is_running(q));
   task_set(&busy,block,&b,"b");task_set(&pending,count,&calls,"p");
   assert(task_add(q,&busy));wait(b.entered);
+  assert(b.saw_on_thread&&b.saw_running&&!taskq_on_thread(q)&&taskq_is_running(q));
   assert(task_add(q,&pending));assert(!task_add(q,&pending));
   assert(!task_del(systq,&pending));assert(pending.t_flags&TASK_ONQUEUE);
   std::atomic<bool> done{false};std::thread closer([&]{taskq_quiesce(q);done=true;});
   bool stopping=false;while(!stopping){IORecursiveLockLock(q->lock);stopping=q->stopping;IORecursiveLockUnlock(q->lock);}
   assert(!done);assert(!task_add(q,&pending));assert(!(pending.t_flags&TASK_ONQUEUE));
-  b.release=true;closer.join();assert(done);assert(calls==0);taskq_destroy(q);
+  b.release=true;closer.join();assert(done);assert(calls==0);assert(!taskq_is_running(q)&&idle_hooks>=1);taskq_destroy(q);
   task many[100]{};for(auto&t:many){task_set(&t,count,&calls,"run");assert(task_add(systq,&t));}
   auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
   while(calls<100){assert(std::chrono::steady_clock::now()<end);std::this_thread::yield();}

@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(dir=root / "build") as tmp:
         section(driver, "static bool\nmwx_offchan_split(", "#endif") +
         section(driver, "int\nmt7921_mcu_set_chan_info(", "/* hardcoded version") +
         section(worker, "static void\nmwx_offchan_release_filter(", "static void\nmwx_offchan_publish(") +
-        section(worker, "static bool\nmwx_offchan_ready(", "static void\nmwx_offchan_task("))
+        section(worker, "static bool\nmwx_offchan_ready(", "static void\nmwx_offchan_finish_bgscan("))
     exe = out / "visit"
     subprocess.run(["clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-I", str(out), "-I", str(hal), "-I", str(root / "include"),

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <HAL/CountryLocale.hpp>
 #include "MtkMwxOffchannel.hpp"
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
 #include <cstdio>
@@ -39,14 +40,17 @@ struct mwx_softc {
     Ic sc_ic{};
     Node node{&sc_ic.ic_channels[157]};
     int sc_hwtype = MWX_HW_MT7922, sc_ns_state = IEEE80211_S_RUN, sc_flags = 0;
+    char sc_alpha2[4] = {'0', '0', 0, 0};
     bool sc_awdl_dev_active = true, sc_awdl_peer_busy = false, sc_fw_loaded = true, sc_memh = true;
     bool sc_detaching = false, sc_suspended = false, sc_sys_suspended = false, sc_resetting = false;
+    int sc_stopping = 0;
     uint64_t sc_awdl_peer_retry_us = 0, sc_offchan_late_until[16]{};
     bool sc_awdl_want_dev = true;
     uint32_t sc_offchan_filter_bits = 0;
     uint16_t sc_offchan_late_mask = 0;
     struct { int mcu_done; } sc_mcu_wait[16]{};
     bool sc_offchan_pm_done = false, sc_offchan_ack = false, sc_offchan_tag_pm = false;
+    bool sc_offchan_bgscan = false;
     unsigned sc_offchan_pm_index = 0;
     struct { unsigned mt_nfree = 64 - MT_PACKET_ID_FIRST, mt_count = 64; } sc_txwi;
     struct { unsigned dataInFlight = 0; } sc_awdl_completions;
@@ -269,18 +273,18 @@ static void adaptivePacing() {
     auto &v = sc.sc_offchan;
     constexpr uint64_t now = 2000000;
     auto p = v.plan(now);
-    assert(p.channel == 149 && !p.active && p.dwellMs == 60 && p.homeMs == 250);
+    assert(p.channel == 149 && !p.active && p.dwellMs == 60 && p.homeMs == 250 && p.widthMhz == 80);
     v.discoveryBoost = true;
     v.lastSweepBoosted = true;
     p = v.plan(now);
-    assert(p.active && p.dwellMs == 270 && p.homeMs == 420);
+    assert(p.active && p.dwellMs == 270 && p.homeMs == 420 && p.widthMhz == 80);
     v.dwellTuned = v.homeTuned = true;
     v.dwellMs = 35; v.homeMs = 410;
     p = v.plan(now);
     assert(p.dwellMs == 35 && p.homeMs == 410);
     v.slots[0] = 44;
     v.sweepVisits = 3;
-    assert(v.plan(now).channel == 44);
+    assert(v.plan(now).channel == 44 && v.plan(now).widthMhz == 80);
     v.urgentChannel = 149; v.urgentUntil = now + 1;
     assert(v.plan(now).channel == 149 && v.plan(now + 1).channel == 44);
     v.dwellTuned = v.homeTuned = false;
@@ -412,17 +416,25 @@ static void activePeerRuns() {
     assert(select(heard+1).cyclePhaseUS != v.peer.cyclePhaseUS);
     held = ack; held.timeUS = heard+1;
     assert(select(heard+1).cyclePhaseUS == v.peer.cyclePhaseUS);
-    assert(!select(heard+3000000).mask);
-    assert(!v.plan(heard+3000000).aligned && v.plan(heard+3000000).channel == 149);
+    assert(!select(heard+1+MtkAwdl::visitPeerFreshUS).mask);
+    assert(!v.plan(heard+1+MtkAwdl::visitPeerFreshUS).aligned && v.plan(heard+1+MtkAwdl::visitPeerFreshUS).channel == 149);
     peers[1].lastScheduleUS += 1000000;
-    assert(!select(heard+3000000).mask); // Sync alone cannot renew a data lock.
-    // A peer advertising our home channel (157) in its sync sequence must NOT lock off-channel visits.
+    assert(!select(heard+1+MtkAwdl::visitPeerFreshUS).mask); // Sync alone cannot renew a data lock.
+    // A peer advertising our home channel (157) with no away data (or active home data) must NOT
+    // lock off-channel visits, whereas live unicast data arriving on 149 with no home data must
+    // align to 149 so handshakes on the social channel are answered immediately.
     Observation sameMac[2]{};
     sameMac[0] = peers[1];
     sameMac[0].lastScheduleUS = heard;
-    sameMac[0].lastDataRxUS = heard;
+    sameMac[0].lastDataRxUS = 0;
     sameMac[0].sync.channels[0] = 157;
     assert(!MtkAwdl::activeVisitPeer(sameMac, 157, false, ack, {}, heard).mask);
+    sameMac[0].lastDataRxUS = heard;
+    assert(MtkAwdl::activeVisitPeer(sameMac, 157, false, ack, {}, heard).channel == 149);
+    sameMac[1] = sameMac[0];
+    sameMac[1].channel = 157;
+    sameMac[1].lastDataRxUS = heard + 1;
+    assert(!MtkAwdl::activeVisitPeer(sameMac, 157, false, ack, {}, heard + 1).mask);
     // Dropping 157 from the peer's sync sequence re-enables off-channel visits once home
     // has been silent past sessionHomeStickyUS (5 s), even if an older home entry still exists.
     const uint64_t tCheck = heard + MtkAwdl::sessionHomeStickyUS;
@@ -433,13 +445,18 @@ static void activePeerRuns() {
     sameMac[1].lastFrameUS = sameMac[1].lastScheduleUS = tCheck - MtkAwdl::sessionHomeStickyUS;
     sameMac[1].lastDataRxUS = 0;
     assert(MtkAwdl::activeVisitPeer(sameMac, 157, false, {}, {}, tCheck).channel == 149);
-    // While home was heard within sessionHomeStickyUS (e.g. temporary Share-Sheet 149 burst), stay on home.
+    // While home was heard within sessionHomeStickyUS with no live away data (e.g. temporary
+    // Share-Sheet 149 burst), stay on home even if a TX is held.
+    sameMac[0].lastDataRxUS = 0;
     sameMac[1].lastFrameUS = tCheck - 1000000;
-    assert(!MtkAwdl::activeVisitPeer(sameMac, 157, false, {}, {}, tCheck).mask);
+    assert(!MtkAwdl::activeVisitPeer(sameMac, 157, false, {}, {{0,0,0,0,0,2},149,tCheck}, tCheck).mask);
+    // Live unicast data arriving on 149 beats passive idle home Action stickiness.
+    sameMac[0].lastDataRxUS = tCheck;
+    assert(MtkAwdl::activeVisitPeer(sameMac, 157, false, {}, {}, tCheck).channel == 149);
     sameMac[1].lastFrameUS = tCheck - MtkAwdl::sessionHomeStickyUS;
-    // Fresh home-channel data RX from the same peer suppresses off-channel locking.
-    sameMac[1].lastDataRxUS = tCheck - 100000;
-    assert(!MtkAwdl::activeVisitPeer(sameMac, 157, false, {}, {}, tCheck).mask);
+    // Fresher home-channel data RX from the same peer suppresses off-channel locking.
+    sameMac[1].lastDataRxUS = tCheck + 100000;
+    assert(!MtkAwdl::activeVisitPeer(sameMac, 157, false, {}, {}, tCheck + 100000).mask);
     // Active traffic on away channel extends across unspecified (0) slots but yields at explicit other-channel slots.
     MwxOffchannel::State ext{};
     ext.enabled = ext.syncEnabled = true; ext.home = 157;
@@ -568,8 +585,15 @@ int main() {
         assert(sim.commands.empty() && sc.sc_offchan.pmFail == 1 && sim.nulls[0] == 1);
         assert(sim.now == (missing ? 1025000 : 1000000));
         assert(sc.sc_offchan.lastErr == unsigned(missing ? ETIMEDOUT : EIO));
+        // Idle (non-active) Discovery PM1 failure backs off discoveryRetryAfter 250 ms -> 500 ms -> 1000 ms
+        // without blocking subsequent aligned/urgent AirDrop visits (retryAfter stays 25 ms).
+        assert(sc.sc_offchan.discoveryRetryAfter == sim.now + 250000);
         assert(sc.sc_offchan.retryAfter == sim.now + 25000);
         assert(sc.sc_offchan.homeSince == 12345);
+        visit(sc,149);
+        assert(sc.sc_offchan.discoveryRetryAfter == sim.now + 500000);
+        visit(sc,149);
+        assert(sc.sc_offchan.discoveryRetryAfter == sim.now + 1000000);
     }
     sim = {}; mwx_softc busy;
     busy.sc_awdl_completions.dataInFlight = 1; visit(busy,149);
@@ -581,7 +605,7 @@ int main() {
     --returning.sc_txwi.mt_nfree;
     assert(drain.drain() == 0 && sim.now == 1000000);
     returning.sc_offchan.awayMgmtInFlight = 1;
-    assert(drain.drain() == EBUSY && sim.now == 1005000);
+    assert(drain.drain() == EBUSY && sim.now == 1010000);
     returning.sc_offchan.phase = Phase::Entering;
     assert(drain.drain() == 0);
     returning.sc_offchan.phase = Phase::Leaving;
@@ -710,5 +734,280 @@ int main() {
         assert(v.due(t, p) && p.aligned && p.channel == 149 && p.widthMhz == 80 && p.homeMs == 60);
         v.homeSince = t - 59999;
         assert(!v.due(t, p));
+    }
+
+    // Away-channel MIF timing: align to peer AW start, hold sync across 3 s Idle gaps,
+    // allow immediate RX-triggered reply mid-AW, and use coprime blind sweep (never 65536 us lock).
+    {
+        ItlAWDL::PeerSyncInfo sync{};
+        sync.awCounter = 0;
+        sync.downCounterTU = 64;
+        sync.awPeriodTU = 16;
+        sync.presenceMode = 4;
+        // Idle 149x5 schedule (slots 0,1,2 and 9,10 = 149, slot 8 = 6).
+        sync.channels[0] = sync.channels[1] = sync.channels[2] = 149;
+        sync.channels[8] = 6;
+        sync.channels[9] = sync.channels[10] = 149;
+        ItlAWDL::PeerSchedule sched{};
+        sched.assumeZero = true;
+        const uint64_t t0 = 10000000ULL;
+        sched.note(sync, t0, 149);
+        // Mid-AW doze phase (+10 ms into AW 0): defer to exact start of AW 1 (+16.384 ms).
+        const auto midAw = MtkAwdl::evaluateAwayMifTiming(&sched, t0 + 10000, true, false);
+        assert(!midAw.sendNow && midAw.aligned && midAw.deferUS == 6384);
+        // At AW 1 start (+16.384 ms): send immediately and schedule next aligned MIF at AW 3 (+32.768 ms).
+        const auto atAw = MtkAwdl::evaluateAwayMifTiming(&sched, t0 + 16384, true, false);
+        assert(atAw.sendNow && atAw.aligned && !atAw.rxReply && atAw.deferUS == 32768);
+        // RX-triggered reply mid-AW (+10 ms): sends immediately without deferring!
+        const auto rxReply = MtkAwdl::evaluateAwayMifTiming(&sched, t0 + 10000, true, true);
+        assert(rxReply.sendNow && rxReply.aligned && rxReply.rxReply);
+        // 3.0 s later (Idle peer cadence > 2 s kPeerScheduleStaleUS, < 6 s awayScheduleFreshUS):
+        // still aligned instead of dropping back to blind search!
+        const uint64_t t3s = t0 + 3 * 16 * 65536ULL + 10000; // slot 0 again, 3.14 s later, mid-AW
+        const auto holdover = MtkAwdl::evaluateAwayMifTiming(&sched, t3s, true, false);
+        assert(!holdover.sendNow && holdover.aligned && holdover.deferUS == 6384);
+        // Blind search (no peer schedule): coprime 21 ms cadence sweeps all 4 AW quarters in 4 steps.
+        const auto blind = MtkAwdl::evaluateAwayMifTiming(nullptr, t0, true, false);
+        assert(blind.sendNow && !blind.aligned && blind.deferUS == MtkAwdl::awayBlindMifPeriodUS);
+        assert(blind.deferUS % 16384 != 0);
+        unsigned quarters = 0;
+        for (unsigned step = 0; step < 4; ++step)
+            quarters |= 1u << (((step * blind.deferUS) % 16384) / 4096);
+        assert(quarters == 0x0f);
+    }
+
+    // Sparse Low-Power home peer TX gate (e.g. 15 Pro Max 44/80x1, 149/80x2, 6/20x1):
+    // holds SYN-ACK / ASK 200 OK across non-home/doze slots using cross-channel clock sync
+    // without waiting for 8 unbroken home samples, while passing immediately on awake slots
+    // or recent (<150 ms) home activity.
+    {
+        ItlAWDL::PeerSyncInfo sync{};
+        sync.awCounter = 0;
+        sync.downCounterTU = 64;
+        sync.awPeriodTU = 16;
+        sync.presenceMode = 4;
+        sync.channels[0] = 44;
+        sync.channels[2] = 149;
+        sync.channels[8] = 6;
+        sync.channels[10] = 149;
+        ItlAWDL::PeerSchedule sched{};
+        sched.assumeZero = true;
+        const uint64_t t0 = 20000000ULL;
+        const uint64_t eaw = 65536ULL;
+        assert(sched.note(sync, t0, 44, ItlAWDL::kPeerCrossChannelStaleUS) ==
+               ItlAWDL::PeerSchedule::Update::Initial);
+        assert(sched.sparseHomeSchedule());
+        // Cross-channel sync 3.14 s later stays phase-continuous (no Gap reset).
+        sync.awCounter = 192; // +3 full 16-EAW cycles (+48 EAWs)
+        const uint64_t t3 = t0 + 48 * eaw;
+        assert(sched.note(sync, t3, 44, ItlAWDL::kPeerCrossChannelStaleUS) ==
+               ItlAWDL::PeerSchedule::Update::Stable);
+        // In slot 1 ('0' doze slot), 3.6 s after ASK (no recent home activity), evidenceReliable=false:
+        // must pause with ceiling covering the full ~1.05 s cycle until next slot 0 (ch 44).
+        const uint64_t slot1 = t3 + eaw + 10000;
+        const auto inDoze = ItlAWDL::evaluateHomeDataPause(
+            sched, false, true, false, slot1, 6000, 1000);
+        assert(inDoze.pause && inDoze.sparse && inDoze.limitUS > ItlAWDL::kPeerPauseCeilingUS &&
+               inDoze.limitUS <= ItlAWDL::kPeerSparsePauseCeilingUS);
+        // Right after receiving SYN (<150 ms home activity): send immediately (0 ms delay).
+        const auto liveReply = ItlAWDL::evaluateHomeDataPause(
+            sched, false, true, true, slot1, 6000, 1000);
+        assert(!liveReply.pause && !liveReply.sparse);
+        // Inside slot 0 (ch 44 awake window): release immediately for SYN-ACK / ASK 200 OK.
+        const uint64_t slot0 = t3 + 16 * eaw + 5000;
+        const auto inAwake = ItlAWDL::evaluateHomeDataPause(
+            sched, false, true, false, slot0, 6000, 1000);
+        assert(!inAwake.pause && inAwake.sparse);
+        // Non-sparse peer (e.g. iPhone 17 44/80x5): never triggers sparse gate.
+        sync.channels[1] = sync.channels[3] = sync.channels[4] = sync.channels[5] = 44;
+        sched.note(sync, t3 + 16 * eaw, 44, ItlAWDL::kPeerCrossChannelStaleUS);
+        assert(!sched.sparseHomeSchedule());
+    }
+
+    // Mid-sweep Away handshake protection: when an unaligned Discovery sweep on ch 149
+    // receives a live unicast SYN (< 50 ms ago) from a sparse peer whose stale idle schedule
+    // puts the current slot in awayMask, hold briefly (~80 ms) instead of cancelling immediately.
+    {
+        MwxOffchannel::State sweep{};
+        sweep.enabled = sweep.syncEnabled = true;
+        sweep.home = 44;
+        sweep.phase = Phase::Away;
+        sweep.away = 149;
+        sweep.alignedVisit = false;
+        struct SweepPeer {
+            uint8_t address[6]{};
+            uint32_t channel{}, frames{};
+            uint64_t lastFrameUS{}, lastScheduleUS{}, lastDataRxUS{};
+            ItlAWDL::PeerSyncInfo sync{};
+        } p[1]{};
+        p[0].frames = 1;
+        p[0].channel = 149;
+        p[0].address[5] = 7;
+        p[0].sync.awPeriodTU = 16;
+        p[0].sync.awCounter = 0;
+        p[0].sync.downCounterTU = 64;
+        p[0].sync.channels[0] = 149;
+        p[0].sync.channels[3] = 6; // explicit awayMask slot
+        const uint64_t t0 = 30000000ULL;
+        const uint64_t eaw = 65536ULL;
+        p[0].lastScheduleUS = t0;
+        p[0].lastDataRxUS = t0 + 3 * eaw + 5000;
+        const uint64_t synNow = t0 + 3 * eaw + 5000;
+        sweep.peer = MtkAwdl::activeVisitPeer(p, 44, false, {}, {}, synNow);
+        assert(sweep.peer.sparse() && (sweep.peer.awayMask & (1u << 3)));
+        sweep.lastAwayData = synNow;
+        const auto hold = sweep.plan(synNow + 2000);
+        assert(hold.channel == 149 && hold.end == synNow + 80000);
+        // Once the visit is already peer-aligned or >50 ms after RX, explicit awayMask yields.
+        sweep.alignedVisit = true;
+        assert(!sweep.plan(synNow + 2000).channel);
+    }
+
+    // Country-code regulatory gating for ETSI (DE/GB/EU) and Japan (JP):
+    // ch 149 must be rejected by mwx_offchan_allowed and MwxOffchannel::State::plan,
+    // while ch 44/80 (center 42) remains allowed and becomes the primary 5 GHz social channel.
+    {
+        mwx_softc regSc{};
+        for (unsigned ch : {36, 40, 44, 48, 149, 153, 157, 161})
+            regSc.sc_ic.ic_channels[ch] = {int(5000 + 5 * ch), IEEE80211_CHAN_5GHZ};
+        regSc.sc_ic.ic_channels[6] = {2437, 0};
+        regSc.sc_offchan.normalSwitch = true;
+
+        memcpy(regSc.sc_alpha2, "CN", 3);
+        assert(mwx_offchan_allowed(&regSc, 149));
+        assert(mwx_offchan_allowed(&regSc, 44));
+        assert(mwx_offchan_allowed(&regSc, 6));
+
+        for (const char *cc : {"JP", "DE", "GB", "EU"}) {
+            memcpy(regSc.sc_alpha2, cc, 3);
+            assert(!mwx_offchan_allowed(&regSc, 149));
+            assert(mwx_offchan_allowed(&regSc, 44));
+            assert(mwx_offchan_allowed(&regSc, 6));
+            const auto ch44 = mwx_offchan_resolve_channel(&regSc, 44, 80);
+            assert(ch44.primary == 44 && ch44.width == CMD_CBW_80MHZ && ch44.center == 42);
+        }
+
+        // State::plan with disallowCh149=true ignores 149 slots/urgent/lastAway/peer and picks 44/80.
+        MwxOffchannel::State eu{};
+        eu.enabled = eu.syncEnabled = true;
+        eu.disallowCh149 = true;
+        eu.home = 36;
+        eu.homeMs = 250;
+        eu.dwellMs = 60;
+        for (unsigned i = 0; i < 16; ++i) eu.slots[i] = (i & 1) ? 149 : 44;
+        eu.urgentChannel = 149;
+        eu.urgentUntil = 2000000;
+        eu.lastAwayChannel = 149;
+        eu.lastAwayData = 1000000;
+        eu.peer.channel = 149;
+        eu.peer.mask = 0xffff;
+        eu.peer.periodUS = 65536;
+        eu.peer.validUntilUS = 2000000;
+        assert(!eu.accepts(149));
+        assert(eu.accepts(44));
+        assert(!eu.peerAligned(1000000));
+        const auto plan = eu.plan(1000000);
+        assert(plan.channel == 44 && plan.widthMhz == 80);
+    }
+
+    // Infrastructure Wi-Fi (en1) x AWDL coexistence & PM1 failure backoff:
+    // - Light background en1 traffic (< 64 KB / 100 ms) never triggers infraBusy.
+    // - Sustained bulk en1 traffic (>= 64 KB / 100 ms, e.g. Same-LAN AirDrop over en1 or Steam download):
+    //   * Idle Discovery (boost=0): backs off to 50 ms every 2500 ms (~2% airtime; passive peers still found).
+    //   * Boosted Discovery (boost=1, no urgent/data): moderates to 120 ms every 1000 ms (~10% airtime).
+    //   * Urgent TX, live away data, and peerAligned OffChannelSession remain unthrottled.
+    //   * PM1 timeout under infraBusy backs off 1000 ms (idle) or 80->160->320->640 ms (active/aligned),
+    //     and resets consecutivePmFails to 0 on the next successful visit.
+    {
+        MwxOffchannel::State coex{};
+        coex.enabled = coex.syncEnabled = true;
+        coex.home = 44;
+        coex.homeMs = 250;
+        coex.dwellMs = 60;
+        std::fill_n(coex.slots, 16, 149);
+        uint64_t t = 10000000ULL;
+
+        // Light background traffic (40 KB in 100 ms): infraBusy stays false, normal 250 ms/60 ms cadence.
+        for (int i = 0; i < 40; ++i) coex.noteInfraData(1024, t + uint64_t(i) * 1000);
+        assert(!coex.infraBusy(t + 50000));
+        const auto idlePlan = coex.plan(t + 50000);
+        assert(idlePlan.channel == 149 && idlePlan.dwellMs == 60 && idlePlan.homeMs == 250);
+
+        // Sustained bulk traffic (>= 64 KB within 100 ms): infraBusy engages immediately.
+        t += 200000;
+        for (int i = 0; i < 50; ++i) coex.noteInfraData(1400, t + uint64_t(i) * 500);
+        assert(coex.infraBusy(t + 30000));
+        const auto busyIdle = coex.plan(t + 30000);
+        assert(busyIdle.channel == 149 && busyIdle.dwellMs == 50 && busyIdle.homeMs == 2500 && !busyIdle.active);
+
+        // Boosted Discovery (e.g. Finder AirDrop open or BLE wakeup) during Steam/en1 transfer:
+        // 120 ms dwell every 1000 ms (~10% airtime) instead of 270 ms every 100 ms.
+        coex.discoveryBoost = true;
+        const auto busyBoost = coex.plan(t + 30000);
+        assert(busyBoost.channel == 149 && busyBoost.dwellMs == 120 && busyBoost.homeMs == 1000 && busyBoost.active);
+
+        // Explicit urgent TX or live away data bypasses infraBusy completely for instant handshake.
+        coex.urgentChannel = 149;
+        coex.urgentUntil = t + 800000;
+        const auto busyUrgent = coex.plan(t + 30000);
+        assert(busyUrgent.channel == 149 && busyUrgent.dwellMs == 270 && busyUrgent.homeMs == 100);
+        coex.urgentChannel = 0;
+        coex.lastAwayChannel = 149;
+        coex.lastAwayData = t + 20000;
+        const auto busyAwayData = coex.plan(t + 30000);
+        assert(busyAwayData.channel == 149 && busyAwayData.dwellMs == 270 && busyAwayData.homeMs == 100);
+        coex.lastAwayChannel = 0;
+        coex.lastAwayData = 0;
+
+        // Active peerAligned OffChannelSession bypasses infraBusy (keeps 60 ms home gap).
+        coex.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+        coex.minHomeGapMs = 60;
+        coex.peer.channel = 149;
+        coex.peer.mask = 0xffff;
+        coex.peer.periodUS = 65536;
+        coex.peer.validUntilUS = t + 5000000;
+        coex.peer.widthMhz = 80;
+        const auto busyAligned = coex.plan(t + 30000);
+        assert(busyAligned.channel == 149 && busyAligned.aligned && busyAligned.homeMs == 60);
+        coex.peer = {};
+        coex.sessionMode = MtkAwdl::SessionMode::Discovery;
+
+        // 2 s after bulk en1 traffic ends, infraBusy expires and normal cadence resumes.
+        coex.discoveryBoost = false;
+        const uint64_t afterGrace = coex.infraBusyUntil + 1;
+        assert(!coex.infraBusy(afterGrace));
+        const auto recovered = coex.plan(afterGrace);
+        assert(recovered.channel == 149 && recovered.dwellMs == 60 && recovered.homeMs == 250);
+
+        // PM1 timeout backoff under infraBusy (1000 ms idle) and activeVisit (80 -> 160 ms),
+        // resetting consecutivePmFails on success.
+        sim = {}; mwx_softc pmSc{};
+        sim.noAck = true; sim.pmAck = false;
+        pmSc.sc_offchan.noteInfraData(70000, sim.now);
+        assert(pmSc.sc_offchan.infraBusy(sim.now));
+        visit(pmSc, 149);
+        assert(pmSc.sc_offchan.pmFail == 1 && pmSc.sc_offchan.discoveryRetryAfter == sim.now + 1000000 &&
+               pmSc.sc_offchan.retryAfter == sim.now + 25000);
+        // Verify Discovery 1 s PM1 backoff blocks another Discovery sweep but allows an aligned visit.
+        pmSc.sc_offchan.homeSince = 0;
+        pmSc.sc_offchan.syncEnabled = true;
+        pmSc.sc_offchan.home = 157;
+        pmSc.sc_offchan.slots[0] = 149;
+        MwxOffchannel::Visit blockedDisc{};
+        assert(!pmSc.sc_offchan.due(sim.now + 300000, blockedDisc));
+        pmSc.sc_offchan.peer = {0, sim.now + 2000000, 65536, 0xffff, 149, 0, 80, {}};
+        MwxOffchannel::Visit allowedAligned{};
+        assert(pmSc.sc_offchan.due(sim.now + 300000, allowedAligned) && allowedAligned.aligned &&
+               allowedAligned.channel == 149);
+        sim = {}; mwx_softc activePm{};
+        sim.noAck = true; sim.pmAck = false;
+        MwxVisitRadio rActive{&activePm};
+        activePm.sc_offchan.visit(rActive, {157, 0, 157}, {149, UINT64_MAX, 120, 1000, true, false, 80});
+        assert(activePm.sc_offchan.retryAfter == sim.now + 80000);
+        activePm.sc_offchan.visit(rActive, {157, 0, 157}, {149, UINT64_MAX, 120, 1000, true, false, 80});
+        assert(activePm.sc_offchan.retryAfter == sim.now + 160000);
+        sim.noAck = false; sim.pmAck = true;
+        activePm.sc_offchan.visit(rActive, {157, 0, 157}, {149, UINT64_MAX, 60, 250, false, false, 80});
+        assert(activePm.sc_offchan.consecutivePmFails == 0);
     }
 }

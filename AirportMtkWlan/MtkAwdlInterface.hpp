@@ -21,7 +21,7 @@ public:
     IOReturn initializeNetwork(IO80211Controller *, IOWorkLoop *, const ether_addr &);
     void observeAction(IO80211Controller *, mbuf_t, uint32_t channel, int32_t rssi);
     IOReturn enableIPv6(AirportItlwm *);
-    void observeData(mbuf_t, uint32_t, bool batch = false);
+    void observeData(mbuf_t, uint32_t, bool batch = false, uint64_t rxTimeUS = 0);
     void flushRxBatch();
     void onTxCompleted(AirportItlwm *);
     void scheduleDataPump(bool channelChanged = false);
@@ -132,6 +132,7 @@ private:
     bool visiting = false;
     uint8_t transitionChannel = 0, urgentChannel = 0;
     uint64_t urgentUntil = 0;
+    uint32_t offchanMdnsToggle = 0;
     bool serviceVisitPlan(AirportItlwm *);
     void submitVisitPlan(AirportItlwm *, const uint8_t *, bool, uint64_t);
     uint64_t nextPeerVisitUS = 0;
@@ -145,12 +146,20 @@ private:
     MtkAwdl::SessionMode publishedSessionMode = MtkAwdl::SessionMode::Discovery;
     uint8_t publishedSessionChannel = 0;
     uint8_t publishedSessionWidth = 0;
+    uint8_t publishedSocial5G = 0;
     bool publishedAllowHomeData = true;
     bool sessionStatePublished = false;
     MtkAwdl::BaTrace sessionTrace;
+    uint32_t homeLockEpisodes = 0;
+    uint32_t homeLockByAck = 0;
+    uint32_t homeLockByRx = 0;
+    uint32_t homeLockByTxq = 0;
+    uint64_t lastHomeLockDiagUS = 0;
     MtkAwdl::MacRadioProfile buildRadioProfile() const;
     void updateSessionState(const MtkAwdl::MacRadioProfile &radio, const MtkAwdl::SessionPlan &plan,
                             uint64_t now);
+    void noteHomePreempt(uint8_t source, const uint8_t *mac, uint64_t ageUS,
+                         uint8_t awayCh, uint64_t now);
     void observePeerTiming(const uint8_t *, size_t, uint32_t, int32_t rssi, uint64_t rxUS);
     void syncHardwareMac(AirportItlwm *);
     void syncIPv6State(AirportItlwm *);
@@ -219,7 +228,12 @@ private:
     ItlAWDL::PeerSchedule peerSchedule = {};
     ItlAWDL::PeerSchedule visitSchedule = {};
     uint64_t visitLastSyncedAnnounceUS = 0;
+    uint64_t visitLastRxReplyUS = 0;
+    uint64_t visitRxReplyPendingUS = 0;
     bool visitAnnouncedSynced = false;
+    uint32_t awayAlignedMif = 0;
+    uint32_t awayRxReplyMif = 0;
+    uint32_t awayDeferredMif = 0;
     struct PeerObservation {
         uint8_t address[6] = {};
         uint32_t channel = 0;
@@ -229,7 +243,36 @@ private:
         uint64_t lastScheduleUS = 0;
         uint64_t lastActionRxUS = 0;
         uint64_t lastDataRxUS = 0;
+        uint32_t dataRxFrames = 0;
+        uint64_t dataRateWindowUS = 0;
+        uint32_t dataRateWindowFrames = 0;
+        uint32_t dataRxLast1s = 0;
         uint64_t lastKeepaliveUS = 0;
+        void noteDataRx(uint64_t rxUS) {
+            ++dataRxFrames;
+            if (rxUS > lastDataRxUS)
+                lastDataRxUS = rxUS;
+            if (!dataRateWindowUS || rxUS < dataRateWindowUS) {
+                dataRateWindowUS = rxUS;
+                dataRateWindowFrames = 1;
+            } else if (rxUS - dataRateWindowUS < 1000000ULL) {
+                ++dataRateWindowFrames;
+            } else {
+                dataRxLast1s = (rxUS - dataRateWindowUS < 2000000ULL) ? dataRateWindowFrames : 0;
+                dataRateWindowUS = rxUS;
+                dataRateWindowFrames = 1;
+            }
+        }
+        uint32_t recentDataRx1s(uint64_t nowUS) const {
+            if (!dataRateWindowUS || nowUS < dataRateWindowUS)
+                return 0;
+            const uint64_t elapsed = nowUS - dataRateWindowUS;
+            if (elapsed < 1000000ULL)
+                return dataRateWindowFrames > dataRxLast1s ? dataRateWindowFrames : dataRxLast1s;
+            if (elapsed < 2000000ULL)
+                return dataRateWindowFrames;
+            return 0;
+        }
         size_t lastActionLength = 0;
         int32_t lastActionRssi = 0;
         uint16_t keepaliveSeq = 0;
@@ -262,11 +305,12 @@ private:
     uint32_t windowDeferred = 0;
     uint32_t lateWindowBuilds = 0;
     uint32_t untimedServiceQueued = 0;
+    uint32_t sparseHomePauses = 0;
     WindowState lastWindowState = WindowState::NoSchedule;
     bool windowStatePublished = false;
     WindowState windowState(uint64_t) const;
     void publishWindowState(uint64_t);
-    void noteSchedule(const ItlAWDL::PeerSyncInfo &, uint64_t);
+    void noteSchedule(const ItlAWDL::PeerSyncInfo &, uint64_t, bool onHomeChannel = true);
     uint32_t verifiedAnnouncementsQueued = 0;
     uint32_t peerFirmwareBaseline = 0;
     MtkAwdl::AnnouncementSchedule announcements;
@@ -294,11 +338,23 @@ private:
         MtkAwdl::electionV2Length + 3 + MtkAwdl::syncTreeCapacity * 6] = {};
     uint8_t announcementFrame[2048] = {};
     uint32_t nativeKeepalives = 0;
+    uint8_t rxActionLinear[MtkAwdl::maximumFrameLength] = {};
     unsigned rxActionCandidates = 0;
     unsigned rxActionSubmitted = 0;
     unsigned rxActionRejected = 0;
     unsigned rxActionBeforeNativeReady = 0;
     unsigned rxActionWhileSyncOff = 0;
+    unsigned rxActionLinearized = 0;
+    unsigned rxRejectMbuf = 0;
+    unsigned rxRejectChan = 0;
+    unsigned rxRejectRssi = 0;
+    unsigned rxRejectHdr = 0;
+    unsigned rxRejectBssid = 0;
+    unsigned rxRejectSig = 0;
+    unsigned rxRejectSub = 0;
+    unsigned rxRejectTlv = 0;
+    unsigned rxRejectNoSync = 0;
+    unsigned rxRejectOther = 0;
     unsigned configurationChanges = 0;
     unsigned syncEnableCalls = 0;
     IOLock *configurationLock = nullptr;

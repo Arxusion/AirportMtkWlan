@@ -484,13 +484,13 @@ struct RxBa {
     // QoS data bursts while our recipient RX BA is inactive (e.g. after a WCID rebuild
     // where DELBA was lost or missed), emit a rate-limited Recipient DELBA so the peer
     // immediately re-initiates ADDBA Request.
-    bool shouldSendRecoveryDelba(uint64_t now, bool fromBar) {
-        if (active || pending || responsePending || stopping || unsupported)
+    bool shouldSendRecoveryDelba(uint64_t now, bool fromBar, bool forceDesync = false) {
+        if ((!forceDesync && active) || pending || responsePending || stopping || unsupported)
             return false;
         if (lastRecoveryDelbaUS && now >= lastRecoveryDelbaUS &&
             now - lastRecoveryDelbaUS < recoveryCooldownUS)
             return false;
-        if (fromBar) {
+        if (fromBar || forceDesync) {
             lastRecoveryDelbaUS = now;
             unackedBurstCount = 0;
             return true;

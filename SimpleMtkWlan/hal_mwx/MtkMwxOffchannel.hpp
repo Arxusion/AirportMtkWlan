@@ -30,7 +30,7 @@ struct Visit {
 
 struct State {
     Phase phase;
-    bool enabled, syncEnabled, twoGHz, openUnicast, normalSwitch, paused, cancelled, dwellTuned, homeTuned;
+    bool enabled, syncEnabled, twoGHz, disallowCh149, openUnicast, normalSwitch, paused, cancelled, dwellTuned, homeTuned;
     uint8_t urgentChannel, lastAwayChannel;
     uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn, visitEntryLeadUS;
     uint32_t managementVisit, awayMgmtInFlight;
@@ -40,8 +40,13 @@ struct State {
     uint16_t visitDwellMs;
     // Leave time for the five-millisecond TX drain and a same-band radio move.
     static constexpr uint64_t returnMarginUS = 5000 + MtkAwdl::visitLeadUS;
-    static constexpr uint64_t maxVisitUS = 400000;
+    // Allow a full 6-slot peer burst (6 * 65.5 ms = 393 ms) plus ~20 ms entry/move overhead
+    // without chopping the final slot mid-A-MPDU burst while staying under 500 ms AP DTIM margin.
+    static constexpr uint64_t maxVisitUS = 450000;
     static constexpr uint64_t homeBusyGraceUS = 3000000;
+    static constexpr uint64_t infraWindowUS = 100000;
+    static constexpr uint32_t infraBusyBytes = 65536;
+    static constexpr uint64_t infraBusyGraceUS = 2000000;
     uint16_t dwellMs, homeMs;
     uint8_t slots[16], home, away;
     uint8_t awayWidth, awayCenter;
@@ -50,7 +55,10 @@ struct State {
     bool allowHomeData;
     uint16_t minHomeGapMs;
     bool suppressHomeBusyBlock;
-    uint64_t homeSince, lastHomeData, homeBusyUntil, retryAfter;
+    uint64_t homeSince, lastHomeData, homeBusyUntil, retryAfter, discoveryRetryAfter;
+    uint64_t infraWindowStartUS, infraBusyUntil;
+    uint32_t infraWindowBytes;
+    uint8_t consecutivePmFails;
     uint32_t enters, returns, fails, pmFail, lastErr, rx, tx;
     uint32_t actionRx, localDataRx, dataAck, dataFailed;
     Latency enterTime, returnTime;
@@ -82,7 +90,7 @@ struct State {
         awayMgmtInFlight = 0;
     }
     bool accepts(uint8_t ch) const {
-        return ch != home && MtkAwdl::visitSocialChannel(ch, twoGHz);
+        return ch != home && MtkAwdl::visitSocialChannel(ch, twoGHz, !disallowCh149);
     }
     uint8_t windowChannel() const {
         return phase == Phase::Entering ? away : phase == Phase::Leaving ? home : physical();
@@ -104,8 +112,9 @@ struct State {
     }
     Visit plan(uint64_t now) const {
         if (peerAligned(now)) {
-            const bool stayActive = phase == Phase::Away && away == peer.channel && peer.sparse() &&
+            const bool liveAwayTraffic = phase == Phase::Away && away == peer.channel &&
                 lastAwayData && now >= lastAwayData && now - lastAwayData < 200000;
+            const bool stayActive = liveAwayTraffic && peer.sparse();
             const uint64_t lead = entryLead(peer.channel);
             auto run = peer.nextRun(now, phase == Phase::Away ? 0 : lead);
             // If we arrived on the away channel slightly ahead of the scheduled slot start
@@ -119,6 +128,14 @@ struct State {
                 const auto extended = peer.extendRun(now);
                 if (extended.endUS && (!run.endUS || run.enterUS > now || extended.endUS > run.endUS))
                     run = extended;
+            }
+            // Mid-sweep handshake protection: if a sparse peer just sent us unicast data on
+            // this away channel (< 50 ms ago) during an unaligned Discovery sweep, hold the
+            // visit briefly (~80 ms, capped by latestReturn) instead of cancelling immediately
+            // when the peer's stale idle schedule says an awayMask slot is active.
+            if (!alignedVisit && stayActive && now - lastAwayData < 50000 &&
+                (!run.endUS || run.enterUS > now)) {
+                run = {now, lastAwayData + 80000};
             }
             if (!run.endUS || run.enterUS > now) return {};
             const uint16_t gap = minHomeGapMs ? minHomeGapMs :
@@ -156,18 +173,41 @@ struct State {
             target = away;
 
         const bool boost = discoveryBoost || urgent || data;
-        // Including two 9 ms moves, the boosted cadence covers the 3+2-slot
-        // discovery sequence in two visits while leaving about 60% for home.
-        const uint16_t dwell = boost && !dwellTuned ? 270 : dwellMs;
-        const uint16_t gap = boost && !homeTuned ? (lastSweepBoosted && !urgent && !data ? 420 : 100) : homeMs;
-        return {target, UINT64_MAX, dwell, gap, boost, false};
+        const bool busyInfra = infraBusy(now);
+        // Including two 9 ms moves, the boosted cadence covers the 3+2-slot discovery
+        // sequence across all 32/32 phases in at most two visits while leaving ~60% for
+        // home. When infrastructure Wi-Fi (en1) carries sustained bulk traffic (>= 64 KB/100 ms,
+        // e.g. Same-LAN AirDrop over en1 or a large download) and there is no urgent or active
+        // away AWDL traffic, back off discovery sweeps instead of stalling en1 every 250 ms:
+        // - Idle Discovery (boost=0): 50 ms every 2500 ms (~2% airtime; passive Everyone peers still discoverable)
+        // - Boosted Discovery (boost=1, no urgent/data): 120 ms every 1000 ms (~10% airtime)
+        // - Urgent / live away data / peerAligned: full unthrottled AWDL cadence.
+        // Tune 5 GHz sweeps to 80 MHz (clamped by mwx_offchan_resolve_channel) so
+        // 20/40/80 MHz VHT/HE frames are all decoded without width-mismatch deafness.
+        uint16_t dwell = dwellMs;
+        uint16_t gap = homeMs;
+        if (boost) {
+            if (busyInfra && !urgent && !data) {
+                if (!dwellTuned) dwell = 120;
+                if (!homeTuned) gap = 1000;
+            } else {
+                if (!dwellTuned) dwell = 270;
+                if (!homeTuned) gap = lastSweepBoosted && !urgent && !data ? 420 : 100;
+            }
+        } else if (busyInfra) {
+            if (!dwellTuned) dwell = 50;
+            if (!homeTuned) gap = 2500;
+        }
+        const uint8_t sweepWidth = target >= 36 ? 80 : 20;
+        return {target, UINT64_MAX, dwell, gap, boost, false, sweepWidth};
     }
-    // Pure Single-Track Strategy B data-plane gates: mutually exclusive by SessionMode.
-    // HomeOnly / HomeSession / Discovery serve WCID 14 + BA only on home;
-    // OffChannelSession serves WCID 14 + BA only on the away dataChannel.
+    // Data-plane channel gates:
+    // - HomeOnly / HomeSession / Discovery serve WCID 14 + BA only on home.
+    // - OffChannelSession serves away dataChannel, and shares home only when allowHomeData is true
+    //   (same-band 5 GHz matching width where the peer also schedules home slots).
     bool homeDataAllowed(uint8_t channel, uint8_t homeTxChannel) const {
         return phase == Phase::Home && homeTxChannel && channel == homeTxChannel &&
-            sessionMode != MtkAwdl::SessionMode::OffChannelSession;
+            (sessionMode != MtkAwdl::SessionMode::OffChannelSession || allowHomeData);
     }
     bool awayDataAllowed(uint8_t channel) const {
         return phase == Phase::Away && !cancelled && away && channel == away &&
@@ -177,6 +217,22 @@ struct State {
         if (data) lastHomeData = now;
         const uint64_t until = now + homeBusyGraceUS;
         if (until > homeBusyUntil) homeBusyUntil = until;
+    }
+    void noteInfraData(uint32_t bytes, uint64_t now) {
+        if (!enabled || !bytes) return;
+        if (!infraWindowStartUS || now < infraWindowStartUS || now - infraWindowStartUS >= infraWindowUS) {
+            infraWindowStartUS = now;
+            infraWindowBytes = bytes;
+        } else {
+            infraWindowBytes += bytes;
+        }
+        if (infraWindowBytes >= infraBusyBytes) {
+            const uint64_t until = now + infraBusyGraceUS;
+            if (until > infraBusyUntil) infraBusyUntil = until;
+        }
+    }
+    bool infraBusy(uint64_t now) const {
+        return infraBusyUntil && now < infraBusyUntil;
     }
     bool due(uint64_t now, Visit &visit) const {
         if (phase != Phase::Home || !enabled || !syncEnabled || paused || !home || now < retryAfter ||
@@ -190,6 +246,8 @@ struct State {
              (homeBusyUntil && now < homeBusyUntil)))
             return false;
         visit = plan(now);
+        if (!visit.aligned && !visit.active && now < discoveryRetryAfter)
+            return false;
         return visit.channel && now - homeSince >= uint64_t(visit.homeMs) * 1000 &&
             visit.end >= now + (visit.aligned ? 30000 : 20000);
     }
@@ -222,11 +280,17 @@ struct State {
         radio.changed();
         uint64_t retryUS = 25000;
         bool pmSent = false;
+        bool pmFailed = false;
         bool moved = false;
         int error = radio.drain();
         if (!error && !cancelled) {
             error = radio.pm1(pmSent);
-            if (error) ++pmFail;
+            if (error) {
+                ++pmFail;
+                pmFailed = true;
+            } else {
+                consecutivePmFails = 0;
+            }
         }
         if (!error && !cancelled && radio.now() < visitEnd) {
             moved = true;
@@ -257,9 +321,9 @@ struct State {
             }
             // A timed-out switch may still complete in firmware. Restore home even then.
             phase = Phase::Leaving;
-            radio.closeVisitRx();
             radio.changed();
             (void)radio.drain();
+            radio.closeVisitRx();
             start = radio.now();
             for (unsigned attempt = 0; attempt < 2; ++attempt) {
                 int back = radio.move(base, crossBand);
@@ -276,7 +340,28 @@ struct State {
         if (error) {
             ++fails;
             if (!paused) lastErr = uint32_t(error);
-            retryAfter = finished + retryUS;
+            if (pmFailed && !cancelled) {
+                if (consecutivePmFails < 6) ++consecutivePmFails;
+                if (alignedVisit || activeVisit) {
+                    const unsigned shift = consecutivePmFails > 3 ? 3 : consecutivePmFails - 1;
+                    retryUS = 80000ULL << shift;
+                    retryAfter = finished + retryUS;
+                } else {
+                    if (infraBusy(finished)) {
+                        retryUS = 1000000ULL;
+                    } else {
+                        const unsigned shift = consecutivePmFails > 2 ? 2 : consecutivePmFails - 1;
+                        retryUS = 250000ULL << shift;
+                    }
+                    // Discovery PM1 backoff must not block subsequent aligned/urgent AirDrop visits.
+                    discoveryRetryAfter = finished + retryUS;
+                    retryAfter = finished + 25000ULL;
+                }
+            } else {
+                retryAfter = finished + retryUS;
+            }
+        } else {
+            consecutivePmFails = 0;
         }
         phase = Phase::Home;
         away = 0;

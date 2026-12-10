@@ -20,7 +20,7 @@ struct AirportItlwm {
     std::vector<MtkAwdl::TxKind> kinds;
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &out) { out = counts; return true; }
     int transmitAwdlAnnouncement(const uint8_t *frame, size_t, MtkAwdl::TxKind kind, uint8_t channel, bool) {
-        if (physical == 149 && !allowAwayQos) assert(frame[0] == 0x08 && kind == MtkAwdl::TxKind::Data);
+        if (physical == 149 && !allowAwayQos) assert(frame[0] == 0x08 && (kind == MtkAwdl::TxKind::Data || kind == MtkAwdl::TxKind::GroupData));
         if (physical == 149 && allowAwayQos) assert(frame[0] == 0x88);
         assert(channel == physical);
         sent.push_back(channel);
@@ -43,11 +43,13 @@ struct MtkAWDLInterface {
     enum { dataCapacity = 32, kDataResumeLateUS = 4000 };
     Packet dataFrames[dataCapacity]{};
     unsigned dataHead{}, dataQueued{}, dataDoneCount{}, dataAckQueued{}, offchanTxHeld{}, offchanTxFlushed{};
-    unsigned dataTxQueued{}, dataEct1Cleared{}, dataRejected{}, visitRequests{};
+    unsigned dataTxQueued{}, dataEct1Cleared{}, dataRejected{}, visitRequests{}, sparseHomePauses{};
     uint8_t activeChannel = 157, infraChannel = 157, urgentChannel{}, timingPeer[6]{};
     bool infraAllowed = true;
     MtkAwdl::SessionPlan currentSessionPlan{};
-    uint64_t urgentUntil{}, requestedMac = 4;
+    MtkAwdl::VisitTraffic heldVisit{};
+    uint64_t urgentUntil{}, nextNdpSyncUS = 1, requestedMac = 4;
+    uint32_t offchanMdnsToggle = 0;
     uint16_t announcementSequence{};
     uint8_t announcementFrame[2048]{};
     bool visiting{}, dataPumpPending{}, ipv6Enabled = true;
@@ -62,6 +64,14 @@ struct MtkAWDLInterface {
     bool isInactive() const { return false; }
     bool autoTimingAllowed() const { return true; }
     void bindTimingPeer(const uint8_t *mac, uint64_t) { memcpy(timingPeer, mac, 6); }
+    MtkAwdl::MacRadioProfile buildRadioProfile() const {
+        MtkAwdl::MacRadioProfile r{};
+        r.homeChannel = infraChannel;
+        r.homeWidthMhz = infraChannel >= 36 ? 80 : 20;
+        r.homeAllowed = infraAllowed;
+        r.offchanEnabled = true;
+        return r;
+    }
     void setProperty(const char *, unsigned, unsigned) {}
     void refreshChannel(AirportItlwm *c) { activeChannel = c->physical; visiting = activeChannel != infraChannel; }
     void serviceVisitPlan(AirportItlwm *) { ++visitRequests; }
@@ -203,4 +213,131 @@ int main() {
     for (unsigned i = 0; i < 20; ++i) iface.enqueue();
     pump();
     assert(radio.sent.size() == beforeTaper + 16 && iface.dataQueued == 4);
+
+    // On 2.4 GHz home (ch 1), IPv6 multicast (33:33:...) must be held for observed 5 GHz social
+    // peer (ch 149) with urgentChannel=149 so mDNS/NDP resolves instead of failing with NWError -65553.
+    iface.dataQueued = 0;
+    iface.urgentChannel = 0;
+    iface.urgentUntil = 0;
+    iface.infraChannel = 1;
+    radio.physical = 1;
+    iface.refreshChannel(&radio);
+    radio.allowAwayQos = false;
+    radio.counts.peerWcidActive = false;
+    radio.counts.dataInFlight = 0;
+    radio.counts.visitTxUntil = nowUS + 80000;
+    iface.hear(0, 149, nowUS);
+    iface.observedPeers[1] = {};
+    {
+        auto &m = iface.dataFrames[(iface.dataHead + iface.dataQueued++) % MtkAWDLInterface::dataCapacity];
+        m = {}; m.length = 58; m.queuedUS = nowUS;
+        m.bytes[0] = 0x33; m.bytes[1] = 0x33; m.bytes[2] = 0x00; m.bytes[3] = 0x00; m.bytes[4] = 0x00; m.bytes[5] = 0xfb;
+        memcpy(m.bytes + 6, &iface.requestedMac, 6);
+        m.bytes[12] = 0x86; m.bytes[13] = 0xdd;
+        auto ip = m.bytes + 14;
+        ip[0] = 0x60; ip[5] = 4; ip[6] = 58; ip[7] = 255;
+        ip[8] = 0xfe; ip[9] = 0x80; ip[24] = 0xff; ip[25] = 0x02; ip[40] = 128;
+    }
+    const auto visBeforeMcast = iface.visitRequests;
+    const auto sentBeforeMcast = radio.sent.size();
+    pump();
+    assert(iface.dataQueued == 1 && radio.sent.size() == sentBeforeMcast);
+    assert(iface.urgentChannel == 149 && iface.visitRequests == visBeforeMcast + 1);
+    // When radio enters 149, multicast flushes cleanly on 149.
+    move(149);
+    pump();
+    assert(!iface.dataQueued && radio.sent.size() == sentBeforeMcast + 1 &&
+           radio.sent.back() == 149 && radio.kinds.back() == MtkAwdl::TxKind::GroupData);
+
+    // On non-social 5 GHz home (157) in Discovery:
+    // 1) mDNS multicast alternates between home (157, odd) and social 149 (even) so both same-AP and cross-AP peers see us.
+    // 2) Solicited-Node NS (33:33:ff:XX:YY:ZZ) immediately refreshes stale peer into dataActivity + nextNdpSyncUS=0.
+    iface.infraChannel = 157;
+    radio.physical = 157;
+    iface.refreshChannel(&radio);
+    iface.currentSessionPlan = {};
+    iface.offchanMdnsToggle = 0;
+    iface.urgentChannel = 0;
+    iface.urgentUntil = 0;
+    iface.dataQueued = 0;
+    auto pushMcast = [&](uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5) {
+        auto &m = iface.dataFrames[(iface.dataHead + iface.dataQueued++) % MtkAWDLInterface::dataCapacity];
+        m = {}; m.length = 58; m.queuedUS = nowUS;
+        m.bytes[0] = 0x33; m.bytes[1] = 0x33; m.bytes[2] = b2; m.bytes[3] = b3; m.bytes[4] = b4; m.bytes[5] = b5;
+        memcpy(m.bytes + 6, &iface.requestedMac, 6);
+        m.bytes[12] = 0x86; m.bytes[13] = 0xdd;
+        auto ip = m.bytes + 14;
+        ip[0] = 0x60; ip[5] = 4; ip[6] = 58; ip[7] = 255;
+        ip[8] = 0xfe; ip[9] = 0x80; ip[24] = 0xff; ip[25] = 0x02; ip[40] = 128;
+    };
+    nowUS += ItlAWDL::PeerDataProbe::intervalUS;
+    const auto sentBefore5gMdns = radio.sent.size();
+    pushMcast(0x00, 0x00, 0x00, 0xfb);
+    pump(); // 1st mDNS (odd) -> sent immediately on 157
+    assert(!iface.dataQueued && radio.sent.size() == sentBefore5gMdns + 1 && radio.sent.back() == 157);
+    pushMcast(0x00, 0x00, 0x00, 0xfb);
+    pump(); // 2nd mDNS (even) -> held for 149 with urgentChannel=149
+    assert(iface.dataQueued == 1 && iface.urgentChannel == 149);
+    move(149); pump();
+    assert(!iface.dataQueued && radio.sent.back() == 149);
+    // Solicited-Node NS matching stale peer dst (last 3 bytes 4,5,6) immediately revives NDP sync!
+    move(157);
+    iface.hear(0, 149, nowUS - 200000000ULL); // stale (200s old)
+    iface.dataActivity = {};
+    iface.nextNdpSyncUS = 999999;
+    pushMcast(0xff, dst[3], dst[4], dst[5]);
+    pump();
+    assert(iface.nextNdpSyncUS == 0 && iface.dataActivity.recent(dst, nowUS));
+
+    // Flushing a held unicast packet on ch 149 keeps heldVisit alive for a 300 ms handoff bridge
+    // so serviceVisitPlan() does not flap AWAY -> DISC -> AWAY in the ~4 ms before TX_FREE awayAck.
+    iface.dataQueued = 0;
+    iface.urgentChannel = 0;
+    iface.urgentUntil = 0;
+    iface.heldVisit = {};
+    iface.observedPeers[0] = {};
+    iface.observedPeers[1] = {};
+    radio.allowAwayQos = false;
+    radio.counts.peerWcidActive = false;
+    radio.counts.dataInFlight = 0;
+    radio.counts.visitTxUntil = UINT64_MAX;
+    move(157);
+    iface.hear(0, 149, nowUS);
+    iface.observedPeers[0].lastScheduleUS = nowUS;
+    iface.observedPeers[0].sync.awPeriodTU = 16;
+    iface.observedPeers[0].sync.channels[2] = 149;
+    iface.observedPeers[0].sync.opClasses[2] = 128;
+    iface.enqueue();
+    pump();
+    assert(iface.dataQueued == 1 && iface.urgentChannel == 149);
+    memcpy(iface.heldVisit.address, dst, 6);
+    iface.heldVisit.channel = 149;
+    iface.heldVisit.timeUS = nowUS;
+    nowUS += 50000;
+    move(149);
+    pump();
+    assert(!iface.dataQueued && radio.sent.back() == 149);
+    // 4 ms after flush (before awayAck arrives): activeVisitPeer must still stay on 149.
+    const auto bridgeStart = nowUS;
+    assert(iface.heldVisit.matches(dst, 149));
+    auto bridgedPeer = MtkAwdl::activeVisitPeer(
+        iface.observedPeers, iface.buildRadioProfile(), MtkAwdl::VisitTraffic{},
+        iface.heldVisit, bridgeStart + 4000);
+    assert(bridgedPeer.mask != 0 && bridgedPeer.channel == 149);
+    // 299 ms after flush: still bridged; 300 ms after flush without ACK: cleanly expired.
+    bridgedPeer = MtkAwdl::activeVisitPeer(
+        iface.observedPeers, iface.buildRadioProfile(), MtkAwdl::VisitTraffic{},
+        iface.heldVisit, bridgeStart + 299999);
+    assert(bridgedPeer.mask != 0 && bridgedPeer.channel == 149);
+    bridgedPeer = MtkAwdl::activeVisitPeer(
+        iface.observedPeers, iface.buildRadioProfile(), MtkAwdl::VisitTraffic{},
+        iface.heldVisit, bridgeStart + 300000);
+    assert(bridgedPeer.mask == 0);
+    // If the peer moves back to home (157) while bridged, unholding on home clears heldVisit immediately.
+    nowUS = bridgeStart + 10000;
+    move(157);
+    iface.hear(1, 157, nowUS);
+    iface.enqueue();
+    pump();
+    assert(!iface.dataQueued && radio.sent.back() == 157 && iface.heldVisit.timeUS == 0);
 }

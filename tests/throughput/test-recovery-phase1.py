@@ -59,7 +59,7 @@ harness = r'''
 
 #define mtod(m, t) (reinterpret_cast<t>((m)->data))
 
-struct mbuf { size_t len = 0, pktlen = 0; mbuf *next = nullptr; uint8_t data[9000] = {}; };
+struct mbuf { size_t len = 0, pktlen = 0; mbuf *next = nullptr; mbuf *nextpkt = nullptr; uint8_t data[9000] = {}; };
 struct mbuf_list { std::vector<mbuf*> items; };
 static void m_freem(mbuf *m) { while (m) { auto *n = m->next; delete m; m = n; } }
 static void mbuf_setlen(mbuf *m, int l) { m->len = l; }
@@ -67,7 +67,12 @@ static uint32_t mbuf_len(mbuf *m) { return m->len; }
 static void mbuf_pkthdr_setlen(mbuf *m, int l) { m->pktlen = l; }
 static uint32_t mbuf_pkthdr_len(mbuf *m) { return m->pktlen; }
 static void mbuf_setnext(mbuf *m, mbuf *n) { m->next = n; }
+static mbuf *mbuf_nextpkt(mbuf *m) { return m->nextpkt; }
+static void mbuf_setnextpkt(mbuf *m, mbuf *n) { m->nextpkt = n; }
 static void ml_enqueue(mbuf_list *ml, mbuf *m) { ml->items.push_back(m); }
+struct IOLock { int dummy = 0; };
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
 
 struct dmamap_t { size_t dm_mapsize = 4096; };
 struct mwx_queue_data { mbuf *md_mbuf = nullptr; void *md_txwi = nullptr; dmamap_t *md_map = nullptr;
@@ -103,8 +108,11 @@ struct mwx_softc {
     uint32_t sc_knobs = MWX_KNOB_AUTORESET;
     int8_t sc_resetting = 0;
     bool sc_detaching = false;
+    int sc_stopping = 0;
     volatile int8_t sc_suspended = 0;
+    volatile int8_t sc_dma_resetting = 0;
     volatile int8_t sc_sys_suspended = 0;
+    IOLock *sc_mcu_lock = nullptr;
     uint64_t sc_fullreset_last_at_us = 0;
     uint32_t sc_fullreset_last_reason = 0;
     uint32_t sc_dma_stalls = 0;
@@ -120,7 +128,7 @@ struct mwx_softc {
     uint32_t sc_rx_pkt_normal = 0;
     uint32_t sc_rx_pkt_normal_mcu = 0;
     uint32_t sc_last_mcu_cmd = 0;
-    mwx_queue sc_rxq, sc_rxmcuq, sc_rxfwdlq;
+    mwx_queue sc_txmcuq, sc_txfwdlq, sc_rxq, sc_rxmcuq, sc_rxfwdlq;
 };
 
 static uint64_t g_now_us = 1000000ULL;

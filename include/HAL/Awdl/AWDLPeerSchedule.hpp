@@ -17,10 +17,12 @@ namespace ItlAWDL {
 
 constexpr unsigned kPeerSeqEntries = 16;
 constexpr uint64_t kPeerScheduleStaleUS = 2000000;  // No sync heard for this long: don't pause.
+constexpr uint64_t kPeerCrossChannelStaleUS = 6000000; // Cross-channel/sparse holdover (<0.15 ms drift).
 constexpr uint64_t kPeerPauseEarlyUS = 3000;        // Pause this long before the peer leaves.
 constexpr uint64_t kPeerResumeLateUS = 1000;        // Resume this long after it returns.
 constexpr uint64_t kPeerPauseMaxUS = 150000;        // Longest pause when the away run isn't known.
 constexpr uint64_t kPeerPauseCeilingUS = 450000;    // Longest pause even for a long predicted run.
+constexpr uint64_t kPeerSparsePauseCeilingUS = 1050000; // Full 16-EAW cycle (~1048.6 ms) for 1-slot Low Power peers.
 constexpr uint64_t kPeerEdgeUS = 1500;              // Frames this close to an entry edge aren't counted.
 constexpr uint32_t kPeerCalibrateFrames = 300;
 constexpr uint32_t kPeerCalibrateMaxAwayPercent = 3;
@@ -151,6 +153,18 @@ struct PeerSchedule {
         for (unsigned k = 0; k < kPeerSeqEntries; ++k) n += channels[k] == ourChannel;
         return n;
     }
+    // Low-power sparse peer on our channel (e.g. 44/80x1, 149/80x2, 6/20x1):
+    // 1-2 present slots out of 16 plus at least one explicit off-channel slot.
+    // Outside its present slots (including '0' sleep slots) the peer is off-channel or dozing.
+    bool sparseHomeSchedule() const {
+        if (!valid || !ourChannel) return false;
+        const unsigned present = presentEntries();
+        if (present == 0 || present > 2) return false;
+        for (unsigned k = 0; k < kPeerSeqEntries; ++k)
+            if (channels[k] && channels[k] != ourChannel)
+                return true;
+        return false;
+    }
     void clearEvidence() {
         memset(bins, 0, sizeof(bins));
         binFrames = checkedFrames = awayFrames = 0;
@@ -168,14 +182,15 @@ struct PeerSchedule {
 
     // Preserve a phase-continuous anchor across bitmap changes. Filter host RX
     // jitter by moving the predicted boundary a quarter of the measured error.
-    Update note(const PeerSyncInfo &s, uint64_t nowUS, uint8_t channel) {
+    Update note(const PeerSyncInfo &s, uint64_t nowUS, uint8_t channel,
+                uint64_t maxGapUS = kPeerScheduleStaleUS) {
         const uint64_t newPeriod = uint64_t(s.awPeriodTU) * 4 * 1024;
         const uint64_t measuredEnd = nowUS + uint64_t(s.downCounterTU) * 1024;
         uint64_t filteredEnd = measuredEnd;
         auto result = Update::Initial;
         phaseErrorUS = 0;
         if (valid) {
-            if (!fresh(nowUS) || channel != ourChannel || newPeriod != eawUS) {
+            if (!fresh(nowUS, maxGapUS) || channel != ourChannel || newPeriod != eawUS) {
                 result = Update::Gap;
             } else {
                 const bool sequenceChanged = memcmp(channels, s.channels, sizeof(channels)) != 0;
@@ -209,7 +224,9 @@ struct PeerSchedule {
         valid = true;
         return result;
     }
-    bool fresh(uint64_t nowUS) const { return valid && nowUS >= heardUS && nowUS - heardUS < kPeerScheduleStaleUS; }
+    bool fresh(uint64_t nowUS, uint64_t maxAgeUS = kPeerScheduleStaleUS) const {
+        return valid && nowUS >= heardUS && nowUS - heardUS < maxAgeUS;
+    }
     // The extended AW number at `t`, and how far into it `t` is.
     uint32_t eawAt(uint64_t t, uint64_t *intoUS) const {
         int64_t d = int64_t(t) - int64_t(anchorEndUS);
@@ -305,23 +322,25 @@ struct PeerSchedule {
     // it, taking the entry as the extended AW number modulo 16 (offset 0), which is what the wire format
     // defines and what every recorded calibration found. Only for timing our own sync frames: a frame
     // sent at a wrong moment costs nothing. Pauses and holds need known() (calibrated, or iface161's assumption).
-    bool timingUsable(uint64_t t, bool assumeOffsetZero) const {
-        return fresh(t) && eawUS && (known() || assumeOffsetZero);
+    bool timingUsable(uint64_t t, bool assumeOffsetZero, uint64_t maxAgeUS = kPeerScheduleStaleUS) const {
+        return fresh(t, maxAgeUS) && eawUS && (known() || assumeOffsetZero);
     }
     bool presentForTiming(uint32_t eaw) const {
         return channels[(eaw + entryOffset()) % kPeerSeqEntries] == ourChannel;
     }
     // Whether `t` is within `windowUS` of the start of an AW in an entry where the peer is on our channel.
-    bool inPresentAwStart(uint64_t t, uint64_t windowUS, bool assumeOffsetZero = false) const {
-        if (!timingUsable(t, assumeOffsetZero)) return false;
+    bool inPresentAwStart(uint64_t t, uint64_t windowUS, bool assumeOffsetZero = false,
+                          uint64_t maxAgeUS = kPeerScheduleStaleUS) const {
+        if (!timingUsable(t, assumeOffsetZero, maxAgeUS)) return false;
         uint64_t into = 0;
         const uint32_t eaw = eawAt(t, &into);
         return presentForTiming(eaw) && into % awUS() < windowUS;
     }
     // Time from `t` to the start of the next such AW, looking at most one full sequence ahead.
     // 0 when unknown.
-    uint64_t usUntilPresentAw(uint64_t t, bool assumeOffsetZero = false) const {
-        if (!timingUsable(t, assumeOffsetZero)) return 0;
+    uint64_t usUntilPresentAw(uint64_t t, bool assumeOffsetZero = false,
+                              uint64_t maxAgeUS = kPeerScheduleStaleUS) const {
+        if (!timingUsable(t, assumeOffsetZero, maxAgeUS)) return 0;
         uint64_t into = 0;
         eawAt(t, &into);
         uint64_t ahead = awUS() - into % awUS();
@@ -333,15 +352,16 @@ struct PeerSchedule {
         return 0;
     }
     // How long a pause starting at `t` may last: through the run of away entries that is current or
-    // about to start, plus the margins and 2 ms, at most kPeerPauseCeilingUS.
-    uint64_t pauseLimitUS(uint64_t t) const {
-        if (!known() || !fresh(t) || !eawUS) return kPeerPauseMaxUS;
+    // about to start, plus the margins and 2 ms, at most `ceilingUS`.
+    uint64_t pauseLimitUS(uint64_t t, uint64_t maxAgeUS = kPeerScheduleStaleUS,
+                          uint64_t ceilingUS = kPeerPauseCeilingUS) const {
+        if (!known() || !fresh(t, maxAgeUS) || !eawUS) return kPeerPauseMaxUS;
         uint64_t into = 0;
         uint32_t eaw = eawAt(t, &into);
         uint64_t limit = kPeerPauseEarlyUS + kPeerResumeLateUS + 2000;
         if (presentInEntry(eaw)) { limit += eawUS - into; ++eaw; } else { limit -= kPeerPauseEarlyUS; limit += eawUS - into; ++eaw; }
         for (unsigned k = 0; k < kPeerSeqEntries && !presentInEntry(eaw); ++k, ++eaw) limit += eawUS;
-        return limit > kPeerPauseCeilingUS ? kPeerPauseCeilingUS : limit;
+        return limit > ceilingUS ? ceilingUS : limit;
     }
     // The early margin decides when to pause. At that point the budget uses
     // the actual time until the peer leaves.
@@ -388,8 +408,8 @@ struct PeerSchedule {
         }
         return UINT64_MAX;
     }
-    bool shouldPause(uint64_t t) const {
-        if (!known() || !fresh(t) || !eawUS) return false;
+    bool shouldPause(uint64_t t, uint64_t maxAgeUS = kPeerScheduleStaleUS) const {
+        if (!known() || !fresh(t, maxAgeUS) || !eawUS) return false;
         uint64_t into = 0;
         const uint32_t eaw = eawAt(t, &into);
         return !presentInEntry(eaw) ||
@@ -502,6 +522,41 @@ inline bool shouldSwitchAutoTimingPeer(const PeerSchedule &current, const PeerSy
     if (!syncChannelSlots(candidate, activeChannel)) return false;
     return !current.valid || !current.fresh(nowUS) || current.ourChannel != activeChannel ||
            current.presentEntries() == 0;
+}
+
+struct HomeDataPauseDecision {
+    bool pause = false;
+    bool sparse = false;
+    uint64_t limitUS = kPeerPauseMaxUS;
+};
+
+// Home-channel unicast TX pause gate:
+// - Sparse Low-Power peer (1-2 slots on home, e.g. 44/80x1 + 149/80x2 + 6/20x1) with no
+//   recent home activity (<150 ms): pause across non-present slots (including '0' sleep
+//   slots) up to one full 16-EAW cycle using cross-channel clock sync so SYN-ACK / ASK 200 OK
+//   land directly on the peer's awake home slot instead of blind-firing into 94% doze air.
+// - Otherwise, fall back to the calibrated windowEvidence + shouldPauseData() gate.
+inline HomeDataPauseDecision evaluateHomeDataPause(const PeerSchedule &schedule,
+                                                   bool evidenceReliable,
+                                                   bool matchesTimingPeer,
+                                                   bool recentHomePeerActivity,
+                                                   uint64_t nowUS,
+                                                   uint64_t earlyUS,
+                                                   uint64_t resumeLateUS) {
+    if (matchesTimingPeer && !recentHomePeerActivity &&
+        schedule.sparseHomeSchedule() &&
+        schedule.timingUsable(nowUS, false, kPeerCrossChannelStaleUS)) {
+        const bool want = schedule.shouldPause(nowUS, kPeerCrossChannelStaleUS);
+        const uint64_t limit = want ?
+            schedule.pauseLimitUS(nowUS, kPeerCrossChannelStaleUS, kPeerSparsePauseCeilingUS) :
+            kPeerPauseMaxUS;
+        return {want, true, limit};
+    }
+    if (evidenceReliable && schedule.timingUsable(nowUS, false)) {
+        const bool want = schedule.shouldPauseData(nowUS, earlyUS, resumeLateUS);
+        return {want, false, schedule.pauseLimitDataUS(nowUS, earlyUS, resumeLateUS)};
+    }
+    return {false, false, kPeerPauseMaxUS};
 }
 
 }  // namespace ItlAWDL

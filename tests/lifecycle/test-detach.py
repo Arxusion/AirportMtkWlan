@@ -19,6 +19,7 @@ struct Soft { IC sc_ic; bool sc_detaching=false,sc_net_attached=false; void *sc_
 struct PCI { int pa_pc=0; };
 std::vector<int> events; void *systq=(void*)1;
 void task_del(void*, int*) {}
+void taskq_set_idle_hook(void*, void(*)(void*), void*) {}
 void taskq_destroy(void *q) { if(q) events.push_back(8); }
 void taskq_quiesce(void *q) { if(q) events.push_back(2); }
 void timeout_del(void**) {events.push_back(1);}

@@ -285,7 +285,7 @@ struct MtkAWDLInterface {
     void setProperty(const char *, bool) {}
     void setProperty(const char *, uint64_t, int) {}
     void removeProperty(const char *) {}
-    void noteSchedule(const ItlAWDL::PeerSyncInfo &sync, uint64_t now) {
+    void noteSchedule(const ItlAWDL::PeerSyncInfo &sync, uint64_t now, bool = true) {
         peerSchedule.note(sync, now, activeChannel);
     }
     void publishWindowState(uint64_t) {}

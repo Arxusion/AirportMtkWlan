@@ -314,10 +314,7 @@ IOReturn AirportItlwmSkywalkInterface::beginWCLScan(apple80211ScanRequest *reque
     }
     scanPending = true;
     scanCompleted = false;
-    scanSkipCompletion = ic->ic_state == IEEE80211_S_SCAN &&
-        ((scan.type != 2 && (scan.ssidLength != 0 || scan.targets.count != 0)) ||
-         ic->ic_wcl_scan_ssid_length != 0 || ic->ic_wcl_scan_target_count != 0 ||
-         ic->ic_des_esslen != 0);
+    scanSkipCompletion = (ic->ic_state == IEEE80211_S_SCAN && !ic->ic_wcl_scan_idle);
     ic->ic_wcl_scan_requested = true;
     ic->ic_wcl_scan_active = scan.type != 2;
     ic->ic_wcl_scan_ssid_length = scan.type == 2 ? 0 : scan.ssidLength;
@@ -977,6 +974,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                     scanSkipCompletion = false;
                 else {
                     scanCompleted = true;
+                    ic->ic_wcl_scan_requested = false;
                     scanSource->setTimeoutMS(0);
                 }
             }

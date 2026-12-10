@@ -39,8 +39,12 @@ struct Controller {
         assert(!strcmp(key,"MtkAwdlMcuLastTimeoutStep")); step = value;
     }
 };
+struct IOLock {};
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
 struct mwx_softc {
-    struct Wait { int mcu_done; mbuf_t mcu_m; uint32_t mcu_int; } sc_mcu_wait[16]{};
+    IOLock *sc_mcu_lock = nullptr;
+    struct Wait { int mcu_done; mbuf_t mcu_m; uint32_t mcu_int; uint32_t mcu_cmd; int mcu_error; uint8_t mcu_state; } sc_mcu_wait[16]{};
     unsigned sc_mcu_timeouts = 0, sc_awdl_mcu_timeouts = 0;
     uint16_t sc_offchan_late_mask = 0;
     uint64_t sc_offchan_late_until[16]{};
@@ -51,6 +55,7 @@ struct mwx_softc {
     bool sc_awdl_waiting_retry = false;
     bool sc_fw_loaded = true, sc_memh = true, sc_awdl_want_dev = true, sc_awdl_dev_active = true;
     bool sc_suspended = false, sc_detaching = false, sc_resetting = false, sc_hard_reset = false;
+    int sc_stopping = 0;
     bool sc_awdl_peer_quarantined = false, sc_awdl_peer_busy = false;
     unsigned sc_ns_state = 4, sc_flags = 0;
     uint8_t sc_awdl_mac[6]{};
@@ -71,13 +76,14 @@ struct mwx_softc {
     MwxAwdlPeer::HeLink sc_awdl_he{};
     pci_intr_handle_t sc_ih;
     MwxAwdlPeer::Slot sc_awdl_peer{};
-    MtkAwdl::RxReorder<mbuf_t> sc_awdl_reorder[MwxAwdlPeer::rxBaTids]{};
+    MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<mbuf_t>> sc_awdl_reorder[MwxAwdlPeer::rxBaTids]{};
     MwxAwdlPeer::ChannelWidth sc_awdl_width{CMD_CBW_80MHZ,155};
     uint8_t sc_awdl_peer_requested[6] = {2,1,2,3,4,5};
     uint8_t sc_awdl_peer_requested_channel = 157, sc_awdl_tx_channel = 157;
     MtkAwdl::AnnouncementCompletions sc_awdl_completions{};
     bool sc_awdl_peer_wtbl_prera_valid = false;
     uint32_t sc_awdl_peer_wtbl_prera[16]{};
+    bool sc_offchan_bgscan = false;
 };
 static constexpr unsigned IEEE80211_C_HE = 0x200000;
 static constexpr unsigned IEEE80211_S_RUN = 4;
@@ -101,8 +107,9 @@ static void tsleep_nsec(void *, int, const char *, uint64_t ns) {
     now += ns / 1000;
 }
 static void m_freem(mbuf_t) {}
-static void mbuf_freem(mbuf_t) {}
-static void mwx_awdl_rx_deliver(mwx_softc *, mbuf_t, uint8_t) {}
+static void mwx_awdl_rx_free_chain(mbuf_t) {}
+static void mwx_awdl_amsdu_drop_tid(mwx_softc *, uint8_t) {}
+static void mwx_awdl_rx_deliver(mwx_softc *, mbuf_t, uint8_t, uint64_t = 0) {}
 static void IOLog(const char *, ...) {}
 static void mwx_awdl_peer_unlock(mwx_softc *sc) { sc->sc_awdl_peer_busy = false; }
 static void mwx_awdl_peer_error(mwx_softc *, MwxAwdlPeer::Failure e) { assert(e.code == ETIMEDOUT); }
@@ -112,7 +119,7 @@ static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t, void *payload, size_t len, 
     *seq = mwx_mcu_next_seq(sc);
     const auto *p = static_cast<uint8_t *>(payload);
     requests.emplace_back(p, p+len);
-    sc->sc_mcu_wait[*seq] = {sent != failAt, nullptr, sent == rejectAt ? 0xc00000bbU : 0};
+    sc->sc_mcu_wait[*seq] = {sent != failAt, nullptr, sent == rejectAt ? 0xc00000bbU : 0, 0, 0, 1};
     return 0;
 }
 #define KASSERT(x) assert(x)
@@ -352,7 +359,22 @@ int main() {
         sc.sc_mcu_wait[1] = {};
         sleptMs = 0;
         assert(mwx_mcu_wait_resp_int(&sc,1,1,nullptr,false,500) == ETIMEDOUT && sleptMs == 500 && resets == 0);
+        assert(sc.sc_mcu_wait[1].mcu_state == 3 && sc.sc_mcu_wait[1].mcu_done == -1);
+        sc.sc_mcu_wait[1] = {};
         assert(mwx_mcu_wait_resp_int(&sc,1,1,nullptr,true) == ETIMEDOUT && resets == 1);
         resets = 0;
+        // Verify active sync/async/timed-out slots are never reused until retired.
+        mwx_softc seqSc{};
+        seqSc.sc_mcu_wait[2].mcu_state = 1;
+        seqSc.sc_mcu_wait[3].mcu_state = 2;
+        seqSc.sc_mcu_wait[4].mcu_state = 3;
+        unsigned seqMask = 0;
+        for (int k = 0; k < 30; ++k)
+            seqMask |= 1u << mwx_mcu_next_seq(&seqSc);
+        assert((seqMask & ((1u << 2) | (1u << 3) | (1u << 4))) == 0);
+        // Verify reset retirement propagates ECONNRESET cleanly and frees the slot.
+        seqSc.sc_mcu_wait[5] = {1, nullptr, 0, 0, ECONNRESET, 1};
+        assert(mwx_mcu_wait_resp_int(&seqSc, 1, 5, nullptr, false) == ECONNRESET);
+        assert(seqSc.sc_mcu_wait[5].mcu_state == 0 && seqSc.sc_mcu_wait[5].mcu_done == 0);
     }
 }

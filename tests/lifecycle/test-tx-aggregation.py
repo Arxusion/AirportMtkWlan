@@ -117,6 +117,7 @@ struct mwx_softc {
     uint8_t sc_txba_start = 0;
     uint8_t sc_txba_stop = 0;
     ieee80211com sc_ic;
+    int sc_stopping = 0;
     int sc_tx_amsdu = 1;
 };
 

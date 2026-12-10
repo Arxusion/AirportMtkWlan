@@ -126,7 +126,7 @@ struct mwx_softc {
     ChannelWidth sc_awdl_width;
     Slot sc_awdl_peer;
     MwxOffchannel::State sc_offchan;
-    MtkAwdl::RxReorder<mbuf_t> sc_awdl_reorder[rxBaTids];
+    MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<mbuf_t>> sc_awdl_reorder[rxBaTids];
     MtkAwdl::AnnouncementCompletions sc_awdl_completions;
     struct {
         MtkAwdl::BaRequest request;
@@ -190,7 +190,7 @@ int mwx_tx(mwx_softc *, mbuf_t p, ieee80211_node *node, bool doorbell, MwxAwdlTx
     return txError;
 }
 static unsigned rxBaFlushes;
-static void mwx_awdl_rx_deliver(struct mwx_softc *, mbuf_t, uint8_t) { ++rxBaFlushes; }
+static void mwx_awdl_rx_deliver(struct mwx_softc *, mbuf_t, uint8_t, uint64_t = 0) { ++rxBaFlushes; }
 static void mwx_awdl_peer_error(struct mwx_softc *, Failure) { assert(false); }
 
 // BA_ERROR_AND_RX
@@ -285,7 +285,7 @@ static void testBaRxDiagnostics()
     assert(sc.sc_awdl_reorder[0].head == 312 && sc.sc_awdl_reorder[1].head == 700);
     assert(counts.peerBaRxTidMask == ((1 << 0) | (1 << 1) | (1 << 5)));
 
-    sc.sc_awdl_reorder[1].receive(&packet, 702, 1500, [](mbuf_t) {}, [](mbuf_t) {});
+    sc.sc_awdl_reorder[1].receive({&packet, 157, 1500}, 702, 1500, [](const MtkAwdl::ReorderEntry<mbuf_t> &) {}, [](const MtkAwdl::ReorderEntry<mbuf_t> &) {});
     buildBaHeader(frame, sizeof(frame), nextMac, firstMac, baDelba);
     ItlAWDL::write16(frame + 26, (1 << 12) | delbaInitiator);
     assert(mwx_awdl_ba_rx(&sc, &packet, 157));
@@ -293,7 +293,7 @@ static void testBaRxDiagnostics()
     assert(rx.active && !rx1.active && !rx1.firmwareMayExist && rxBaFlushes == 1);
 
     // Deliver buffered frames before same-TID renegotiation resets WTBL.
-    sc.sc_awdl_reorder[0].receive(&packet, 315, 1000, [](mbuf_t) {}, [](mbuf_t) {});
+    sc.sc_awdl_reorder[0].receive({&packet, 157, 1000}, 315, 1000, [](const MtkAwdl::ReorderEntry<mbuf_t> &) {}, [](const MtkAwdl::ReorderEntry<mbuf_t> &) {});
     buildBaRequest(frame, nextMac, firstMac, 8, 320);
     assert(mwx_awdl_ba_rx(&sc, &packet, 157));
     mwx_awdl_rx_ba_service(&sc, firmware, 0);
@@ -1095,15 +1095,73 @@ static void testRxBaRecoveryAndSticky()
     // resetRecovery() restores budget (called on RACT).
     rx.resetRecovery();
     assert(rx.recoveryDelbas == 0 && rx.unackedBurstCount == 0);
-    // Active / pending / unsupported sessions never emit recovery DELBA.
+    // Active sessions ignore normal/BAR recovery DELBA, but allow forceDesync after consecutive DropOlds.
     rx.active = true;
     assert(!rx.shouldSendRecoveryDelba(t + 1000000ULL, true));
+    assert(rx.shouldSendRecoveryDelba(t + 1000000ULL, false, true));
+    assert(!rx.shouldSendRecoveryDelba(t + 1100000ULL, false, true)); // cooldown respected
     rx.active = false;
     rx.pending = true;
-    assert(!rx.shouldSendRecoveryDelba(t + 1000000ULL, true));
+    assert(!rx.shouldSendRecoveryDelba(t + 2000000ULL, true));
+    assert(!rx.shouldSendRecoveryDelba(t + 2000000ULL, false, true));
     rx.pending = false;
     rx.unsupported = true;
-    assert(!rx.shouldSendRecoveryDelba(t + 1000000ULL, true));
+    assert(!rx.shouldSendRecoveryDelba(t + 2000000ULL, true));
+    assert(!rx.shouldSendRecoveryDelba(t + 2000000ULL, false, true));
+
+    // RxReorder auto-resync:
+    // - Late A-MPDU retransmissions within baWindow behind head must NEVER resync/tear down BA.
+    // - Genuine zero-reset (ADDBA ssn=2 followed by 8 consecutive sn=0) resyncs and delivers.
+    // - Far desync (> baWindow behind head for 16 consecutive frames) resyncs and delivers.
+    {
+        MtkAwdl::RxReorder<int> r{};
+        r.head = 820;
+        r.window = 64;
+        std::vector<int> delivered, discarded;
+        auto del = [&](int p) { delivered.push_back(p); };
+        auto dis = [&](int p) { discarded.push_back(p); };
+        using O = MtkAwdl::RxReorder<int>::ReceiveOutcome;
+        for (int i = 0; i < 20; ++i)
+            assert(r.receive(100 + i, uint16_t(810 + (i % 8)), uint64_t(1000 + i * 100), del, dis) == O::DropOld);
+        assert(delivered.empty() && discarded.size() == 20 && r.head == 820);
+
+        r = {};
+        r.head = 2;
+        r.window = 64;
+        delivered.clear(); discarded.clear();
+        for (int i = 0; i < 7; ++i)
+            assert(r.receive(10 + i, 0, uint64_t(1000 + i * 1000), del, dis) == O::DropOld);
+        assert(delivered.empty() && discarded.size() == 7 && r.head == 2);
+        // Repeated old SN must never roll back head or deliver duplicate old packets;
+        // it discards and signals Desync so the caller can trigger DELBA renegotiation.
+        assert(r.receive(17, 0, 8000, del, dis) == O::Desync);
+        assert(delivered.empty() && discarded.size() == 8 && r.head == 2);
+        assert(r.receive(18, 2, 9000, del, dis) == O::InOrder);
+        assert((delivered == std::vector<int>{18}) && r.head == 3);
+
+        r = {};
+        r.head = 1000;
+        r.window = 64;
+        delivered.clear(); discarded.clear();
+        for (int i = 0; i < 15; ++i)
+            assert(r.receive(200 + i, 500, uint64_t(1000 + i * 100), del, dis) == O::DropOld);
+        assert(r.receive(215, 500, 3000, del, dis) == O::Desync);
+        assert(delivered.empty() && discarded.size() == 16 && r.head == 1000);
+
+        // ReorderEntry carries original (rxChannel, rxTimeUS) through buffered release & expire.
+        MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<int>> meta{};
+        meta.head = 10;
+        meta.window = 16;
+        std::vector<MtkAwdl::ReorderEntry<int>> metaDelivered;
+        auto metaDel = [&](const MtkAwdl::ReorderEntry<int> &e) { metaDelivered.push_back(e); };
+        auto metaDis = [&](const MtkAwdl::ReorderEntry<int> &) {};
+        assert(meta.receive({101, 149, 123456}, 11, 123456, metaDel, metaDis) ==
+               MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<int>>::ReceiveOutcome::Buffered);
+        assert(metaDelivered.empty());
+        assert(meta.expire(123456 + 200000, metaDel));
+        assert(metaDelivered.size() == 1 && metaDelivered[0].packet == 101 &&
+               metaDelivered[0].channel == 149 && metaDelivered[0].rxTimeUS == 123456);
+    }
 
     // Slot::hasRecentTraffic protects freshly established RX BA / pending BA from eviction.
     Slot slot = {};

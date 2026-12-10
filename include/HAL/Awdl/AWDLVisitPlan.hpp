@@ -3,16 +3,60 @@
 #include <stdint.h>
 #include <string.h>
 #include "AWDLSessionState.hpp"
+#include "AWDLPeerSchedule.hpp"
 
 namespace MtkAwdl {
 constexpr uint64_t visitPeriodUS = 65536;
 constexpr uint64_t visitLeadUS = 10000;
 constexpr uint64_t visitTxMarginUS = 15000;
 constexpr uint64_t peerTxHoldUS = 800000;
+// Away-channel sync holdover: an iPhone in Idle/Low Power on ch 149 is often heard
+// every 2.1-3.1 s across off-channel sweeps; crystal drift over 6 s is < 0.15 ms (< 1% AW).
+constexpr uint64_t awayScheduleFreshUS = 6000000;
+// Non-aliasing blind-search MIF cadence (21 ms = 1 AW + 4.616 ms): sweeps a full 16.384 ms
+// AW in 4 steps (~63 ms) so blind away discovery cannot phase-lock in a peer's doze gap.
+constexpr uint64_t awayBlindMifPeriodUS = 21000;
+constexpr uint64_t awayAwStartWindowUS = 6000;
+constexpr uint64_t awayRxReplyMinIntervalUS = 32000;
+constexpr uint64_t awayRxReplyPendingWindowUS = 10000;
 
-inline bool visitSocialChannel(uint32_t channel, bool twoGHz)
+struct AwayMifTimingDecision {
+    bool sendNow = true;
+    bool aligned = false;
+    bool rxReply = false;
+    uint64_t deferUS = 0;
+};
+
+inline AwayMifTimingDecision evaluateAwayMifTiming(const ItlAWDL::PeerSchedule *schedule,
+                                                   uint64_t nowUS,
+                                                   bool airDropBoost,
+                                                   bool rxReplyPending)
 {
-    return channel == 149 || channel == 44 || (twoGHz && channel == 6);
+    const bool usable = schedule && schedule->timingUsable(nowUS, true, awayScheduleFreshUS) &&
+        schedule->presentEntries() > 0;
+    const uint64_t fallbackDelay = airDropBoost ? awayBlindMifPeriodUS : 225280ULL;
+    auto nextAlignedDelay = [&]() -> uint64_t {
+        if (!usable) return fallbackDelay;
+        const uint64_t minStep = airDropBoost ? 26000ULL : 210000ULL;
+        const uint64_t ahead = schedule->usUntilPresentAw(nowUS + minStep, true, awayScheduleFreshUS);
+        return ahead ? (minStep + ahead) : fallbackDelay;
+    };
+    if (rxReplyPending)
+        return {true, usable, true, nextAlignedDelay()};
+    if (usable) {
+        if (!schedule->inPresentAwStart(nowUS, awayAwStartWindowUS, true, awayScheduleFreshUS)) {
+            const uint64_t delay = schedule->usUntilPresentAw(nowUS, true, awayScheduleFreshUS);
+            if (delay && delay <= visitPeriodUS * 4)
+                return {false, true, false, delay};
+        }
+        return {true, true, false, nextAlignedDelay()};
+    }
+    return {true, false, false, fallbackDelay};
+}
+
+inline bool visitSocialChannel(uint32_t channel, bool twoGHz, bool ch149Allowed = true)
+{
+    return (channel == 149 && ch149Allowed) || channel == 44 || (twoGHz && channel == 6);
 }
 
 constexpr uint64_t visitPeerFreshUS = sessionPeerFreshUS;
@@ -25,20 +69,15 @@ inline bool sequenceContainsChannel(const uint8_t (&channels)[16], uint8_t chann
 // Route unicast TX using the unified per-peer locality classifier:
 // SameChannel peers ALWAYS route to home; OffChannel peers route to their social channel.
 template <class Observations>
-uint8_t peerTxChannel(const Observations &peers, const uint8_t *dst, uint8_t home,
-                      uint8_t physical, bool twoGHz, uint64_t now, bool homeAllowed = true)
+uint8_t peerTxChannel(const Observations &peers, const uint8_t *dst,
+                      const MacRadioProfile &radio, uint8_t physical, uint64_t now)
 {
     if (dst[0] & 1) return 0;
-    MacRadioProfile radio{};
-    radio.homeChannel = home;
-    radio.homeAllowed = homeAllowed;
-    radio.offchanEnabled = true;
-    radio.allow2GVisits = twoGHz;
     const auto cls = classifyPeer(peers, dst, radio, now);
     if (cls.isSameChannel())
-        return home;
+        return radio.homeChannel;
     if (cls.isOffChannel()) {
-        if (physical && physical != home && visitSocialChannel(physical, twoGHz)) {
+        if (physical && physical != radio.homeChannel && radio.canVisitSocial(physical)) {
             for (const auto &peer : peers) {
                 if (!peer.frames || peer.channel != physical || memcmp(peer.address, dst, 6)) continue;
                 const auto heard = peer.lastFrameUS > peer.lastDataRxUS ? peer.lastFrameUS : peer.lastDataRxUS;
@@ -49,6 +88,18 @@ uint8_t peerTxChannel(const Observations &peers, const uint8_t *dst, uint8_t hom
         return cls.preferredChannel;
     }
     return 0;
+}
+
+template <class Observations>
+uint8_t peerTxChannel(const Observations &peers, const uint8_t *dst, uint8_t home,
+                      uint8_t physical, bool twoGHz, uint64_t now, bool homeAllowed = true)
+{
+    MacRadioProfile radio{};
+    radio.homeChannel = home;
+    radio.homeAllowed = homeAllowed;
+    radio.offchanEnabled = true;
+    radio.allow2GVisits = twoGHz;
+    return peerTxChannel(peers, dst, radio, physical, now);
 }
 
 struct VisitTraffic {
@@ -141,11 +192,11 @@ struct VisitIntent {
 };
 
 inline bool discoveryBoostActive(const uint8_t (&slots)[16], uint8_t infraChannel, bool twoGHz,
-                                 bool hasAirDropPtr, bool hasAirDrop) {
+                                 bool hasAirDropPtr, bool hasAirDrop, bool ch149Allowed = true) {
     if (hasAirDropPtr || hasAirDrop) return true;
     unsigned socialSlots = 0;
     for (uint8_t ch : slots)
-        if (ch != infraChannel && visitSocialChannel(ch, twoGHz))
+        if (ch != infraChannel && visitSocialChannel(ch, twoGHz, ch149Allowed))
             ++socialSlots;
     return socialSlots >= 4;
 }
@@ -243,15 +294,8 @@ bool peerReachableOnHome(const Observations &peers, const Observation &peer,
 }
 
 template <class Observations>
-VisitPeerWindow activeVisitPeer(const Observations &peers, uint8_t home, bool twoGHz,
-                               const VisitTraffic &ack, const VisitTraffic &held, uint64_t now,
-                               bool homeAllowed = true) {
-    MacRadioProfile radio{};
-    radio.homeChannel = home;
-    radio.homeAllowed = homeAllowed;
-    radio.offchanEnabled = true;
-    radio.allow2GVisits = twoGHz;
-
+VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile &radio,
+                                const VisitTraffic &ack, const VisitTraffic &held, uint64_t now) {
     VisitPeerWindow best{};
     uint64_t latest = 0;
     uint64_t bestScheduleUS = 0;
@@ -259,22 +303,23 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, uint8_t home, bool tw
     bool selectedActiveData = false;
     for (const auto &p : peers) {
         if (!p.frames || !p.channel || !p.lastScheduleUS ||
-            now < p.lastScheduleUS || now - p.lastScheduleUS >= visitPeerFreshUS)
+            now < p.lastScheduleUS || now - p.lastScheduleUS >= sessionPeerEvidenceUS)
             continue;
         const auto cls = classifyPeer(peers, p.address, radio, now);
         if (!cls.isOffChannel()) continue;
         const uint8_t target = cls.preferredChannel;
-        if (!target || target == home || !visitSocialChannel(target, twoGHz)) continue;
-        if (!cls.dominantSocial && p.channel != target) continue;
+        if (!target || !radio.canVisitSocial(target)) continue;
+        if (!cls.dominantSocial && p.channel != target && !sequenceContains(p.sync.channels, target))
+            continue;
 
         const bool pending = held.matches(p.address, target) && now >= held.timeUS &&
             now - held.timeUS < peerTxHoldUS;
-        uint64_t active = (p.channel == target || cls.dominantSocial) ? p.lastDataRxUS : 0;
-        if (cls.dominantSocial) {
-            for (const auto &other : peers) {
-                if (!other.frames || memcmp(other.address, p.address, 6)) continue;
-                if (other.lastDataRxUS > active) active = other.lastDataRxUS;
-            }
+        // Per-(peer, channel) data evidence: home-channel RX must never renew an away session.
+        uint64_t active = (p.channel == target) ? p.lastDataRxUS : 0;
+        for (const auto &other : peers) {
+            if (!other.frames || memcmp(other.address, p.address, 6)) continue;
+            if (other.channel == target && other.lastDataRxUS > active)
+                active = other.lastDataRxUS;
         }
         if (ack.matches(p.address, target) && ack.timeUS > active) active = ack.timeUS;
         uint64_t until = active ? active + visitPeerFreshUS : 0;
@@ -284,13 +329,13 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, uint8_t home, bool tw
             if (held.timeUS > active) active = held.timeUS;
         }
         // Only follow off-channel (including dominant-social 149/80x11) peers that
-        // actually have active data or pending TX with this Mac. A bystander Apple
-        // device in Data Mode with another peer must never hijack our radio.
+        // actually have active away data or pending TX with this Mac. Sustained active
+        // data takes priority over a single held TX frame to a different idle peer.
         if (now >= until) continue;
-        if (selectedHeld && !pending) continue;
-        if (selectedHeld == pending) {
-            if (selectedActiveData && !hasActiveData) continue;
-            if (selectedActiveData == hasActiveData &&
+        if (selectedActiveData && !hasActiveData) continue;
+        if (selectedActiveData == hasActiveData) {
+            if (selectedHeld && !pending) continue;
+            if (selectedHeld == pending &&
                 (active < latest || (active == latest && p.lastScheduleUS <= bestScheduleUS)))
                 continue;
         }
@@ -304,7 +349,7 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, uint8_t home, bool tw
         const uint64_t end = p.lastScheduleUS + uint64_t(p.sync.downCounterTU) * 1024;
         const unsigned next = (p.sync.awCounter / 4 + 1) & 15;
         const uint64_t cycle = uint64_t(period) * 16;
-        const auto scheduleEnd = p.lastScheduleUS + visitPeerFreshUS;
+        const auto scheduleEnd = p.lastScheduleUS + sessionPeerEvidenceUS;
         const uint8_t widthMhz = advertisedChannelWidth(p.sync.channels, p.sync.opClasses, target);
         best = {(end % cycle + cycle - uint64_t(next) * period) % cycle,
                 until < scheduleEnd ? until : scheduleEnd, period, mask, target, awayMask,
@@ -316,6 +361,18 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, uint8_t home, bool tw
         selectedActiveData = hasActiveData;
     }
     return best;
+}
+
+template <class Observations>
+VisitPeerWindow activeVisitPeer(const Observations &peers, uint8_t home, bool twoGHz,
+                               const VisitTraffic &ack, const VisitTraffic &held, uint64_t now,
+                               bool homeAllowed = true) {
+    MacRadioProfile radio{};
+    radio.homeChannel = home;
+    radio.homeAllowed = homeAllowed;
+    radio.offchanEnabled = true;
+    radio.allow2GVisits = twoGHz;
+    return activeVisitPeer(peers, radio, ack, held, now);
 }
 
 inline bool holdPeerTx(uint8_t wanted, uint8_t physical,

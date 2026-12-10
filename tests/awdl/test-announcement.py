@@ -367,26 +367,43 @@ int main()
         assert(homeTlv[9 + i * 2] == (is149 ? 149 : 157));
         assert(homeTlv[10 + i * 2] == 128);
     }
-    // Pure Single-Track Strategy B Tlv18Plan writes unavailable (0, 0) slots on home gaps identically on home & away.
+    // Same-width 5G SessionPlan writes 149/80 + 157/80 + 0/0 (on ch 6) identically on home & away;
+    // width-mismatched 157/40 keeps home gaps unavailable (0, 0).
     MtkAwdl::MacRadioProfile r157{};
     r157.homeChannel = 157; r157.homeWidthMhz = 80; r157.homeAllowed = true; r157.offchanEnabled = true;
-    const auto planB = MtkAwdl::buildSessionPlan(
+    const auto planShared = MtkAwdl::buildSessionPlan(
         r157, false, true, 149, true, 80, dataPeer.channels);
-    assert(planB.tlv18.valid);
-    MtkAwdl::AnnouncementTiming tB{};
-    tB.channelWidthMhz = 80;
-    tB.tlv18 = &planB.tlv18;
+    assert(planShared.tlv18.valid && planShared.allowHomeData);
+    MtkAwdl::AnnouncementTiming tShared{};
+    tShared.channelWidthMhz = 80;
+    tShared.tlv18 = &planShared.tlv18;
     assert(MtkAwdl::buildAnnouncement(ourAddress, 149, 9, 500000, mi, sizeof(mi),
-        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, tB));
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, tShared));
     memcpy(awayTlv, frame + slots, sizeof(awayTlv));
     assert(MtkAwdl::buildAnnouncement(ourAddress, 157, 10, 500000, mi, sizeof(mi),
-        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, tB));
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, tShared));
     memcpy(homeTlv, frame + slots, sizeof(homeTlv));
     assert(!memcmp(awayTlv, homeTlv, sizeof(awayTlv)));
     for (unsigned i = 0; i < 16; ++i) {
+        const uint8_t ch = dataPeer.channels[i];
+        const uint8_t wantCh = (ch == 149 || ch == 157) ? ch : 0;
+        assert(homeTlv[9 + i * 2] == wantCh);
+        assert(homeTlv[10 + i * 2] == (wantCh ? 128 : 0));
+    }
+    r157.homeWidthMhz = 40;
+    const auto planB = MtkAwdl::buildSessionPlan(
+        r157, false, true, 149, true, 80, dataPeer.channels);
+    assert(planB.tlv18.valid && !planB.allowHomeData);
+    MtkAwdl::AnnouncementTiming tB{};
+    tB.channelWidthMhz = 80;
+    tB.tlv18 = &planB.tlv18;
+    assert(MtkAwdl::buildAnnouncement(ourAddress, 149, 11, 500000, mi, sizeof(mi),
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, tB));
+    memcpy(awayTlv, frame + slots, sizeof(awayTlv));
+    for (unsigned i = 0; i < 16; ++i) {
         const bool is149 = dataPeer.channels[i] == 149;
-        assert(homeTlv[9 + i * 2] == (is149 ? 149 : 0));
-        assert(homeTlv[10 + i * 2] == (is149 ? 128 : 0));
+        assert(awayTlv[9 + i * 2] == (is149 ? 149 : 0));
+        assert(awayTlv[10 + i * 2] == (is149 ? 128 : 0));
     }
 }
 """

@@ -294,7 +294,7 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
     struct ieee80211_frame *wh;
     u_int16_t *orxseq, nrxseq, qos;
     u_int8_t dir, type, subtype, tid;
-    int hdrlen, hasqos;
+    int hdrlen, hasqos, from_bss;
     
     _KASSERT(ni != NULL);
     
@@ -420,8 +420,18 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
             goto err;
     }
     
+    /*
+     * In STA mode with hardware other-BSS filtering relaxed (e.g., AWDL
+     * off-channel listening or BGSCAN), frames from neighboring APs arrive
+     * with ni == ic_bss. Only frames actually transmitted by our associated
+     * BSS may update ni_rxseq, ni_rssi, ni_inact, or RSSI-based BGSCAN state.
+     */
+    from_bss = (ic->ic_opmode != IEEE80211_M_STA ||
+        ni != ic->ic_bss ||
+        IEEE80211_ADDR_EQ(wh->i_addr2, ni->ni_bssid));
+
     /* duplicate detection (see 9.2.9) */
-    if (ieee80211_has_seq(wh) &&
+    if (from_bss && ieee80211_has_seq(wh) &&
         ic->ic_state != IEEE80211_S_SCAN) {
         nrxseq = letoh16(*(u_int16_t *)wh->i_seq) >>
         IEEE80211_SEQ_SEQ_SHIFT;
@@ -443,7 +453,7 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
         }
         *orxseq = nrxseq;
     }
-    if (ic->ic_state > IEEE80211_S_SCAN) {
+    if (from_bss && ic->ic_state > IEEE80211_S_SCAN) {
         ni->ni_rssi = rxi->rxi_rssi;
         ni->ni_rstamp = rxi->rxi_tstamp;
         ni->ni_inact = 0;

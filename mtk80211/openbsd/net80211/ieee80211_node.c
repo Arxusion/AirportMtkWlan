@@ -1499,7 +1499,7 @@ ieee80211_end_scan(struct _ifnet *ifp)
              * do not sweep again on our own: a running sweep would make its
              * next request wait for it. beginWCLScan/startWCLJoin restart.
              */
-            if (!ic->ic_wcl_join_requested) {
+            if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested) {
                 ieee80211_reset_scan(ifp);
                 ic->ic_wcl_scan_idle = true;
                 return;

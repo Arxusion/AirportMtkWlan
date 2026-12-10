@@ -1473,12 +1473,20 @@ IOReturn AirportItlwm::setHardwareAddress(const void *addrP, UInt32 addrBytes)
 #ifdef AIRPORT_WCL
     if (ic->ic_if.if_flags & IFF_RUNNING) {
         ic->ic_wcl_mac_reconfig = true;
+        fHalService->disable(bsdInterface);
+        IOReturn ret = fHalService->enable(bsdInterface);
+        if (ret != kIOReturnSuccess) {
+            ic->ic_wcl_mac_reconfig = false;
+            fHalService->disable(bsdInterface);
+            return ret;
+        }
+    }
 #else
     if (fHalService->get80211Controller()->ic_state > IEEE80211_S_INIT) {
-#endif
         fHalService->disable(bsdInterface);
         fHalService->enable(bsdInterface);
     }
+#endif
     return kIOReturnSuccess;
 }
 
@@ -1911,10 +1919,13 @@ setPOWER(OSObject *object,
                 disableAdapter(bsdInterface);
             }
         } else {
+            IOReturn wakeStatus = kIOReturnSuccess;
             if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
-                hal->systemPower(false);
+                wakeStatus = hal->systemPower(false);
                 publishSystemPowerStats(hal);
             }
+            if (wakeStatus != kIOReturnSuccess)
+                return wakeStatus;
             changePowerStateToPriv(kPowerStateOn);
             if (!isRunning)
                 enableAdapter(bsdInterface);
@@ -2198,18 +2209,19 @@ void AirportItlwm::setPowerStateOn()
 {
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOn;
+    IOReturn wakeStatus = kIOReturnSuccess;
     if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
-        IOReturn status = hal->systemPower(false);
-        setProperty("MTKWakeResumeStatus", static_cast<uint64_t>(status), 32);
+        wakeStatus = hal->systemPower(false);
+        setProperty("MTKWakeResumeStatus", static_cast<uint64_t>(wakeStatus), 32);
         publishSystemPowerStats(hal);
     } else if (fHalService) {
         fHalService->resume();
     }
-    if (power_state && bsdInterface && fHalService &&
+    if (wakeStatus == kIOReturnSuccess && power_state && bsdInterface && fHalService &&
         !(fHalService->get80211Controller()->ic_ac.ac_if.if_flags & (IFF_UP | IFF_RUNNING))) {
         enableAdapter(bsdInterface);
     }
-    if (fNetIf && power_state) {
+    if (wakeStatus == kIOReturnSuccess && fNetIf && power_state) {
         fNetIf->postMessage(APPLE80211_M_POWER_CHANGED, NULL, 0, false);
     }
     if (pmPolicyMaker)
@@ -2337,19 +2349,19 @@ void AirportItlwm::observeAwdlAction(mbuf_t packet, uint32_t channel, int32_t rs
     IOLockUnlock(awdlRegistrationLock);
 }
 
-void mtkAwdlObserveData(IOEthernetController *owner, mbuf_t packet, uint32_t channel, bool batch)
+void mtkAwdlObserveData(IOEthernetController *owner, mbuf_t packet, uint32_t channel, bool batch, uint64_t rxTimeUS)
 {
     if (auto *controller = OSDynamicCast(AirportItlwm, owner))
-        controller->observeAwdlData(packet, channel, batch);
+        controller->observeAwdlData(packet, channel, batch, rxTimeUS);
 }
 
-void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel, bool batch)
+void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel, bool batch, uint64_t rxTimeUS)
 {
     if (!_fWorkloop || !_fWorkloop->inGate() || !awdlRegistrationLock ||
         !IOLockTryLock(awdlRegistrationLock))
         return;
     if (mtk_awdl_diagnostics_enabled() && fAwdlIf && !fAwdlIf->isInactive())
-        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel, batch);
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel, batch, rxTimeUS);
     IOLockUnlock(awdlRegistrationLock);
 }
 

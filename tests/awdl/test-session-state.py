@@ -32,13 +32,42 @@ static const uint8_t localMac[6] = {0x5e, 0xee, 0xfd, 0x5d, 0x87, 0x5f};
 int main() {
     constexpr uint64_t now = 50000000;
 
-    // 1. Mac on 5 GHz social channel (149 or 44) -> HomeOnly, zero off-channel visits.
+    // 1. Mac on primary 5 GHz social channel (149 when allowed; 44 only when 149 is disallowed) -> HomeOnly.
+    //    On ch 44 in regions where ch 149 is allowed (CN/US), peers still use ch 149 -> allow off-channel visits!
     {
         MacRadioProfile r{};
         r.homeChannel = 149; r.homeWidthMhz = 80; r.homeAllowed = true; r.offchanEnabled = true;
         assert(r.is5G() && r.homeIs5GSocial());
         const auto pol = evaluateSessionPolicy(r, false, true, 44, true);
         assert(pol.mode == SessionMode::HomeOnly && !pol.allowOffchanVisits && pol.activeChannel == 149);
+
+        MacRadioProfile r44Cn{};
+        r44Cn.homeChannel = 44; r44Cn.homeWidthMhz = 80; r44Cn.homeAllowed = true;
+        r44Cn.offchanEnabled = true; r44Cn.ch149Allowed = true; r44Cn.ch44Allowed = true;
+        assert(r44Cn.is5G() && !r44Cn.homeIs5GSocial());
+        const auto pol44Cn = evaluateSessionPolicy(r44Cn, false, true, 149, true, 80);
+        assert(pol44Cn.mode == SessionMode::OffChannelSession && pol44Cn.allowOffchanVisits && pol44Cn.activeChannel == 149);
+
+        MacRadioProfile r44Eu = r44Cn;
+        r44Eu.ch149Allowed = false;
+        assert(r44Eu.homeIs5GSocial());
+        const auto pol44Eu = evaluateSessionPolicy(r44Eu, false, true, 149, true, 80);
+        assert(pol44Eu.mode == SessionMode::HomeOnly && !pol44Eu.allowOffchanVisits && pol44Eu.activeChannel == 44);
+
+        // 2.4 GHz home (ch 6/20) + iPhone 17 advertising 149/80x7, 157/80x4, 6/20x5 ->
+        // must promote to OffChannel5G (149/80) instead of trapping transfer on slow 2.4 GHz ch 6!
+        MacRadioProfile r6{};
+        r6.homeChannel = 6; r6.homeWidthMhz = 20; r6.homeAllowed = true; r6.offchanEnabled = true;
+        Obs p6[1]{};
+        memcpy(p6[0].address, iphone, 6);
+        p6[0].channel = 6; p6[0].frames = 50;
+        p6[0].lastFrameUS = p6[0].lastScheduleUS = p6[0].lastDataRxUS = now;
+        for (int s : {0, 1, 2, 3, 9, 10, 11}) { p6[0].sync.channels[s] = 149; p6[0].sync.opClasses[s] = 128; }
+        for (int s : {4, 5, 12, 13}) { p6[0].sync.channels[s] = 157; p6[0].sync.opClasses[s] = 128; }
+        for (int s : {6, 7, 8, 14, 15}) { p6[0].sync.channels[s] = 6; p6[0].sync.opClasses[s] = 81; }
+        const auto cls6 = classifyPeer(p6, iphone, r6, now);
+        assert(cls6.locality == PeerLocality::OffChannel5G && cls6.preferredChannel == 149 &&
+               cls6.preferredWidthMhz == 80 && cls6.dominantSocial);
     }
 
     // 2. Mac on 5 GHz non-social (157) + same-channel iPhone heard FIRST on 149 with 157 in TLV 18.
@@ -238,7 +267,12 @@ int main() {
         assert(cls.locality == PeerLocality::OffChannel5G && cls.dominantSocial);
         assert(cls.preferredChannel == 149 && cls.preferredWidthMhz == 80);
         assert(peerTxChannel(peers, iphone, 157, 157, false, tData, true) == 149);
-        const auto win = activeVisitPeer(peers, 157, false, {}, {}, tData, true);
+        // Home-channel RX alone must not renew an off-channel session without away RX/ACK or held TX.
+        assert(!activeVisitPeer(peers, 157, false, {}, {}, tData, true).mask);
+        VisitTraffic held149{};
+        memcpy(held149.address, iphone, 6);
+        held149.channel = 149; held149.timeUS = tData;
+        const auto win = activeVisitPeer(peers, 157, false, {}, held149, tData, true);
         assert(win.channel == 149 && win.widthMhz == 80 && win.slotCount() == 11);
         const auto pol = evaluateSessionPolicy(r, false, true, win.channel, true, win.widthMhz);
         assert(pol.mode == SessionMode::OffChannelSession && pol.activeChannel == 149 && pol.activeWidthMhz == 80);
@@ -277,35 +311,74 @@ int main() {
         const auto cls = classifyPeer(peers, iphone, r2g, now);
         assert(cls.locality == PeerLocality::OffChannel5G && cls.dominantSocial);
         assert(cls.preferredChannel == 149 && cls.preferredWidthMhz == 80);
-        const auto win = activeVisitPeer(peers, 6, false, {}, {}, now, true);
+        // G2-1b / G2-9 regression: ch 6 home RX alone must NOT infinitely renew a ch 149 session.
+        assert(!activeVisitPeer(peers, 6, false, {}, {}, now, true).mask);
+        // Once outgoing TX is held for ch 149 (or real ch 149 RX/ACK arrives), promotion succeeds.
+        VisitTraffic held2g{};
+        memcpy(held2g.address, iphone, 6);
+        held2g.channel = 149; held2g.timeUS = now;
+        const auto win = activeVisitPeer(peers, 6, false, {}, held2g, now, true);
         assert(win.channel == 149 && win.widthMhz == 80 && win.slotCount() == 11);
+
+        // G2-9 / G2-5a regression: sustained active away data on peer A (149) must beat
+        // a single held TX frame to a different idle peer B (44).
+        Obs duo[2]{};
+        memcpy(duo[0].address, iphone, 6);
+        duo[0].channel = 149; duo[0].frames = 20;
+        duo[0].lastFrameUS = duo[0].lastScheduleUS = duo[0].lastDataRxUS = now - 50000;
+        duo[0].sync.awPeriodTU = 16; duo[0].sync.downCounterTU = 64;
+        for (int s : {0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13}) {
+            duo[0].sync.channels[s] = 149; duo[0].sync.opClasses[s] = 128;
+        }
+        memcpy(duo[1].address, ipad, 6);
+        duo[1].channel = 44; duo[1].frames = 5;
+        duo[1].lastFrameUS = duo[1].lastScheduleUS = now;
+        duo[1].sync.awPeriodTU = 16; duo[1].sync.downCounterTU = 64;
+        for (int s : {0, 1, 2, 8, 9, 10}) {
+            duo[1].sync.channels[s] = 44; duo[1].sync.opClasses[s] = 128;
+        }
+        VisitTraffic strayHeld44{};
+        memcpy(strayHeld44.address, ipad, 6);
+        strayHeld44.channel = 44; strayHeld44.timeUS = now;
+        const auto chosen = activeVisitPeer(duo, 6, false, {}, strayHeld44, now, true);
+        assert(chosen.channel == 149 && chosen.slotCount() == 11);
     }
 
-    // 11. Complete Pure Single-Track Strategy B SessionPlan + evaluateTxGate matrix across T1..T5.
+    // 11. Complete SessionPlan + evaluateTxGate matrix across T1..T5.
     {
         uint8_t peer149And157[16]{};
         for (int s : {0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13}) peer149And157[s] = 149;
         for (int s : {6, 7, 14, 15}) peer149And157[s] = 157;
         peer149And157[8] = 6;
 
-        // T2 (157/80) + OffChannelSession(149/80): ALWAYS allowHomeData=false, TLV 18 = 149/80 on 0..5,9..13 + 0/0 on gaps!
+        // T2 (157/80) + OffChannelSession(149/80) with same-router peer:
+        // Same-band matching 80 MHz width -> allowHomeData=true, TLV 18 = 149/80 + 157/80 + 0/0 on ch 6 slot!
         MacRadioProfile r157{};
         r157.homeChannel = 157; r157.homeWidthMhz = 80; r157.homeAllowed = true; r157.offchanEnabled = true;
-        const auto planB = buildSessionPlan(r157, false, true, 149, true, 80, peer149And157);
-        assert(planB.policy.mode == SessionMode::OffChannelSession);
-        assert(planB.dataChannel == 149 && planB.dataWidthMhz == 80 && !planB.allowHomeData);
-        assert(planB.tlv18.valid && planB.minHomeGapMs == 60 && planB.suppressHomeBusyBlock);
+        const auto planShared = buildSessionPlan(r157, false, true, 149, true, 80, peer149And157);
+        assert(planShared.policy.mode == SessionMode::OffChannelSession);
+        assert(planShared.dataChannel == 149 && planShared.dataWidthMhz == 80 && planShared.allowHomeData);
+        assert(planShared.tlv18.valid && planShared.minHomeGapMs == 60 && planShared.suppressHomeBusyBlock);
         for (unsigned i = 0; i < 16; ++i) {
-            const bool is149 = peer149And157[i] == 149;
-            assert(planB.tlv18.channels[i] == (is149 ? 149 : 0));
-            assert(planB.tlv18.widthsMhz[i] == (is149 ? 80 : 0));
+            const uint8_t ch = peer149And157[i];
+            const uint8_t wantCh = (ch == 149 || ch == 157) ? ch : 0;
+            assert(planShared.tlv18.channels[i] == wantCh);
+            assert(planShared.tlv18.widthsMhz[i] == (wantCh ? 80 : 0));
         }
-        // Strategy B TX gate on home=157: ALWAYS HoldForChannel(149) even if peerOnHomeNow=true OR holdWindowOpen=false!
-        const auto holdB = evaluateTxGate(planB, true, false, 157, 157, 149, true, true);
-        assert(holdB.action == TxGateAction::HoldForChannel && holdB.targetChannel == 149);
-        const auto holdBExpired = evaluateTxGate(planB, true, false, 157, 157, 149, false, false);
-        assert(holdBExpired.action == TxGateAction::HoldForChannel && holdBExpired.targetChannel == 149);
-        assert(evaluateTxGate(planB, true, true, 149, 157, 149, false, true).action == TxGateAction::SendNow);
+        // Shared home TX gate on 157: SendNow when peerOnHomeNow=true, HoldForChannel(149) when peerOnHomeNow=false.
+        assert(evaluateTxGate(planShared, true, false, 157, 157, 149, true, true).action == TxGateAction::SendNow);
+        const auto holdAway = evaluateTxGate(planShared, true, false, 157, 157, 149, false, true);
+        assert(holdAway.action == TxGateAction::HoldForChannel && holdAway.targetChannel == 149);
+        assert(evaluateTxGate(planShared, true, true, 149, 157, 149, false, true).action == TxGateAction::SendNow);
+
+        // T2 (157/40 width mismatch vs 149/80): strictly away-only (allowHomeData=false, gaps=0/0, always hold on home).
+        MacRadioProfile r157_40 = r157;
+        r157_40.homeWidthMhz = 40;
+        const auto planMismatch = buildSessionPlan(r157_40, false, true, 149, true, 80, peer149And157);
+        assert(!planMismatch.allowHomeData && planMismatch.tlv18.valid && planMismatch.tlv18.channels[6] == 0);
+        const auto holdMismatch = evaluateTxGate(planMismatch, true, false, 157, 157, 149, true, false);
+        assert(holdMismatch.action == TxGateAction::HoldForChannel && holdMismatch.targetChannel == 149);
+
         // HomeSession on 157/80: allowHomeData=true, visits=0, TX sends immediately on 157.
         const auto planHome = buildSessionPlan(r157, true, false, 0, false, 20, nullptr);
         assert(planHome.policy.mode == SessionMode::HomeSession && planHome.allowHomeData && !planHome.allowAwayVisits);
@@ -382,9 +455,165 @@ int main() {
         }
         bystander[0].sync.channels[8] = 6; bystander[0].sync.opClasses[8] = 81;
         assert(!activeVisitPeer(bystander, 157, false, {}, {}, now, true).mask);
-        // Once this Mac actually exchanges data with it (even on 157), it promotes immediately.
+        // Home-channel RX alone must not renew an away session; held TX or real away RX promotes immediately.
         bystander[0].lastDataRxUS = now;
-        assert(activeVisitPeer(bystander, 157, false, {}, {}, now, true).channel == 149);
+        assert(!activeVisitPeer(bystander, 157, false, {}, {}, now, true).mask);
+        VisitTraffic heldBystander{};
+        memcpy(heldBystander.address, iphone, 6);
+        heldBystander.channel = 149; heldBystander.timeUS = now;
+        assert(activeVisitPeer(bystander, 157, false, {}, heldBystander, now, true).channel == 149);
+
+        // 14. Secondary social ch 44 discrimination + live unicast Data-plane channel priority:
+        //     - Genuine same-AP peer on ch 44 (44/80x5, 149/80x4, 6/20x1) stays SameChannel (44/80).
+        //     - Unassociated / cellular Low-Power peer (44/80x1, 149/80x2, 6/20x1) classifies
+        //       immediately as OffChannel5G (149/80), stays idle without traffic, promotes to
+        //       OffChannelSession with allowHomeData=false & expanded 149/80 extension slots upon
+        //       data arrival, and holds through the 6s human-tap grace.
+        //     - Live unicast Data on ch 44 still wins SameChannel (44/80) via Tier 2.
+        MacRadioProfile r44{};
+        r44.homeChannel = 44; r44.homeWidthMhz = 80; r44.homeAllowed = true; r44.offchanEnabled = true;
+
+        // Genuine same-AP ch 44 peer (e.g. iPhone 17 on ly123_5G ch 44) stays SameChannel.
+        Obs sameAp44[1]{};
+        memcpy(sameAp44[0].address, ipad, 6);
+        sameAp44[0].channel = 44; sameAp44[0].frames = 30;
+        sameAp44[0].lastFrameUS = sameAp44[0].lastScheduleUS = now - 500000ULL;
+        sameAp44[0].sync.awPeriodTU = 16; sameAp44[0].sync.downCounterTU = 64;
+        for (int s : {0, 1, 4, 8, 12}) { sameAp44[0].sync.channels[s] = 44; sameAp44[0].sync.opClasses[s] = 128; }
+        for (int s : {2, 3, 10, 11}) { sameAp44[0].sync.channels[s] = 149; sameAp44[0].sync.opClasses[s] = 128; }
+        sameAp44[0].sync.channels[6] = 6; sameAp44[0].sync.opClasses[6] = 81;
+        assert(classifyPeer(sameAp44, ipad, r44, now).locality == PeerLocality::SameChannel);
+
+        Obs lp[2]{};
+        memcpy(lp[0].address, iphone, 6);
+        lp[0].channel = 44; lp[0].frames = 20;
+        lp[0].lastFrameUS = lp[0].lastScheduleUS = now - 2000000ULL; // 2s old idle slot-0 Action
+        lp[0].sync.awPeriodTU = 16; lp[0].sync.downCounterTU = 64;
+        lp[0].sync.channels[0] = 44; lp[0].sync.opClasses[0] = 128;
+        lp[0].sync.channels[2] = 149; lp[0].sync.opClasses[2] = 128;
+        lp[0].sync.channels[8] = 6; lp[0].sync.opClasses[8] = 81;
+        lp[0].sync.channels[10] = 149; lp[0].sync.opClasses[10] = 128;
+        memcpy(lp[1].address, iphone, 6);
+        lp[1].channel = 149; lp[1].frames = 20;
+        lp[1].lastFrameUS = lp[1].lastScheduleUS = now - 4000000ULL; // 4s old schedule on 149
+        lp[1].sync = lp[0].sync;
+        // Idle (no data): unassociated 44x1/149x2 peer classifies as OffChannel5G(149/80)
+        // immediately, while activeVisitPeer stays empty (zero traffic -> never hijacks radio).
+        const auto clsIdleLp = classifyPeer(lp, iphone, r44, now);
+        assert(clsIdleLp.locality == PeerLocality::OffChannel5G && clsIdleLp.preferredChannel == 149 &&
+               clsIdleLp.preferredWidthMhz == 80);
+        assert(!activeVisitPeer(lp, 44, false, {}, {}, now, true).mask);
+        // Peer knocks with TCP SYN / ClientHello on ch 149: activates OffChannelSession on 149/80
+        // with allowHomeData=false (only 1 home slot < 2) and 149/80 across extension slots!
+        lp[1].lastDataRxUS = now - 5000ULL;
+        const auto clsKnock = classifyPeer(lp, iphone, r44, now);
+        assert(clsKnock.locality == PeerLocality::OffChannel5G && clsKnock.preferredChannel == 149 &&
+               clsKnock.preferredWidthMhz == 80);
+        const auto winKnock = activeVisitPeer(lp, 44, false, {}, {}, now, true);
+        assert(winKnock.channel == 149 && winKnock.mask != 0);
+        const auto planLp = buildSessionPlan(r44, false, true, winKnock.channel, true,
+                                             winKnock.widthMhz, winKnock.channels);
+        assert(planLp.policy.mode == SessionMode::OffChannelSession && !planLp.allowHomeData);
+        assert(planLp.tlv18.valid && planLp.tlv18.channels[0] == 0 && planLp.tlv18.channels[8] == 0);
+        assert(planLp.tlv18.channels[1] == 149 && planLp.tlv18.widthsMhz[1] == 80 &&
+               planLp.tlv18.channels[2] == 149 && planLp.tlv18.channels[5] == 149);
+        // 6s away grace keeps OffChannelSession hot across 4.5s human tap latency after DISCOVER.
+        assert(activeVisitPeer(lp, 44, false, {}, {}, now + 4500000ULL, true).channel == 149);
+        // On secondary social ch 44, even if an active 149 peer temporarily advertises >= 2 ch 44
+        // slots (e.g. 149/80x11 + 44/80x4), keep OffChannelSession strictly away-only (allowHomeData=false).
+        uint8_t peer149And44[16]{};
+        for (int s : {0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13}) peer149And44[s] = 149;
+        for (int s : {6, 7, 14, 15}) peer149And44[s] = 44;
+        peer149And44[8] = 6;
+        const auto plan44AwayOnly = buildSessionPlan(r44, false, true, 149, true, 80, peer149And44);
+        assert(plan44AwayOnly.policy.mode == SessionMode::OffChannelSession && !plan44AwayOnly.allowHomeData);
+        // Physical-channel immediacy: while visiting 149 with peerOnAwayNow=true, never hold for 44.
+        const auto planDisc = buildSessionPlan(r44, false, false, 0, true, 20, nullptr);
+        assert(evaluateTxGate(planDisc, true, true, 149, 44, 44, false, true, true).action == TxGateAction::SendNow);
+        // A stray ch 44 frame while 149 data is fresh and peer still favors 149 (149x2 > 44x1)
+        // must NOT hijack OffChannel5G(149) back into SameChannel(44) / HomeSession blackout!
+        lp[0].lastDataRxUS = now;
+        const auto clsNoHijack = classifyPeer(lp, iphone, r44, now);
+        assert(clsNoHijack.locality == PeerLocality::OffChannel5G && clsNoHijack.preferredChannel == 149);
+        // Once peer genuinely uses ch 44 without active 149 data (pure ch 44 session), Tier 2 wins SameChannel(44).
+        lp[1].lastDataRxUS = 0;
+        const auto clsHome = classifyPeer(lp, iphone, r44, now);
+        assert(clsHome.locality == PeerLocality::SameChannel && clsHome.preferredChannel == 44);
+    }
+
+    // 15. Non-CN regulatory domains (ETSI DE/GB/EU and Japan JP: ch149Allowed=false, ch44 primary social).
+    {
+        // 15a. Associated on ch 36/80 in DE/JP: primary social is 44; stale ch 149 observation
+        //      is ignored and never leaks out of classifyPeer / peerTxChannel / activeVisitPeer.
+        MacRadioProfile r36Eu{};
+        r36Eu.homeChannel = 36; r36Eu.homeWidthMhz = 80; r36Eu.homeAllowed = true;
+        r36Eu.offchanEnabled = true; r36Eu.ch149Allowed = false; r36Eu.ch44Allowed = true;
+        assert(r36Eu.preferredSocial5G() == 44 && !r36Eu.homeIs5GSocial());
+        assert(!r36Eu.canVisitSocial(149) && r36Eu.canVisitSocial(44));
+
+        Obs stale149[2]{};
+        memcpy(stale149[0].address, iphone, 6);
+        stale149[0].channel = 149; stale149[0].frames = 5;
+        stale149[0].lastFrameUS = stale149[0].lastScheduleUS = stale149[0].lastDataRxUS = now;
+        stale149[0].sync.awPeriodTU = 16; stale149[0].sync.downCounterTU = 64;
+        for (int s = 0; s < 16; ++s) { stale149[0].sync.channels[s] = 149; stale149[0].sync.opClasses[s] = 128; }
+        assert(classifyPeer(stale149, iphone, r36Eu, now).locality == PeerLocality::Unknown);
+        assert(peerTxChannel(stale149, iphone, r36Eu, 36, now) == 0);
+        assert(!activeVisitPeer(stale149, r36Eu, {}, {}, now).mask);
+
+        // Once the peer is heard on ch 44/80, classifyPeer / peerTxChannel / activeVisitPeer all target 44/80.
+        memcpy(stale149[1].address, iphone, 6);
+        stale149[1].channel = 44; stale149[1].frames = 4;
+        stale149[1].lastFrameUS = stale149[1].lastScheduleUS = stale149[1].lastDataRxUS = now;
+        stale149[1].sync.awPeriodTU = 16; stale149[1].sync.downCounterTU = 64;
+        for (int s : {0, 1, 2, 3, 8, 9, 10, 11}) { stale149[1].sync.channels[s] = 44; stale149[1].sync.opClasses[s] = 128; }
+        const auto clsEu = classifyPeer(stale149, iphone, r36Eu, now);
+        assert(clsEu.locality == PeerLocality::OffChannel5G && clsEu.preferredChannel == 44 &&
+               clsEu.preferredWidthMhz == 80);
+        assert(peerTxChannel(stale149, iphone, r36Eu, 36, now) == 44);
+        const auto winEu = activeVisitPeer(stale149, r36Eu, {}, {}, now);
+        assert(winEu.channel == 44 && winEu.widthMhz == 80 && winEu.mask != 0);
+        const auto planEu = buildSessionPlan(r36Eu, false, true, winEu.channel, true,
+                                             winEu.widthMhz, winEu.channels);
+        assert(planEu.policy.mode == SessionMode::OffChannelSession && planEu.dataChannel == 44 &&
+               planEu.dataWidthMhz == 80);
+
+        // 15b. Associated on ch 52/80 (DFS) in DE/JP: homeAllowed=false -> Discovery defaults to ch 44.
+        MacRadioProfile r52Eu = r36Eu;
+        r52Eu.homeChannel = 52; r52Eu.homeAllowed = false;
+        const auto discDfsEu = buildSessionPlan(r52Eu, false, false, 0, false);
+        assert(discDfsEu.policy.mode == SessionMode::Discovery && discDfsEu.policy.activeChannel == 44 &&
+               !discDfsEu.allowHomeData);
+
+        // 15c. Associated on 2.4 GHz ch 6/20 in DE/JP: peer advertising 44/80x7, 36/80x4, 6/20x5
+        //      auto-promotes to OffChannel5G(44/80).
+        MacRadioProfile r6Eu = r36Eu;
+        r6Eu.homeChannel = 6; r6Eu.homeWidthMhz = 20; r6Eu.homeAllowed = true;
+        Obs p6Eu[1]{};
+        memcpy(p6Eu[0].address, ipad, 6);
+        p6Eu[0].channel = 6; p6Eu[0].frames = 30;
+        p6Eu[0].lastFrameUS = p6Eu[0].lastScheduleUS = p6Eu[0].lastDataRxUS = now;
+        p6Eu[0].sync.awPeriodTU = 16; p6Eu[0].sync.downCounterTU = 64;
+        for (int s : {0, 1, 2, 3, 9, 10, 11}) { p6Eu[0].sync.channels[s] = 44; p6Eu[0].sync.opClasses[s] = 128; }
+        for (int s : {4, 5, 12, 13}) { p6Eu[0].sync.channels[s] = 36; p6Eu[0].sync.opClasses[s] = 128; }
+        for (int s : {6, 7, 8, 14, 15}) { p6Eu[0].sync.channels[s] = 6; p6Eu[0].sync.opClasses[s] = 81; }
+        const auto cls6Eu = classifyPeer(p6Eu, ipad, r6Eu, now);
+        assert(cls6Eu.locality == PeerLocality::OffChannel5G && cls6Eu.preferredChannel == 44 &&
+               cls6Eu.preferredWidthMhz == 80 && cls6Eu.dominantSocial);
+        assert(peerTxChannel(p6Eu, ipad, r6Eu, 6, now) == 44);
+        assert(!activeVisitPeer(p6Eu, r6Eu, {}, {}, now).mask);
+        VisitTraffic held44Eu{};
+        memcpy(held44Eu.address, ipad, 6);
+        held44Eu.channel = 44; held44Eu.timeUS = now;
+        assert(activeVisitPeer(p6Eu, r6Eu, {}, held44Eu, now).channel == 44);
+
+        // 15d. discoveryBoostActive ignores disallowed ch 149 slots in DE/JP, boosts on ch 44 slots.
+        uint8_t only149[16]{};
+        uint8_t only44[16]{};
+        for (int i = 0; i < 6; ++i) { only149[i] = 149; only44[i] = 44; }
+        assert(discoveryBoostActive(only149, 36, false, false, false, true));
+        assert(!discoveryBoostActive(only149, 36, false, false, false, false));
+        assert(discoveryBoostActive(only44, 36, false, false, false, false));
     }
 }
 """

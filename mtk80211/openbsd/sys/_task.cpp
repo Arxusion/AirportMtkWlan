@@ -30,6 +30,7 @@
 
 #include <sys/_task.h>
 #include <IOKit/IOLib.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 
 /* The HAL owns each queue. Quiesce before destroying callback arguments.
@@ -41,6 +42,9 @@ struct taskq {
     struct task_list work;
     bool stopping;
     int inflight;   /* invocations scheduled and not yet returned, under lock (replaces thread_call_cancel_wait) */
+    thread_t running_thread; /* worker thread currently inside work.t_func(), or NULL */
+    void (*idle_hook)(void *);
+    void *idle_arg;
 };
 static struct taskq system_queue;
 struct taskq *const systq = &system_queue;
@@ -59,8 +63,16 @@ static void taskq_run(thread_call_param_t arg, thread_call_param_t)
         TAILQ_REMOVE(&q->work, item, t_entry);
         item->t_flags &= ~TASK_ONQUEUE;
         struct task work = *item;
+        q->running_thread = current_thread();
         IORecursiveLockUnlock(q->lock);
         work.t_func(work.t_arg);
+        IORecursiveLockLock(q->lock);
+        q->running_thread = NULL;
+        void (*hook)(void *) = q->idle_hook;
+        void *hook_arg = q->idle_arg;
+        IORecursiveLockUnlock(q->lock);
+        if (hook)
+            hook(hook_arg);
     }
 }
 
@@ -71,6 +83,9 @@ static bool taskq_setup(struct taskq *q)
     TAILQ_INIT(&q->work);
     q->stopping = false;
     q->inflight = 0;
+    q->running_thread = NULL;
+    q->idle_hook = NULL;
+    q->idle_arg = NULL;
     q->call = thread_call_allocate_with_options(taskq_run, q,
         THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!q->call) {
@@ -108,24 +123,56 @@ void taskq_quiesce(struct taskq *q)
         TAILQ_REMOVE(&q->work, item, t_entry);
         item->t_flags &= ~TASK_ONQUEUE;
     }
+    const bool onSelf = (q->running_thread == current_thread());
     IORecursiveLockUnlock(q->lock);
+    if (onSelf) return;
     /* task_add and resubmission are now rejected under the same lock. */
     /* thread_call_cancel_wait is private KPI (kmutil refuses to link it). thread_call_cancel returns TRUE when it
        removed a scheduled invocation (also a running ONCE call's reschedule); then wait until every invocation that
-       did start has returned (each one sees `stopping` and takes no work). Bounded like the ring log's stop. */
+       did start has returned (each one sees `stopping` and takes no work). Never return while inflight > 0, or
+       taskq_destroy / detach would free q->lock and softc underneath a running callback. */
     if (thread_call_cancel(q->call)) {
         IORecursiveLockLock(q->lock);
         q->inflight--;
         IORecursiveLockUnlock(q->lock);
     }
-    for (int i = 0; i < 5000; i++) {
+    unsigned waitedMs = 0;
+    for (;;) {
         IORecursiveLockLock(q->lock);
         int n = q->inflight;
         IORecursiveLockUnlock(q->lock);
         if (n <= 0) return;
         IOSleep(1);
+        if (++waitedMs % 5000 == 0)
+            IOLog("SimpleMtkWlan: taskq_quiesce: callback still running after %u s\n", waitedMs / 1000);
     }
-    IOLog("SimpleMtkWlan: taskq_quiesce: callback still running after 5 s\n");
+}
+
+bool taskq_on_thread(struct taskq *q)
+{
+    if (!q || !q->lock) return false;
+    IORecursiveLockLock(q->lock);
+    bool on = (q->running_thread == current_thread());
+    IORecursiveLockUnlock(q->lock);
+    return on;
+}
+
+bool taskq_is_running(struct taskq *q)
+{
+    if (!q || !q->lock) return false;
+    IORecursiveLockLock(q->lock);
+    bool busy = (q->running_thread != NULL);
+    IORecursiveLockUnlock(q->lock);
+    return busy;
+}
+
+void taskq_set_idle_hook(struct taskq *q, void (*fn)(void *), void *arg)
+{
+    if (!q || !q->lock) return;
+    IORecursiveLockLock(q->lock);
+    q->idle_hook = fn;
+    q->idle_arg = arg;
+    IORecursiveLockUnlock(q->lock);
 }
 
 void taskq_destroy(struct taskq *q)

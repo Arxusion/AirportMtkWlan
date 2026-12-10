@@ -80,6 +80,7 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     struct {
         MtkAwdl::VisitTraffic awayAck;
         bool offchan = true, offchan2g = false, peerWcidActive = false;
+        bool ch149Allowed = true, ch44Allowed = true, ch6Allowed = true;
         uint8_t radioBw = 80, peerChannel = 0;
         uint8_t peerMac[6]{};
         uint64_t peerLastDataAckUS = 0;
@@ -102,9 +103,13 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
         r.homeAllowed = infraAllowed;
         r.offchanEnabled = lastCompletions.offchan;
         r.allow2GVisits = lastCompletions.offchan2g;
+        r.ch149Allowed = lastCompletions.ch149Allowed;
+        r.ch44Allowed = lastCompletions.ch44Allowed;
+        r.ch6Allowed = lastCompletions.ch6Allowed;
         return r;
     }
     void updateSessionState(const MtkAwdl::MacRadioProfile &, const MtkAwdl::SessionPlan &, uint64_t) {}
+    void noteHomePreempt(uint8_t, const uint8_t *, uint64_t, uint8_t, uint64_t) {}
     const uint8_t *queuedUnicastPeer() const { return nullptr; }
     bool windowStopping = false, visiting = false;
     IOService *endProvider = nullptr;

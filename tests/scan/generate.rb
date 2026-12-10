@@ -34,7 +34,7 @@ puts structs
 print <<'CPP'
 struct ieee80211_channel {unsigned ic_flags,ic_freq;};
 struct ieee80211com {ieee80211_channel ic_channels[256];};
-struct mwx_softc {ieee80211com sc_ic;unsigned sc_flags;uint8_t sc_scan_seq_num;uint32_t sc_rx_pkt_normal,sc_rx_pkt_normal_mcu,sc_scan_start_rx;};
+struct mwx_softc {ieee80211com sc_ic;unsigned sc_flags;uint8_t sc_scan_seq_num;uint32_t sc_scan_gen,sc_scan_done_gen;uint32_t sc_rx_pkt_normal,sc_rx_pkt_normal_mcu,sc_scan_start_rx;};
 struct mbuf {unsigned char bytes[sizeof(mt76_connac_hw_scan_req)];};
 #define mtod(m,T) reinterpret_cast<T>((m)->bytes)
 #define IEEE80211_IS_CHAN_2GHZ(c) ((c)->ic_freq<100)
@@ -65,8 +65,8 @@ int main(){
   check(captured.seq_num==0,"sequence wrap");
   check(captured.channels_num==std::min(n,32u),"primary channel count");
   check(captured.ext_channels_num==(n>32?std::min(n,64u)-32:0),"extra channel count");
-  check(captured.timeout_value==std::min(n,64u)*120,"timeout");
-  check(captured.channel_dwell_time==120 && captured.channel_min_dwell_time==120,"dwell");
+  check(captured.timeout_value==0,"timeout");
+  check(captured.channel_dwell_time==0 && captured.channel_min_dwell_time==0,"dwell");
   check(captured.channel_type==(n?4:0),"channel type");
   check(captured.ssid_type==1 && captured.ssid_type_ext==0 && captured.ssids_num==0,"SSID mode");
   check(captured.version==1 && captured.scan_type==0 && captured.probe_req_num==0,"scan mode");

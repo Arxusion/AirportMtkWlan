@@ -164,14 +164,16 @@ int main()
     visit.sc_awdl_peer.channel = 149;
     visit.sc_awdl_peer.width = {CMD_CBW_20MHZ, 149};
     assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1, 8), {CMD_CBW_20MHZ, 149}));
-    // Dual-channel 20 MHz peer installed on 149 remains usable on 5 GHz home 157 when offchan is enabled.
+    // Dual-channel 20 MHz peer installed on 149 remains usable on 5 GHz home 157 when offchan is enabled,
+    // and uses active home RA / HE rate without falling back to cross-channel fixed-rate legacy clamp.
     visit.sc_offchan.enabled = true;
     visit.sc_offchan.phase = Phase::Home;
-    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1, 8), {CMD_CBW_20MHZ, 149}));
+    constexpr uint32_t expected_he_2ss_mcs11 = (1u << 10) | (8u << 6) | 11;
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_he_2ss_mcs11, {CMD_CBW_20MHZ, 149}));
     // Wide 80 MHz peer installed on 149 remains usable on 5 GHz 80 MHz home 157 without WCID teardown.
     visit.sc_awdl_width = {CMD_CBW_80MHZ, 155};
     visit.sc_awdl_peer.width = {CMD_CBW_80MHZ, 155};
-    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1, 9), {CMD_CBW_80MHZ, 155}));
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_he_2ss_mcs11, {CMD_CBW_80MHZ, 155}));
     visit.sc_awdl_width = {};
     visit.sc_offchan.enabled = false;
     visit.sc_offchan.phase = Phase::Away;
