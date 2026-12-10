@@ -13,15 +13,19 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ## Which Download Should You Pick?
 
-`v2.4.0` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
+`v2.4.3` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
 
-| Track | Release Asset (`v2.4.0`) | What's Included | Best For |
+| Track | Release Asset (`v2.4.3`) | What's Included | Best For |
 |---|---|---|---|
-| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.0.zip`** | `AirportMtkWlan.kext` (Tahoe / Sequoia with `awdl0`), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay |
-| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.0.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
+| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.3.zip`** | `AirportMtkWlan.kext` (Tahoe with `awdl0` / Sequoia Wi-Fi 6), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay (macOS 26 Tahoe) |
+| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.3.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> Before booting `AirportMtkWlan.kext`, **completely remove `SimpleMtkWlan.kext`** (and legacy `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`) from `EFI/OC/Kexts/`, disable or remove it in `EFI/OC/config.plist`, and remove any copy from `/Library/Extensions/` (then run `sudo kmutil clear-staging` if `/Library/Extensions/` had it). Running or leaving both kexts active breaks Wi-Fi attach and kext loading.
 
 > [!TIP]
-> **Verified AirDrop & AWDL status (`v2.4.0`)**:
+> **Verified AirDrop & AWDL status (`v2.4.3`)**:
 > - **MT7922 / RZ616 (`14c3:7922`, `14c3:0616`)**: HE80 + HW TX A-MSDU enabled by default — **693 Mbps TX / 579 Mbps RX** peak in iOS 27 testing (`PR #44`), **500 MB `Mac ↔ iPhone` AirDrop transfers in under 1 minute both ways** with working sleep/wake (`#43`).
 > - **MT7921 / RZ608 (`14c3:7961`, `14c3:0608`)**: Automatically defaults AWDL to VHT80 2SS (`amtk_awdl_he=0`, `amtk_awdl_amsdu=0`) with zero boot-args needed (`#39`) — bidirectional AirDrop verified (`Mac ↔ iPhone` and `Mac ↔ iPad`).
 > - *Single-channel note*: `awdl0` operates on the active Wi-Fi channel (or ch 6 standalone when disassociated); both devices work best on the same Wi-Fi channel/network.
@@ -55,7 +59,7 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ### Option A — Graphical OpenCore Installer (Recommended)
 
-Download either **`AirportMtkWlan-Installer-v2.4.0.zip`** (Full Suite: Wi-Fi + Bluetooth + AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.0.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
+Download either **`AirportMtkWlan-Installer-v2.4.3.zip`** (Full Suite: Wi-Fi + Bluetooth + Tahoe AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.3.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
 
 1. Launch **`AirportMtkWlan Installer.app`**.
 2. Pick your EFI partition (or click **Mount System EFI** / **Browse...** to point at `EFI/OC`).
@@ -65,7 +69,7 @@ Download either **`AirportMtkWlan-Installer-v2.4.0.zip`** (Full Suite: Wi-Fi + B
 ### Option B — Manual OpenCore Setup
 
 1. Grab the matching zip for your macOS version from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases) and copy the `.kext` bundles into `EFI/OC/Kexts/`.
-   * If installing **Full Suite (`AirportMtkBt`)**, make sure **`Lilu.kext`** loads *before* `AirportMtkBtPatcher.kext`, **disable/remove `BlueToolFixup.kext`**, and add **`bt_pcie_srs=1 bt-transport-override=0`** to OpenCore NVRAM `boot-args`.
+   * If installing **Full Suite (`AirportMtkBt`)**, make sure **`Lilu.kext`** loads *before* `AirportMtkBtPatcher.kext`, **disable/remove `BlueToolFixup.kext` and any existing `MtkWirelessBT.kext` / third-party BT patcher**, and add **`bt_pcie_srs=1 bt-transport-override=0`** to OpenCore NVRAM `boot-args`.
 2. Add the matching `Kernel -> Add` entry to `config.plist`:
 
 <details>
@@ -125,8 +129,8 @@ Download either **`AirportMtkWlan-Installer-v2.4.0.zip`** (Full Suite: Wi-Fi + B
 > [!IMPORTANT]
 > 1. **`Kernel -> Quirks -> DisableIoMapper = true`** is required — the card uses direct physical DMA rings without AppleVTD remapping.
 > 2. **Match your macOS build**: Injecting the Sequoia kext on Tahoe (or vice versa) breaks `IO80211SkywalkInterface` vtables.
-> 3. **Keep `/Library/Extensions` & `AuxKC` clean**: Never install Wi-Fi kexts into `/Library/Extensions` alongside OpenCore injection (and remove old `mtkwm` / conflicting copies).
-> 4. **Never load `AirportMtkWlan.kext` and `SimpleMtkWlan.kext` together**, and disable any SSDT that hides `14C3` Wi-Fi devices (e.g. `SSDT-Disable_Network_*.aml`).
+> 3. **Keep `/Library/Extensions` & `AuxKC` clean**: Never install Wi-Fi kexts into `/Library/Extensions` alongside OpenCore injection (and remove old `SimpleMtkWlan.kext` / `mtkwm` / conflicting copies).
+> 4. **Remove `SimpleMtkWlan.kext` completely**: `AirportMtkWlan.kext` does **not** work alongside `SimpleMtkWlan.kext` — remove `SimpleMtkWlan.kext` from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/`, and disable any SSDT that hides `14C3` Wi-Fi devices (e.g. `SSDT-Disable_Network_*.aml`).
 > 5. **AMD Ryzen Laptops**: Disable PCIe ASPM in BIOS/DeviceProperties for the Wi-Fi root port if wake drops the card, and do not add `-wegnoigpu` on APUs using NootedRed.
 
 ---
@@ -210,7 +214,7 @@ Standing on the shoulders of open-source work preserved in this repository:
 * **[zxystd (钟先耀)](https://github.com/OpenIntelWireless/itlwm)** — Upstream `net80211` / `AirportItlwm`.
 * **[pengubow](https://github.com/pengubow/SimpleMtkWlan)** & **[flxxxxddd](https://github.com/flxxxxddd/SimpleMtkWlan)** — Upstream MediaTek WCL adaptations.
 * **[yusufcanyavic](https://github.com/yusufcanyavic/YYavicWiFi)** — 256-entry RX BlockAck reorder window, HE STA TLVs, and RX A-MSDU reassembly (`GPL-3.0-or-later`).
-* **Community contributors** — `Giraffe12311` (RX WTBL BA, raw cacheable RX ring, TX A-MPDU & A-MSDU validation), `yuanshuai2017` (HE80 AWDL, HW TX A-MSDU, BT `STATUS 712` fix), `XiaoweiTSN`, `SevenStar77777`, `netsflex`, `yunssahn`, and `prisolyc`.
+* **Community contributors** — `Giraffe12311` (RX WTBL BA, raw cacheable RX ring, TX A-MPDU & A-MSDU validation), `yuanshuai2017` (HE80 AWDL, HW TX A-MSDU, BT `STATUS 712` fix), `kagaminehaku` (cold-boot ROM patch semaphore contention & `PATCH_IS_DL` attach recovery), `XiaoweiTSN`, `SevenStar77777`, `netsflex`, `yunssahn`, and `prisolyc`.
 * **OpenBSD & Linux `mt76`** (`mwx(4)`) and **[Acidanthera](https://github.com/acidanthera)** (`MacKernelSDK`, `OpenCore`).
 
 See [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md) for full details.

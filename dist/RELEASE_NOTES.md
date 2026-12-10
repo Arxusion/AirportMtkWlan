@@ -1,3 +1,53 @@
+## AirportMtkWlan v2.4.3 (Fix Cold-Boot Wi-Fi + Bluetooth Firmware Semaphore Race & `cmd=0x10` Timeout)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.3`** resolves the cold-boot Wi-Fi initialization failure seen on MediaTek **MT7921 / MT7922** combo cards when running the Full Suite (`AirportMtkWlan` + `AirportMtkBtFw` + `AirportMtkBtPatcher`) on both macOS Tahoe (`#46`) and macOS Sequoia (`#47`, `PR #48`), where `mwx0` logged `command 10 timeout (seq=1)` / `preinit hardware init failed error=35` / `Skywalk interface init fail` and left Wi-Fi unable to turn on while Bluetooth worked.
+
+### What's Fixed Since v2.4.2
+1. **Cold-Boot Patch Semaphore Contention & `PATCH_IS_DL` Recovery (`SimpleMtkWlan/hal_mwx/MtkMwx.cpp`, PR #48 by `@kagaminehaku`, Issues #46, #47)**:
+   - **`mwx_load_firmware()` EAGAIN Retry**: Retries `mwx_mcu_patch_sem_ctrl(sc, 1)` up to 10 times (200 ms interval, aborting immediately on `sc->sc_detaching`) when `AirportMtkBtFw` currently holds the shared chip ROM patch semaphore (`PATCH_NOT_DL_SEM_FAIL` / `EAGAIN`).
+   - **`PATCH_IS_DL` (`-1`) Handling**: When `AirportMtkBtFw` has already downloaded the shared ROM patch, `mwx_load_firmware()` now skips ROM patch upload and jumps cleanly to WM firmware upload (`load_wm:`) without releasing an unheld semaphore.
+   - **Non-Resetting Semaphore Wait & `mwx_preinit()` Recovery Retry**: `mwx_mcu_patch_sem_ctrl()` now passes `resetOnTimeout = false` to `mwx_mcu_wait_resp_int()` so transient semaphore contention never triggers an asynchronous `mwx_reset()` mid-attach, and `mwx_preinit()` retries `mwx_init_hardware(sc)` up to 3 attempts (250 ms interval) when a recovery DMA/WFSYS reset returns `EAGAIN`.
+2. **Regression Test Coverage (`tests/lifecycle/test-firmware-semaphore.py`)**:
+   - Host ASan/UBSan test verifying contention retries, `PATCH_IS_DL` skip-to-WM path without semaphore release or buffer leaks, 10-attempt exhaustion, non-resetting `ETIMEDOUT`, and immediate `sc_detaching` abort.
+
+---
+
+## AirportMtkWlan v2.4.2 (Hotfix: Fix Sequoia `wifip2pd` / `IOSkywalkNetworkInterface::getBSDInterface()` Kernel Panic)
+
+### Overview
+**`v2.4.2`** resolves the macOS 15.x Sequoia Full Suite kernel panic reported in `#45` (`Kernel-2026-12-03-104123.panic`: `CR2: 0x8`, `IOSkywalkNetworkInterface::getBSDInterface()` ~20 seconds after boot when `wifip2pd` initializes `awdl0`).
+
+### What's Fixed Since v2.4.1
+1. **Sequoia `WCL` Full-Suite AWDL Panic Guard (`AirportItlwmV2.cpp`, `AirportItlwmSkywalkInterface.cpp`, Issue #45)**:
+   - Native `MtkAWDLInterface` (`IO80211AWDLProtocol`) is supported only on macOS 26 Tahoe (`__IO80211_TARGET == __MAC_26_0`).
+   - Previously, Sequoia Full Suite builds (`AIRPORT_WCL=1`, `__IO80211_TARGET == __MAC_15_2`, `AWDL=1`) still advertised AWDL capabilities in `getCARD_CAPABILITIES` (`#elif !defined(MTK_WIFI_ONLY)`), accepted `setVIRTUAL_IF_CREATE`, and instantiated a pre-WCL `new IO80211VirtualInterface(&IO80211VirtualInterface::gMetaClass)` whose `IOSkywalkNetworkInterface::mExpansionData` (`+0xb8`) was `NULL`—panicking inside `IOSkywalkNetworkInterface::getBSDInterface()` when `wifip2pd` enabled the virtual interface.
+   - `getCARD_CAPABILITIES`, `getAWDL_RSDB_CAPS`, `setVIRTUAL_IF_CREATE`, and `createVirtualInterface` now safely reject AWDL virtual interface creation on non-Tahoe `AIRPORT_WCL` builds, matching `Wi-Fi Only` behavior while preserving full Wi-Fi 6 + Bluetooth support on Sequoia.
+2. **Regression Test Coverage (`tests/awdl/test-sequoia-awdl-guard.py`)**:
+   - Verifies that non-Tahoe `AIRPORT_WCL` targets neither advertise AWDL capabilities nor allocate raw `IO80211VirtualInterface` instances.
+
+---
+
+## AirportMtkWlan v2.4.1 (Hotfix: Prevent Lilu Short-Jump Boot Panic with Legacy BT Patchers)
+
+### Overview
+**`v2.4.1`** resolves the macOS boot kernel panic reported right after `v2.4.0` when upgrading an OpenCore EFI that previously had **`MtkWirelessBT.kext`** (or another Lilu USB-routing Bluetooth patcher) enabled (`#46`).
+
+### What's Fixed Since v2.4.0
+1. **Installer Auto-Disables `MtkWirelessBT.kext` & Conflicting MediaTek Kexts (`installer/Sources/EFIManager.swift`, Issue #46)**:
+   - Deploying the Full Suite now automatically disables `MtkWirelessBT.kext`, `MtkBtPatcher.kext`, `MtkBtFw.kext`, `SimpleMtkBtPatcher.kext`, `SimpleMtkBtFw.kext`, and `BrcmPatchRAM.kext` alongside `BlueToolFixup.kext` / Intel / Broadcom BT kexts (case-insensitively and across nested `Kexts/` subdirectories), and disables competing `MtkWireless*.kext` / `mtkwm.kext` Wi-Fi entries.
+   - `/Library/Extensions` and `AuxKC` conflict scanning also covers `MtkWireless` / `MtkWirelessBT`.
+2. **Panic-Proof Lilu Route Guard in `AirportMtkBtPatcher` (`bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp`, Issue #46)**:
+   - `routeIfSafe()` now resolves each symbol first, skips routing with a clear syslog warning instead of triggering Lilu's `previous plugin had short jump type on a multiroute function` panic if an external plugin already wrote an `0xE9` jump at entry, and uses `routeMultipleLong` for `IOUSBHostDevice::deviceRequest` / `FindQueuedRequest` as well as `_cs_validate_page`.
+3. **Diagnostic Grabber Coverage (`tools/mtk-grab-logs.sh`)**:
+   - Inspects and hashes `Lilu.kext`, `MtkWireless.kext`, `MtkWirelessBT.kext`, and `BlueToolFixup.kext` inside OpenCore `Kexts/`.
+
+---
+
 ## AirportMtkWlan v2.4.0 (Unified Production Release: Wi-Fi 6 + Bluetooth + AirDrop)
 
 ### Overview

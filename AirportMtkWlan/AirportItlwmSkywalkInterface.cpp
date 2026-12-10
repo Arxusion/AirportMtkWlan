@@ -1175,7 +1175,7 @@ IOReturn AirportItlwmSkywalkInterface::getAWDL_RSDB_CAPS(apple80211_rsdb_capabil
 
     memset(cap, 0, sizeof(*cap));
     cap->version = 1;
-#ifdef MTK_WIFI_ONLY
+#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && __IO80211_TARGET != __MAC_26_0)
     cap->cores = 1;
     cap->rsdb = 0;
     cap->flags = 0;
@@ -1209,8 +1209,8 @@ IOReturn AirportItlwmSkywalkInterface::setVIRTUAL_IF_CREATE(apple80211_virt_if_c
     if (!data)
         return kIOReturnBadArgument;
 
-#ifdef MTK_WIFI_ONLY
-    XYLog("%s: Wi-Fi-only build, rejecting virtual interface role %u\n", __FUNCTION__, data->role);
+#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && __IO80211_TARGET != __MAC_26_0)
+    XYLog("%s: virtual interface role %u unsupported on this target\n", __FUNCTION__, data->role);
     return kIOReturnUnsupported;
 #elif defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
     if (mtk_awdl_diagnostics_enabled()) {

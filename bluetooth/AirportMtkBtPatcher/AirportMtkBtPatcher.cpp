@@ -296,13 +296,43 @@ void CAirportMtkBtPatcher::free()
     }
 }
 
+static bool routeIfSafe(KernelPatcher &patcher, size_t index, KernelPatcher::RouteRequest &request,
+                        mach_vm_address_t start = 0, size_t size = 0)
+{
+    mach_vm_address_t targetAddr = (index == KernelPatcher::KernelID)
+        ? patcher.solveSymbol(index, request.symbol)
+        : patcher.solveSymbol(index, request.symbol, start, size);
+    if (!targetAddr) {
+        SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", request.symbol, patcher.getError());
+        patcher.clearError();
+        return false;
+    }
+
+    // Prevent Lilu panic ("previous plugin had short jump type on a multiroute function")
+    // when another BT/USB patcher (e.g. MtkWirelessBT or BlueToolFixup) already wrote an E9 rel32 jump.
+    const uint8_t *prologue = reinterpret_cast<const uint8_t *>(targetAddr);
+    if (prologue[0] == 0xE9) {
+        SYSLOG(DRV_NAME,
+               "WARNING: %s already patched with short jump (conflicting BT patcher active, e.g. MtkWirelessBT/BlueToolFixup); skipping route to avoid panic",
+               request.symbol);
+        return false;
+    }
+
+    if (!patcher.routeMultipleLong(index, &request, 1, start, size) ||
+        patcher.getError() != KernelPatcher::Error::NoError) {
+        SYSLOG(DRV_NAME, "failed to route %s, error = %d", request.symbol, patcher.getError());
+        patcher.clearError();
+        return false;
+    }
+
+    SYSLOG(DRV_NAME, "routed %s", request.symbol);
+    return true;
+}
+
 void CAirportMtkBtPatcher::processKernel(KernelPatcher &patcher)
 {
     KernelPatcher::RouteRequest request("_cs_validate_page", patchedCsValidatePage, oldCsValidatePage);
-    if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &request, 1)) {
-        SYSLOG(DRV_NAME, "failed to route _cs_validate_page, error = %d", patcher.getError());
-        patcher.clearError();
-    } else {
+    if (routeIfSafe(patcher, KernelPatcher::KernelID, request)) {
         DBGLOG(DRV_NAME, "routed _cs_validate_page");
     }
 }
@@ -319,31 +349,18 @@ void CAirportMtkBtPatcher::processKext(KernelPatcher &patcher, size_t index, mac
                 newFindQueueRequest,
                 oldFindQueueRequest
             };
-            patcher.routeMultiple(index, &findQueueRequestRequest, 1, address, size);
-            if (patcher.getError() == KernelPatcher::Error::NoError) {
-                DBGLOG(DRV_NAME, "routed %s", findQueueRequestRequest.symbol);
-            } else {
-                SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", findQueueRequestRequest.symbol, patcher.getError());
-                patcher.clearError();
-            }
-            
+            routeIfSafe(patcher, index, findQueueRequestRequest, address, size);
         }
     } else {
         if (AirportMtkBtPatcher_IOUsbHostInfo.loadIndex == index) {
             SYSLOG(DRV_NAME, "%s", AirportMtkBtPatcher_IOUsbHostInfo.id);
             
             KernelPatcher::RouteRequest hostDeviceRequest {
-            "__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP18IOMemoryDescriptorRjP19IOUSBHostCompletionj",
+                "__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP18IOMemoryDescriptorRjP19IOUSBHostCompletionj",
                 newHostDeviceRequest,
                 oldHostDeviceRequest
             };
-            patcher.routeMultiple(index, &hostDeviceRequest, 1, address, size);
-            if (patcher.getError() == KernelPatcher::Error::NoError) {
-                SYSLOG(DRV_NAME, "routed %s", hostDeviceRequest.symbol);
-            } else {
-                SYSLOG(DRV_NAME, "failed to resolve %s, error = %d", hostDeviceRequest.symbol, patcher.getError());
-                patcher.clearError();
-            }
+            routeIfSafe(patcher, index, hostDeviceRequest, address, size);
 
             if (gUsbIfNotifier == nullptr) {
                 OSDictionary *matching = IOService::serviceMatching("IOUSBHostInterface");
