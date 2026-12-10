@@ -52,20 +52,22 @@ bool AirportMtkBtFw::start(IOService *provider)
         XYLog("Driver Start fail, not usb device\n");
         return false;
     }
+    if (!super::start(provider)) {
+        m_pDevice = nullptr;
+        return false;
+    }
+
     PMinit();
     registerPowerDriver(this, myTwoStates, 2);
     provider->joinPMtree(this);
     makeUsable();
 
-    if (!super::start(provider)) {
-        return false;
-    }
-
     if (!m_pDevice->open(this)) {
         XYLog("start fail, can not open device\n");
         publishReg(false, nullptr);
         cleanUp();
-        stop(this);
+        PMstop();
+        super::stop(provider);
         return false;
     }
 
@@ -75,7 +77,8 @@ bool AirportMtkBtFw::start(IOService *provider)
         XYLog("start fail, can not init device\n");
         publishReg(false, nullptr);
         cleanUp();
-        stop(this);
+        PMstop();
+        super::stop(provider);
         return false;
     }
 
@@ -83,14 +86,16 @@ bool AirportMtkBtFw::start(IOService *provider)
     if (!m_pBTMtk->setup()) {
         publishReg(false, nullptr);
         cleanUp();
-        stop(this);
+        PMstop();
+        super::stop(provider);
         return false;
     }
     m_pBTMtk->getFirmwareName(fwName, sizeof(fwName));
-    // Release firmware-loader ownership before publishing HCI readiness.
+    // Publish firmware-ready properties before releasing exclusive ownership
+    // so bluetoothd observes the final state as soon as it can open the device.
+    publishReg(true, fwName);
     OSSafeReleaseNULL(m_pBTMtk);
     m_pDevice->close(this);
-    publishReg(true, fwName);
     m_pDevice = nullptr;
     return true;
 }
@@ -105,7 +110,7 @@ void AirportMtkBtFw::publishReg(bool isSucceed, const char *fwName)
             fwNameString->release();
         }
     }
-    if (version_major >= 21) {
+    if (isSucceed && version_major >= 21) {
         m_pDevice->setName("Bluetooth USB Host Controller");
     }
 }

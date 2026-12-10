@@ -48,7 +48,8 @@ prelude += hci[hci.index("typedef struct"):hci.index("/* ---- HCI Events")]
 for name in ["HCI_COMMAND_HDR_SIZE", "HCI_INIT_TIMEOUT", "HCI_CMD_TIMEOUT",
              "HCI_OP_RESET", "HCI_OP_READ_LOCAL_VERSION", "HCI_OP_READ_BD_ADDR", "HCI_EV_CMD_COMPLETE"]:
     prelude += re.search(r"^#define\s+" + name + r"\s+.*$", hci, re.M)[0] + "\n"
-for name in ["BTMTK_CMD_BUF_SIZE", "BTMTK_WMT_EVENT_SIZE", "BTMTK_HCI_WMT_OPCODE", "HCI_EV_WMT"]:
+for name in ["BTMTK_CMD_BUF_SIZE", "BTMTK_WMT_EVENT_SIZE", "BTMTK_HCI_WMT_OPCODE", "HCI_EV_WMT",
+             "MTK_BT_READ_DEV_ID", "MTK_EP_RST_OPT", "MTK_EP_RST_IN_OUT_OPT"]:
     prelude += re.search(r"^#define\s+" + name + r"\s+.*$", header, re.M)[0] + "\n"
 prelude += header[header.index("enum {"):header.index("class BtMtk")]
 prelude += r'''
@@ -78,6 +79,37 @@ struct USBDeviceController {
 };
 struct BtMtk {
     USBDeviceController *m_pUSBDeviceController;
+    u32 m_devId = 0, m_fwVersion = 0, m_fwFlavor = 0;
+    char m_loadedFirmwareName[64] = {};
+    int fwSetupCalls = 0, uhwWriteCalls = 0, resetCalls = 0;
+    int fwFailBefore = 0, enableFailBefore = 0, verifyFailBefore = 0;
+    bool resetSucceeds = true;
+    bool mockSetupFlow = false;
+    bool readDeviceId(u32 reg, u32 *val) {
+        if (reg == 0x80000008) { *val = 0x8a00; return true; }
+        if (reg == MTK_BT_READ_DEV_ID) { *val = 0x7922; return true; }
+        if (reg == 0x80021004) { *val = 0x00000000; return true; }
+        if (reg == 0x70010020) { *val = 0x00000000; return true; }
+        return false;
+    }
+    bool buildFirmwareName(char *out, size_t len, u32 devId, u32 fwVersion, u32) {
+        snprintf(out, len, "BT_RAM_CODE_MT%04x_1_%x_hdr.bin", devId & 0xffff, (fwVersion & 0xff) + 1);
+        return true;
+    }
+    bool setupFirmware79xx(const char *, u32) {
+        ++fwSetupCalls;
+        return fwSetupCalls > fwFailBefore;
+    }
+    bool uhwRegWrite(u32, u32) {
+        ++uhwWriteCalls;
+        return true;
+    }
+    bool subsystemReset(u32) {
+        ++resetCalls;
+        return resetSucceeds;
+    }
+    bool setupUsb();
+    bool setup79xxOnce(const char *, u32);
     bool hciWmtSync(btmtk_hci_wmt_params *);
     bool enableBluetoothProtocol(bool);
     bool verifyHciController();
@@ -138,11 +170,63 @@ int main() {
         }
         BtMtk bt{&usb};assert(!bt.enableBluetoothProtocol(true));++cases;
     }
+    // Production setupUsb() + setup79xxOnce() bounded subsystem-reset recovery tests.
+    {
+        // Healthy boot / S3 wake: succeeds on first try without calling subsystemReset.
+        auto usb = ready();
+        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
+        BtMtk bt{&usb};
+        assert(bt.setupUsb());
+        assert(bt.fwSetupCalls == 1 && bt.resetCalls == 0 && bt.uhwWriteCalls == 1);
+        assert(strcmp(bt.m_loadedFirmwareName, "BT_RAM_CODE_MT7922_1_1_hdr.bin") == 0);
+        ++cases;
+    }
+    {
+        // First firmware setup fails -> triggers one subsystemReset and succeeds on retry.
+        auto usb = ready();
+        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
+        BtMtk bt{&usb};
+        bt.fwFailBefore = 1;
+        assert(bt.setupUsb());
+        assert(bt.fwSetupCalls == 2 && bt.resetCalls == 1 && bt.uhwWriteCalls == 1);
+        ++cases;
+    }
+    {
+        // First HCI verification fails -> triggers one subsystemReset and succeeds on retry.
+        auto usb = ready();
+        usb.events.push_front({0x0e, 4, 1, 0x03, 0x0c, 0x0c}); // first HCI_OP_RESET rejected
+        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
+        BtMtk bt{&usb};
+        assert(bt.setupUsb());
+        assert(bt.fwSetupCalls == 2 && bt.resetCalls == 1 && bt.uhwWriteCalls == 2);
+        ++cases;
+    }
+    {
+        // Persistent failure must stop after one subsystemReset (no infinite retry).
+        auto usb = ready();
+        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
+        BtMtk bt{&usb};
+        bt.fwFailBefore = 99;
+        assert(!bt.setupUsb());
+        assert(bt.fwSetupCalls == 2 && bt.resetCalls == 1);
+        ++cases;
+    }
+    {
+        // Failed subsystemReset must abort recovery immediately.
+        auto usb = ready();
+        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
+        BtMtk bt{&usb};
+        bt.fwFailBefore = 1;
+        bt.resetSucceeds = false;
+        assert(!bt.setupUsb());
+        assert(bt.fwSetupCalls == 1 && bt.resetCalls == 1);
+        ++cases;
+    }
     printf("PASS: %u production WMT/HCI handoff cases\n",cases);
 }
 '''
 code = prelude + "\n".join(function(source, "bool BtMtk::" + name)
-                           for name in ["hciWmtSync", "enableBluetoothProtocol", "verifyHciController"]) + main
+                           for name in ["setupUsb", "setup79xxOnce", "hciWmtSync", "enableBluetoothProtocol", "verifyHciController"]) + main
 cpp = OUT / "handoff.cpp"
 cpp.write_text(code)
 binary = OUT / "handoff"

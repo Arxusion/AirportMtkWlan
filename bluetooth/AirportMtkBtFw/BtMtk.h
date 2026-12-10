@@ -143,6 +143,7 @@ public:
 
 private:
     bool setupUsb();
+    bool setup79xxOnce(const char *fwname, u32 devId);
     bool setupFirmware79xx(const char *fwname, u32 devId);
     bool hciWmtSync(btmtk_hci_wmt_params *params);
     bool buildFirmwareName(char *fwname, size_t len, u32 devId, u32 fwVersion, u32 fwFlavor);

@@ -113,6 +113,15 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
         setUsbVidPidProperties(newService);
         SYSLOG(DRV_NAME, "[BAM] Remapped IORegistry 0x%04x:0x%04x -> 0x%04x:0x%04x on %s",
                vid, pid, MtkBtIds::kBamMt7922Vid, MtkBtIds::kBamMt7922Pid, dev->getName());
+    } else {
+        auto *ifVidObj = OSDynamicCast(OSNumber, newService->getProperty("idVendor"));
+        auto *ifPidObj = OSDynamicCast(OSNumber, newService->getProperty("idProduct"));
+        if (ifVidObj && ifPidObj &&
+            MtkBtIds::shouldRemapBamUsbId(ifVidObj->unsigned32BitValue(),
+                                          ifPidObj->unsigned32BitValue(),
+                                          !gSkipMt7921Srs)) {
+            setUsbVidPidProperties(newService);
+        }
     }
     return true;
 }
@@ -240,6 +249,193 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
                 kMtkRomFind, sizeof(kMtkRomFind), kMtkRomFindMask, sizeof(kMtkRomFindMask),
                 kMtkRomRepl, sizeof(kMtkRomRepl), kMtkRomReplMask, sizeof(kMtkRomReplMask))) {
             SYSLOG(DRV_NAME, "[CS] Patched bluetoothd MtkLoadRomPatch fallback");
+        }
+
+        // 3b, 3c & 3d. Tahoe S3 wake / boot USB reset recovery for BAM SRS_7922 mode.
+        //              (3b/3c) When bluetoothd starts before XHCI finishes re-enumerating MT7922
+        //              (or while AirportMtkBtFw still holds exclusive open), Found_USB_Dongle
+        //              previously set gUseInternalController = TRUE and returned FALSE, locking
+        //              FindTransportType into plain USB (BCM_4350C2). IOThreadFunc then polled
+        //              every 1s, invoking FoundBluetoothInterfaces -> SetConfiguration(1)
+        //              repeatedly on MT7922 while discarding the result until MT7922's EP0 wedged
+        //              across warm reboots. Defaulting to external USB SRS (0xb) lets IOThreadFunc
+        //              wait cleanly until MT7922 enumerates and opens it once via
+        //              OI_HciIfc_Init_USB_SRS.
+        //              (3d) When XHCI resets HS08 on wake and terminates the active USB device
+        //              without an in-flight USB error, BTDeviceDestroy clears gActiveDevice = NULL
+        //              and returns. DeviceFoundCB later creates a new BTDevice entry, but
+        //              bluetoothd never re-opens it because gActiveDevice is only assigned during
+        //              one-time startup init, leaving bluetoothd permanently zombied (HCI STATUS
+        //              1205) unless an unrelated LE scan error happens to force a restart.
+        //              Exiting with status 1 on active-device teardown triggers launchd's
+        //              KeepAlive (SuccessfulExit=false) to cleanly restart bluetoothd.
+        if (getKernelVersion() >= KernelVersion::Tahoe && !gSkipMt7921Srs) {
+            // 3b. Found_USB_Dongle tail:
+            //     4c 8b 75 b0        movq -0x50(%rbp), %r14
+            //     44 89 f0           movl %r14d, %eax
+            //     34 01              xorb $0x1, %al
+            //     88 05 ?? ?? ?? ??  movb %al, gUseInternalController(%rip)
+            //     48 8d 1d           leaq "FALSE"(%rip), %rbx
+            //     Replace the 9 bytes before `movb %al, gUseInternalController(%rip)` with:
+            //     41 be 01 00 00 00  movl $0x1, %r14d  (return TRUE)
+            //     31 c0              xorl %eax, %eax   (gUseInternalController = FALSE)
+            //     90                 nop
+            static constexpr uint8_t kUsbDongleTailFind[] = {
+                0x4c, 0x8b, 0x75, 0xb0,
+                0x44, 0x89, 0xf0,
+                0x34, 0x01,
+                0x88, 0x05, 0x00, 0x00, 0x00, 0x00,
+                0x48, 0x8d, 0x1d
+            };
+            static constexpr uint8_t kUsbDongleTailFindMask[] = {
+                0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff,
+                0xff, 0xff,
+                0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff, 0xff
+            };
+            static constexpr uint8_t kUsbDongleTailRepl[] = {
+                0x41, 0xbe, 0x01, 0x00, 0x00, 0x00,
+                0x31, 0xc0,
+                0x90,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00
+            };
+            static constexpr uint8_t kUsbDongleTailReplMask[] = {
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff,
+                0xff,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00
+            };
+            if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
+                    kUsbDongleTailFind, sizeof(kUsbDongleTailFind),
+                    kUsbDongleTailFindMask, sizeof(kUsbDongleTailFindMask),
+                    kUsbDongleTailRepl, sizeof(kUsbDongleTailRepl),
+                    kUsbDongleTailReplMask, sizeof(kUsbDongleTailReplMask))) {
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd Found_USB_Dongle external fallback");
+            }
+
+            // 3c. FindTransportType external USB SRS default + NVRAM gate bypass:
+            //     c7 45 b0 00 00 00 00  movl $0x0, -0x50(%rbp)      -> $0x0b (USB SRS)
+            //     e8 ?? ?? ?? ??        callq didThirdPartyDongleFail
+            //     34 01                 xorb $0x1, %al
+            //     41 20 c6              andb %al, %r14b
+            //     41 80 fe 01           cmpb $0x1, %r14b
+            //     4c 8b a5 ?? ?? ?? ??  movq -0x160(%rbp), %r12
+            //     75 ??                 jne  fallback_BCM_4350C2    -> nop; nop
+            //     84 db                 testb %bl, %bl
+            //     74 ??                 je   fallback_BCM_4350C2    -> nop; nop
+            //     48 8d 05 ?? ?? ?? ??  leaq gUsbTransportOps(%rip), %rax
+            //     48 8d 7d b0           leaq -0x50(%rbp), %rdi
+            //     ff 50 50              callq *0x50(%rax)           ; Found_USB_Dongle
+            static constexpr uint8_t kFindTransportFind[] = {
+                0xc7, 0x45, 0xb0, 0x00, 0x00, 0x00, 0x00,
+                0xe8, 0x00, 0x00, 0x00, 0x00,
+                0x34, 0x01, 0x41, 0x20, 0xc6, 0x41, 0x80, 0xfe, 0x01,
+                0x4c, 0x8b, 0xa5, 0x00, 0x00, 0x00, 0x00,
+                0x75, 0x00, 0x84, 0xdb, 0x74, 0x00,
+                0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00,
+                0x48, 0x8d, 0x7d, 0xb0, 0xff, 0x50, 0x50
+            };
+            static constexpr uint8_t kFindTransportFindMask[] = {
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0x00, 0xff, 0xff, 0xff, 0x00,
+                0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+            };
+            static constexpr uint8_t kFindTransportRepl[] = {
+                0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x90, 0x90, 0x00, 0x00, 0x90, 0x90,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            };
+            static constexpr uint8_t kFindTransportReplMask[] = {
+                0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff, 0x00, 0x00, 0xff, 0xff,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            };
+            if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
+                    kFindTransportFind, sizeof(kFindTransportFind),
+                    kFindTransportFindMask, sizeof(kFindTransportFindMask),
+                    kFindTransportRepl, sizeof(kFindTransportRepl),
+                    kFindTransportReplMask, sizeof(kFindTransportReplMask))) {
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd FindTransportType USB SRS default");
+            }
+
+            // 3d. BTDeviceDestroy active-device teardown restart:
+            //     Only reachable from DeviceNotificationCB(kIOMessageServiceIsTerminated) ->
+            //     BTDeviceRemoved -> BTDeviceDestroy (Cleanup zeroes gActiveDevice beforehand).
+            //     48 3b 1d ?? ?? ?? ??        cmpq gActiveDevice(%rip), %rbx
+            //     75 19                       jne  +0x19 (skip active-device block -> free)
+            //     48 8d 3d ?? ?? ?? ??        leaq "[bm3_usb][BTDeviceDestroy] active device\n"(%rip), %rdi
+            //     31 c0                       xorl %eax, %eax
+            //     e8 ?? ?? ?? ??              callq log_func
+            //     48 c7 05 ?? ?? ?? ?? 00 00 00 00  movq $0x0, gActiveDevice(%rip)  (11 bytes)
+            //     48 89 df                    movq %rbx, %rdi
+            //     e8                          callq _free
+            //     Replace the 11-byte `movq $0x0, gActiveDevice(%rip)` with XNU SYS_exit(1):
+            //     31 ff                       xorl %edi, %edi
+            //     ff c7                       incl %edi
+            //     b8 01 00 00 02              movl $0x2000001, %eax
+            //     0f 05                       syscall
+            static constexpr uint8_t kActiveDeviceDestroyFind[] = {
+                0x48, 0x3b, 0x1d, 0x00, 0x00, 0x00, 0x00,
+                0x75, 0x19,
+                0x48, 0x8d, 0x3d, 0x00, 0x00, 0x00, 0x00,
+                0x31, 0xc0,
+                0xe8, 0x00, 0x00, 0x00, 0x00,
+                0x48, 0xc7, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x48, 0x89, 0xdf,
+                0xe8
+            };
+            static constexpr uint8_t kActiveDeviceDestroyFindMask[] = {
+                0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff,
+                0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff,
+                0xff, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff,
+                0xff
+            };
+            static constexpr uint8_t kActiveDeviceDestroyRepl[] = {
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00,
+                0x31, 0xff, 0xff, 0xc7, 0xb8, 0x01, 0x00, 0x00, 0x02, 0x0f, 0x05,
+                0x00, 0x00, 0x00,
+                0x00
+            };
+            static constexpr uint8_t kActiveDeviceDestroyReplMask[] = {
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0x00, 0x00, 0x00,
+                0x00
+            };
+            if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
+                    kActiveDeviceDestroyFind, sizeof(kActiveDeviceDestroyFind),
+                    kActiveDeviceDestroyFindMask, sizeof(kActiveDeviceDestroyFindMask),
+                    kActiveDeviceDestroyRepl, sizeof(kActiveDeviceDestroyRepl),
+                    kActiveDeviceDestroyReplMask, sizeof(kActiveDeviceDestroyReplMask))) {
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd BTDeviceDestroy active teardown restart");
+            }
         }
 
         // 4. Pre-Tahoe / fallback third-party USB controller bypass (adapted from BlueToolFixup).

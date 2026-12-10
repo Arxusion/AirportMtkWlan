@@ -104,21 +104,13 @@ bool BtMtk::setupUsb()
             if (!buildFirmwareName(fwname, sizeof(fwname), devId, fwVersion, fwFlavor)) {
                 return false;
             }
-            if (!setupFirmware79xx(fwname, devId)) {
-                XYLog("Failed to set up firmware: %s\n", fwname);
-                subsystemReset(devId);
-                return false;
-            }
-            if (!uhwRegWrite(MTK_EP_RST_OPT, MTK_EP_RST_IN_OUT_OPT)) {
-                return false;
-            }
-            if (!enableBluetoothProtocol(true)) {
-                XYLog("Failed to enable Bluetooth protocol\n");
-                return false;
-            }
-            if (!verifyHciController()) {
-                XYLog("Firmware activated but HCI handoff verification failed\n");
-                return false;
+            if (!setup79xxOnce(fwname, devId)) {
+                XYLog("Initial MediaTek BT setup failed for 0x%04x, attempting subsystem reset recovery\n",
+                      devId);
+                if (!subsystemReset(devId) || !setup79xxOnce(fwname, devId)) {
+                    XYLog("MediaTek BT recovery failed for 0x%04x\n", devId);
+                    return false;
+                }
             }
             strncpy(m_loadedFirmwareName, fwname, sizeof(m_loadedFirmwareName) - 1);
             m_loadedFirmwareName[sizeof(m_loadedFirmwareName) - 1] = '\0';
@@ -128,6 +120,26 @@ bool BtMtk::setupUsb()
             XYLog("Unsupported MediaTek hardware variant: 0x%08x\n", devId);
             return false;
     }
+}
+
+bool BtMtk::setup79xxOnce(const char *fwname, u32 devId)
+{
+    if (!setupFirmware79xx(fwname, devId)) {
+        XYLog("Failed to set up firmware: %s\n", fwname);
+        return false;
+    }
+    if (!uhwRegWrite(MTK_EP_RST_OPT, MTK_EP_RST_IN_OUT_OPT)) {
+        return false;
+    }
+    if (!enableBluetoothProtocol(true)) {
+        XYLog("Failed to enable Bluetooth protocol\n");
+        return false;
+    }
+    if (!verifyHciController()) {
+        XYLog("Firmware activated but HCI handoff verification failed\n");
+        return false;
+    }
+    return true;
 }
 
 bool BtMtk::buildFirmwareName(char *fwname, size_t len, u32 devId, u32 fwVersion, u32 fwFlavor)
@@ -606,11 +618,16 @@ bool BtMtk::subsystemReset(u32 devId)
         }
     }
 
+    bool didReset = false;
     for (int i = 0; i < 50; i++) {
         if (resetDone()) {
+            didReset = true;
             break;
         }
         IOSleep(20);
+    }
+    if (!didReset) {
+        XYLog("Timed out waiting for BT subsystem reset completion\n");
     }
 
     if (devId == 0x7922 && !uhwRegWrite(MTK_UDMA_INT_STA_BT, 0x000000FF)) {
