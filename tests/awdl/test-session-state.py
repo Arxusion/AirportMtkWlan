@@ -22,7 +22,9 @@ struct Obs {
     uint64_t lastFrameUS = 0;
     uint64_t lastScheduleUS = 0;
     uint64_t lastDataRxUS = 0;
+    uint32_t drx1s = 0;
     ItlAWDL::PeerSyncInfo sync{};
+    uint32_t recentDataRx1s(uint64_t) const { return drx1s; }
 };
 
 static const uint8_t iphone[6] = {0x22, 0x20, 0xff, 0xcd, 0xe0, 0xfa};
@@ -614,6 +616,186 @@ int main() {
         assert(discoveryBoostActive(only149, 36, false, false, false, true));
         assert(!discoveryBoostActive(only149, 36, false, false, false, false));
         assert(discoveryBoostActive(only44, 36, false, false, false, false));
+    }
+
+    // 16. G2-1b / G2-9 data-plane reality beats advertised schedule:
+    //     Peer on 2.4 GHz ch 6 advertises S6-07 (149/80x15, 6/20x1) while streaming sustained
+    //     unicast data (drx1s=50) on ch 6 with zero ch 149 data -> must stay SameChannel(6)
+    //     so ch 6 ADDBA is never rejected. Once real ch 149 data arrives, promotes to 149/80.
+    {
+        MacRadioProfile r6{};
+        r6.homeChannel = 6; r6.homeWidthMhz = 20; r6.homeAllowed = true; r6.offchanEnabled = true;
+        Obs split[2]{};
+        memcpy(split[0].address, iphone, 6);
+        split[0].channel = 6; split[0].frames = 200;
+        split[0].lastFrameUS = split[0].lastScheduleUS = split[0].lastDataRxUS = now;
+        split[0].drx1s = 50;
+        for (int s = 0; s < 16; ++s) {
+            split[0].sync.channels[s] = (s == 8) ? 6 : 149;
+            split[0].sync.opClasses[s] = (s == 8) ? 81 : 128;
+        }
+        const auto clsLive6 = classifyPeer(split, iphone, r6, now);
+        assert(clsLive6.locality == PeerLocality::SameChannel && clsLive6.preferredChannel == 6 &&
+               !clsLive6.dominantSocial && clsLive6.homeDataRx1s == 50);
+
+        // Once ch 149 actually starts receiving data, dominant 149/80 takes over immediately.
+        memcpy(split[1].address, iphone, 6);
+        split[1].channel = 149; split[1].frames = 5;
+        split[1].lastFrameUS = split[1].lastScheduleUS = split[1].lastDataRxUS = now + 10000;
+        split[1].drx1s = 4;
+        split[1].sync = split[0].sync;
+        const auto clsMoved149 = classifyPeer(split, iphone, r6, now + 10000);
+        assert(clsMoved149.locality == PeerLocality::OffChannel5G && clsMoved149.preferredChannel == 149);
+    }
+
+    // 17. S44-10 (44/80x8, 149/80x7, 6/20x1) split by home band:
+    //     - On 5G ch 44 home: stays SameChannel(44/80) (zero off-channel switch overhead).
+    //     - On 2.4G ch 6 home (CN/US): prefers clean primary social 149/80 over AP-shared 44/80.
+    //     - On 2.4G ch 6 home (EU/JP, ch149Allowed=false): selects 44/80.
+    //     - On 2.4G ch 6 home when peer actually streams sustained data on 44/80 (drx1s=40, 149=0):
+    //       follows live 44/80 data plane.
+    {
+        Obs s4410[2]{};
+        memcpy(s4410[0].address, iphone, 6);
+        s4410[0].channel = 6; s4410[0].frames = 40;
+        s4410[0].lastFrameUS = s4410[0].lastScheduleUS = now;
+        for (int s : {0, 1, 2, 3, 8, 9, 10, 11}) { s4410[0].sync.channels[s] = 44; s4410[0].sync.opClasses[s] = 128; }
+        for (int s : {4, 5, 6, 7, 12, 13, 14}) { s4410[0].sync.channels[s] = 149; s4410[0].sync.opClasses[s] = 128; }
+        s4410[0].sync.channels[15] = 6; s4410[0].sync.opClasses[15] = 81;
+
+        MacRadioProfile r44{};
+        r44.homeChannel = 44; r44.homeWidthMhz = 80; r44.homeAllowed = true; r44.offchanEnabled = true;
+        Obs s4410On44[1] = {s4410[0]};
+        s4410On44[0].channel = 44;
+        const auto cls5g = classifyPeer(s4410On44, iphone, r44, now);
+        assert(cls5g.locality == PeerLocality::SameChannel && cls5g.preferredChannel == 44 && !cls5g.sparseHome);
+
+        MacRadioProfile r6Cn{};
+        r6Cn.homeChannel = 6; r6Cn.homeWidthMhz = 20; r6Cn.homeAllowed = true; r6Cn.offchanEnabled = true;
+        const auto cls2gCn = classifyPeer(s4410, iphone, r6Cn, now);
+        assert(cls2gCn.locality == PeerLocality::OffChannel5G && cls2gCn.preferredChannel == 149 &&
+               cls2gCn.preferredWidthMhz == 80 && cls2gCn.dominantSocial);
+
+        MacRadioProfile r6Eu = r6Cn;
+        r6Eu.ch149Allowed = false;
+        const auto cls2gEu = classifyPeer(s4410, iphone, r6Eu, now);
+        assert(cls2gEu.locality == PeerLocality::OffChannel5G && cls2gEu.preferredChannel == 44 &&
+               cls2gEu.preferredWidthMhz == 80);
+
+        memcpy(s4410[1].address, iphone, 6);
+        s4410[1].channel = 44; s4410[1].frames = 80;
+        s4410[1].lastFrameUS = s4410[1].lastScheduleUS = s4410[1].lastDataRxUS = now;
+        s4410[1].drx1s = 40;
+        s4410[1].sync = s4410[0].sync;
+        const auto cls2gLive44 = classifyPeer(s4410, iphone, r6Cn, now);
+        assert(cls2gLive44.locality == PeerLocality::OffChannel5G && cls2gLive44.preferredChannel == 44 &&
+               !cls2gLive44.dominantSocial);
+    }
+
+    // 18. Secondary social ch 44 sparse Low-Power trickle (S44-04: 149/80x4, 44/80x1, 6/20x1):
+    //     - Immediate reply (<500 ms, drx1s=1): SameChannel(44) with sparseHome=true.
+    //     - Stale trickle (>=500 ms, drx1s=1): OffChannel5G(149/80) so HomeSession never locks 24 s.
+    //     - Active home stream (>=500 ms, drx1s=10): stays SameChannel(44).
+    {
+        MacRadioProfile r44{};
+        r44.homeChannel = 44; r44.homeWidthMhz = 80; r44.homeAllowed = true; r44.offchanEnabled = true;
+        Obs s4404[1]{};
+        memcpy(s4404[0].address, iphone, 6);
+        s4404[0].channel = 44; s4404[0].frames = 10;
+        s4404[0].lastFrameUS = s4404[0].lastScheduleUS = now;
+        s4404[0].lastDataRxUS = now - 100000ULL;
+        s4404[0].drx1s = 1;
+        for (int s : {2, 3, 10, 11}) { s4404[0].sync.channels[s] = 149; s4404[0].sync.opClasses[s] = 128; }
+        s4404[0].sync.channels[0] = 44; s4404[0].sync.opClasses[0] = 128;
+        s4404[0].sync.channels[8] = 6; s4404[0].sync.opClasses[8] = 81;
+
+        const auto clsImm = classifyPeer(s4404, iphone, r44, now);
+        assert(clsImm.locality == PeerLocality::SameChannel && clsImm.sparseHome);
+
+        s4404[0].lastDataRxUS = now - 600000ULL;
+        const auto clsTrickle = classifyPeer(s4404, iphone, r44, now);
+        assert(clsTrickle.locality == PeerLocality::OffChannel5G && clsTrickle.preferredChannel == 149 &&
+               clsTrickle.sparseHome);
+
+        s4404[0].drx1s = 10;
+        const auto clsActive = classifyPeer(s4404, iphone, r44, now);
+        assert(clsActive.locality == PeerLocality::SameChannel && clsActive.homeDataRx1s == 10);
+    }
+
+    // 19. Unified SessionPlan ownerMac & VisitPeerWindow::address isolation.
+    {
+        MacRadioProfile r6{};
+        r6.homeChannel = 6; r6.homeWidthMhz = 20; r6.homeAllowed = true; r6.offchanEnabled = true;
+        Obs peers[2]{};
+        memcpy(peers[0].address, iphone, 6);
+        peers[0].channel = 149; peers[0].frames = 30;
+        peers[0].lastFrameUS = peers[0].lastScheduleUS = peers[0].lastDataRxUS = now;
+        peers[0].sync.awPeriodTU = 16; peers[0].sync.downCounterTU = 64;
+        for (int s = 0; s < 16; ++s) { peers[0].sync.channels[s] = (s == 8) ? 6 : 149; peers[0].sync.opClasses[s] = (s == 8) ? 81 : 128; }
+        memcpy(peers[1].address, ipad, 6);
+        peers[1].channel = 44; peers[1].frames = 10;
+        peers[1].lastFrameUS = peers[1].lastScheduleUS = now;
+        peers[1].sync.awPeriodTU = 16; peers[1].sync.downCounterTU = 64;
+        for (int s : {0, 1, 2, 8, 9, 10}) { peers[1].sync.channels[s] = 44; peers[1].sync.opClasses[s] = 128; }
+
+        const auto win = activeVisitPeer(peers, r6, {}, {}, now);
+        assert(win.channel == 149 && memcmp(win.address, iphone, 6) == 0);
+        const auto awayPlan = buildSessionPlan(r6, false, true, win.channel, true, win.widthMhz, win.channels, win.address);
+        assert(awayPlan.hasOwner && awayPlan.matchesOwner(iphone) && !awayPlan.matchesOwner(ipad));
+        const auto homePlan = buildSessionPlan(r6, true, false, 0, false, 20, nullptr, ipad);
+        assert(homePlan.hasOwner && homePlan.matchesOwner(ipad) && !homePlan.matchesOwner(iphone));
+        const auto discPlan = buildSessionPlan(r6, false, false, 0, true, 20, nullptr, iphone);
+        assert(!discPlan.hasOwner && !discPlan.matchesOwner(iphone));
+        MacRadioProfile r149{};
+        r149.homeChannel = 149; r149.homeWidthMhz = 80; r149.homeAllowed = true; r149.offchanEnabled = true;
+        const auto activeOnly = buildSessionPlan(r149, true, false, 0, false, 20, nullptr, iphone);
+        assert(activeOnly.policy.mode == SessionMode::HomeOnly && activeOnly.hasOwner && activeOnly.matchesOwner(iphone));
+        const auto idleOnly = buildSessionPlan(r149, false, false, 0, false, 20, nullptr, iphone);
+        assert(idleOnly.policy.mode == SessionMode::HomeOnly && !idleOnly.hasOwner);
+    }
+
+    // 23. Sticky OffChannelSession owner resists bystander ch 149 bursts while active (<1.5 s),
+    //     then hands off cleanly once idle (>=1.5 s).
+    {
+        MacRadioProfile r44{};
+        r44.homeChannel = 44; r44.homeWidthMhz = 80; r44.homeAllowed = true; r44.offchanEnabled = true;
+        const uint8_t uploader[6] = {0x7e, 0x1c, 0x41, 0x57, 0x7c, 0xfa};
+        const uint8_t bystander[6] = {0x3a, 0xfe, 0xd5, 0x0a, 0xc7, 0x35};
+        Obs peers[2]{};
+        // Active uploader on S44-11 (149/80x11, 44/80x4, 6/20x1).
+        memcpy(peers[0].address, uploader, 6);
+        peers[0].channel = 149; peers[0].frames = 120;
+        peers[0].lastFrameUS = peers[0].lastScheduleUS = now;
+        peers[0].lastDataRxUS = now - 200000ULL; // 200 ms ago (e.g. during brief home gap)
+        peers[0].sync.awPeriodTU = 16; peers[0].sync.downCounterTU = 64;
+        for (int s : {0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13}) {
+            peers[0].sync.channels[s] = 149; peers[0].sync.opClasses[s] = 128;
+        }
+        for (int s : {6, 7, 14, 15}) { peers[0].sync.channels[s] = 44; peers[0].sync.opClasses[s] = 128; }
+        peers[0].sync.channels[8] = 6; peers[0].sync.opClasses[8] = 81;
+
+        // Bystander sends a fresher burst on 149 with a shorter 4-slot 149 schedule.
+        memcpy(peers[1].address, bystander, 6);
+        peers[1].channel = 149; peers[1].frames = 500;
+        peers[1].lastFrameUS = peers[1].lastScheduleUS = now;
+        peers[1].lastDataRxUS = now - 10000ULL; // 10 ms ago (fresher than uploader!)
+        peers[1].sync.awPeriodTU = 16; peers[1].sync.downCounterTU = 64;
+        for (int s : {0, 1, 2, 9, 10, 11, 12, 13, 14}) {
+            peers[1].sync.channels[s] = 149; peers[1].sync.opClasses[s] = 128;
+        }
+        VisitTraffic bystanderHeld{};
+        memcpy(bystanderHeld.address, bystander, 6);
+        bystanderHeld.channel = 149;
+        bystanderHeld.timeUS = now - 5000ULL;
+
+        // With preferredOwner=uploader, uploader retains ownership despite bystander's newer RX + held TX.
+        const auto kept = activeVisitPeer(peers, r44, {}, bystanderHeld, now, uploader);
+        assert(kept.channel == 149 && memcmp(kept.address, uploader, 6) == 0);
+
+        // Once uploader has been idle for >= visitOwnerStickyUS (1.5 s), bystander cleanly takes over.
+        peers[0].lastDataRxUS = now - visitOwnerStickyUS;
+        const auto handedOff = activeVisitPeer(peers, r44, {}, {}, now, uploader);
+        assert(handedOff.channel == 149 && memcmp(handedOff.address, bystander, 6) == 0);
     }
 }
 """

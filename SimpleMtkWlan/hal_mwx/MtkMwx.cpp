@@ -3515,11 +3515,15 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 				++v.rx;
 				if (IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac)) {
 					++v.localDataRx;
+					const bool wokeTx = (!v.hasOwner || v.matchesOwner(wh->i_addr2)) &&
+					    v.noteAwayPeerRx(v.away);
 					v.noteAwayData(v.away, mwx_now_us());
+					if (wokeTx) mtkAwdlTxCompleted(sc->sc_awdl_controller);
 				}
 			}
 			if (v.enabled && (v.phase == Phase::Home || v.phase == Phase::Entering) &&
-			    rxi.rxi_chan == sc->sc_awdl_tx_channel && IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac)) {
+			    rxi.rxi_chan == sc->sc_awdl_tx_channel && IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac) &&
+			    (!v.hasOwner || v.matchesOwner(wh->i_addr2))) {
 				v.noteHomeActivity(mwx_now_us());
 				if (v.phase == Phase::Entering && !v.suppressHomeBusyBlock &&
 				    v.sessionMode != MtkAwdl::SessionMode::OffChannelSession)
@@ -3552,11 +3556,16 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 					    count, action[6], rxi.rxi_chan, rxi.rxi_rssi);
 				mwx_awdl_diag_observe_action(sc, m, rxi.rxi_chan);
 				mwx_awdl_observe_he(sc, m, rxi.rxi_chan);
+				bool wokeAwayTx = false;
 				if (sc->sc_offchan.phase == Phase::Away && sc->sc_offchan.away == rxi.rxi_chan) {
 					++sc->sc_offchan.rx;
 					++sc->sc_offchan.actionRx;
+					wokeAwayTx = (!sc->sc_offchan.hasOwner ||
+					    sc->sc_offchan.matchesOwner(wh->i_addr2)) &&
+					    sc->sc_offchan.noteAwayPeerRx(rxi.rxi_chan);
 				}
 				mtkAwdlObserveAction(sc->sc_awdl_controller, m, rxi.rxi_chan, rxi.rxi_rssi);
+				if (wokeAwayTx) mtkAwdlTxCompleted(sc->sc_awdl_controller);
 				m_freem(m);
 				return;
 			}
@@ -10229,7 +10238,8 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 							memcpy(counts.awayAck.address, destination, 6);
 							counts.awayAck.channel = mt->mt_awdl_away;
 							counts.awayAck.timeUS = now;
-						} else if (sc->sc_offchan.enabled && sc->sc_offchan.phase == Phase::Home) {
+						} else if (sc->sc_offchan.enabled && sc->sc_offchan.phase == Phase::Home &&
+						           (!sc->sc_offchan.hasOwner || sc->sc_offchan.matchesOwner(destination))) {
 							sc->sc_offchan.noteHomeActivity(now);
 						}
 						if (mt->mt_awdl_peer && sc->sc_awdl_peer.active &&
@@ -12928,6 +12938,8 @@ mwx_awdl_request_peer(struct mwx_softc *sc, const uint8_t *mac, uint8_t channel)
 	const uint64_t nowUS = mwx_now_us();
 	if (sc->sc_offchan.phase == Phase::Away && nowUS + 15000ULL > sc->sc_offchan.visitEnd)
 		return;
+	if (sc->sc_offchan.hasOwner && !sc->sc_offchan.matchesOwner(mac))
+		return;
 	const bool samePeer = sc->sc_awdl_peer.matchesPeer(mac);
 	const bool existingChannelLive =
 	    sc->sc_offchan.sessionMode == MtkAwdl::SessionMode::OffChannelSession
@@ -13503,6 +13515,24 @@ mwx_awdl_rx_submit_reorder(struct mwx_softc *sc, uint8_t tid, uint16_t sn, uint8
 		sc->sc_awdl_completions.baTrace.log(rxTimeUS, "RDSYN", tid, sn, channel);
 		if (((qosCtrl >> 5) & 3) != 1)
 			mwx_awdl_rx_ba_maybe_recover(sc, tid, channel, false, true);
+		if (tid < MwxAwdlPeer::rxBaTids) {
+			auto &session = sc->sc_awdl_peer.rxBa[tid];
+			if (!session.pending) {
+				mwx_awdl_amsdu_drop_tid(sc, tid);
+				sc->sc_awdl_reorder[tid].finish([sc](const Entry &e) {
+					mwx_awdl_rx_deliver(sc, e.packet, e.channel, e.rxTimeUS);
+				});
+				sc->sc_awdl_reorder[tid] = {};
+				session.active = session.responsePending = false;
+				if (session.firmwareMayExist) {
+					session.stopping = true;
+					if (sc->sc_offchan.phase == Phase::Away)
+						wakeup(&sc->sc_offchan);
+					else
+						task_add(sc->sc_nswq, &sc->sc_awdl_ba_task);
+				}
+			}
+		}
 	}
 }
 
@@ -13532,7 +13562,8 @@ mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo 
 	const uint64_t now = mwx_now_us();
 	if (onAway)
 		++sc->sc_offchan.rx;
-	if (onHome && forLocal && sc->sc_offchan.enabled) {
+	if (onHome && forLocal && sc->sc_offchan.enabled &&
+	    (!sc->sc_offchan.hasOwner || sc->sc_offchan.matchesOwner(ta))) {
 		sc->sc_offchan.noteHomeActivity(now);
 		if (sc->sc_offchan.phase == Phase::Entering && !sc->sc_offchan.suppressHomeBusyBlock &&
 		    sc->sc_offchan.sessionMode != MtkAwdl::SessionMode::OffChannelSession)
@@ -13572,7 +13603,10 @@ mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo 
 	}
 	if (onAway && forLocal) {
 		++sc->sc_offchan.localDataRx;
+		const bool wokeTx = (!sc->sc_offchan.hasOwner || sc->sc_offchan.matchesOwner(ta)) &&
+		    sc->sc_offchan.noteAwayPeerRx(channel);
 		sc->sc_offchan.noteAwayData(channel, now);
+		if (wokeTx) mtkAwdlTxCompleted(sc->sc_awdl_controller);
 	}
 	memcpy(frame + 4, frame + hdr, 6);
 	frame[0] = 0x08;
@@ -13837,7 +13871,7 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 		++counts.peerBaRxRejectFilter;
 		return true;
 	}
-	if (onHome && visit.enabled)
+	if (onHome && visit.enabled && (!visit.hasOwner || visit.matchesOwner(source)))
 		visit.noteHomeActivity(mwx_now_us(), false);
 	const uint8_t desiredWidth = onHome ? sc->sc_awdl_width.code :
 	    (onAway && visit.awayCenter ? visit.awayWidth : uint8_t(CMD_CBW_20MHZ));
@@ -14326,6 +14360,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	}
 	const auto &he = com->sc_awdl_he;
 	counts.visitTxUntil = com->sc_offchan.txUntil();
+	counts.visitTxNotBefore = com->sc_offchan.txNotBefore();
 	counts.offchan = com->sc_offchan.enabled;
 	counts.offchan2g = com->sc_offchan.twoGHz;
 	counts.offchanRxOpen = com->sc_offchan.openUnicast;

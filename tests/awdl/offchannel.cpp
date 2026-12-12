@@ -1010,4 +1010,154 @@ int main() {
         activePm.sc_offchan.visit(rActive, {157, 0, 157}, {149, UINT64_MAX, 60, 250, false, false, 80});
         assert(activePm.sc_offchan.consecutivePmFails == 0);
     }
+
+    // Unified SessionPlan owner matching & OffChannelSession dataChannel precedence over stale lastAwayData.
+    {
+        sim = {}; mwx_softc sc{};
+        auto &v = sc.sc_offchan;
+        v.home = 6;
+        v.twoGHz = true;
+        v.slots[0] = 149; v.slots[2] = 44;
+        v.lastAwayChannel = 44;
+        v.lastAwayData = sim.now - 100000;
+        v.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+        v.dataChannel = 149;
+        const auto p149 = v.plan(sim.now);
+        assert(p149.channel == 149 && p149.active);
+
+        const uint8_t owner[6] = {0x22, 0x20, 0xff, 0xcd, 0xe0, 0xfa};
+        const uint8_t bystander[6] = {0x3e, 0xb3, 0xc9, 0x3c, 0x8f, 0x0b};
+        memcpy(v.ownerMac, owner, 6);
+        v.hasOwner = true;
+        assert(v.matchesOwner(owner) && !v.matchesOwner(bystander));
+        v.hasOwner = false;
+        assert(!v.matchesOwner(owner));
+
+        // Discovery with suppressHomeBusyBlock (e.g. sparse secondary-social ch 44 trickle)
+        // is NOT secretly blocked by HAL's 3 s homeBusyUntil.
+        v.sessionMode = MtkAwdl::SessionMode::Discovery;
+        v.dataChannel = 0;
+        v.lastAwayData = 0;
+        v.homeSince = sim.now - 300000;
+        v.noteHomeActivity(sim.now - 10000);
+        MwxOffchannel::Visit blocked{};
+        assert(!v.due(sim.now, blocked));
+        v.suppressHomeBusyBlock = true;
+        assert(v.due(sim.now, blocked) && blocked.channel == 149);
+    }
+
+    // 2.4 GHz cross-band off-channel fixes:
+    // 1) Phase::Entering tolerates minor peer phase jitter without self-cancelling pm1/move.
+    // 2) Cancelled pm1 does not increment pmFail/fails yet still restores pm0.
+    // 3) 2.4 GHz home gets 35 ms pm1 budget (5 GHz remains 25 ms).
+    // 4) Early arrival sets visitTxNotBefore to slotStart - 1 ms, skips hold when already inside
+    //    a contiguous mask run, and clears immediately on noteAwayPeerRx().
+    {
+        constexpr uint64_t period = 65536;
+        const uint64_t cycle = period * 16;
+        const uint64_t base = cycle * 10;
+        const uint64_t slot9 = base + 9 * period;
+
+        mwx_softc sc{};
+        auto &v = sc.sc_offchan;
+        v.home = 6;
+        v.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+        v.peer = {0, base + 4 * cycle, uint32_t(period), 0x3e00, 149, 0xc1ff, 80}; // slots 9..13
+        v.homeSince = slot9 - 200000;
+
+        // Already inside contiguous run (slot 9 -> slot 10 both in mask): slotStartUS must be 0.
+        const auto insideRun = v.peer.nextRun(slot9 + 50000, 26000);
+        assert(insideRun.enterUS == slot9 + 50000 && insideRun.slotStartUS == 0);
+
+        // Entering 26 ms before slot 9: slotStartUS == slot9.
+        MwxOffchannel::Visit req{};
+        assert(v.due(slot9 - 26000, req) && req.aligned && req.channel == 149 && req.txStartUS == slot9);
+
+        // During Phase::Entering, +4 ms peer phase jitter must NOT cancel the visit,
+        // while a dropped slot (>65 ms away) still cancels cleanly.
+        v.phase = Phase::Entering;
+        v.away = 149;
+        v.visitEntryLeadUS = 26000;
+        v.peer.cyclePhaseUS = 4000; // shifted forward by 4 ms
+        const auto jitterPlan = v.plan(slot9 - 25000);
+        assert(jitterPlan.channel == 149 && jitterPlan.aligned);
+        v.peer.mask = 0x0001; // slot 9 gone; next slot is slot 0 (>400 ms away)
+        assert(!v.plan(slot9 - 25000).channel);
+
+        // 2.4 GHz pm1 timeout budget is 35 ms (vs 25 ms on 5 GHz).
+        sim = {}; sim.now = 5000000; sim.noAck = true; sim.pmAck = false;
+        mwx_softc pm2g{};
+        pm2g.sc_offchan.home = 6;
+        bool sent = false;
+        MwxVisitRadio r2g{&pm2g};
+        assert(r2g.pm1(sent) == ETIMEDOUT && sent && sim.now == 5035000);
+
+        // Cancelled pm1 must NOT increment pmFail or fails, and must still send pm0.
+        struct CancelPmRadio {
+            uint64_t t = 1000000;
+            MwxOffchannel::State *state;
+            unsigned pm0s = 0;
+            uint64_t now() const { return t; }
+            void sleepUntil(uint64_t end) { t = end; }
+            void servicePeer() {}
+            void waitPeerIdle() {}
+            int drain() { return 0; }
+            int pm1(bool &sentOut) { sentOut = true; state->cancelled = true; return EIO; }
+            void pm0() { ++pm0s; }
+            uint32_t filter() const { return 0; }
+            int move(MwxOffchannel::Channel, bool) { assert(false); return 0; }
+            void closeVisitRx() {}
+            void restore(uint32_t, uint8_t, bool = false) {}
+            void changed() {}
+            void resume() {}
+        };
+        MwxOffchannel::State cState{};
+        cState.enabled = cState.syncEnabled = true;
+        cState.home = 6;
+        cState.consecutivePmFails = 2;
+        CancelPmRadio cRadio{1000000, &cState, 0};
+        cState.visit(cRadio, {6, 0, 6}, {149, 1300000, 300, 60, true, true, 80, 1026000});
+        assert(cState.pmFail == 0 && cState.fails == 0 && cState.lastErr == 0 &&
+               cState.consecutivePmFails == 2 && cRadio.pm0s == 1);
+
+        // Early arrival sets visitTxNotBefore = slotStart - 1 ms, clears immediately on noteAwayPeerRx,
+        // and is zeroed on return.
+        struct EarlyTxRadio {
+            uint64_t t;
+            MwxOffchannel::State *state;
+            uint64_t observedNotBefore = 0;
+            bool wokeEarly = false;
+            uint64_t now() const { return t; }
+            void sleepUntil(uint64_t end) {
+                if (state->phase == Phase::Away && state->txNotBefore()) {
+                    wokeEarly = state->noteAwayPeerRx(149);
+                    assert(wokeEarly && state->txNotBefore() == 0);
+                    assert(!state->noteAwayPeerRx(149));
+                }
+                t = end;
+            }
+            void servicePeer() {}
+            void waitPeerIdle() {}
+            int drain() { return 0; }
+            int pm1(bool &sentOut) { sentOut = true; t += 2000; return 0; }
+            void pm0() {}
+            uint32_t filter() const { return 0; }
+            int move(MwxOffchannel::Channel, bool) { t += 11000; return 0; }
+            void closeVisitRx() {}
+            void restore(uint32_t, uint8_t, bool = false) {}
+            void changed() {
+                if (state->phase == Phase::Away)
+                    observedNotBefore = state->txNotBefore();
+            }
+            void resume() {}
+        };
+        MwxOffchannel::State eState{};
+        eState.enabled = eState.syncEnabled = true;
+        eState.home = 6;
+        EarlyTxRadio eRadio{slot9 - 26000, &eState, 0, false};
+        eState.visit(eRadio, {6, 0, 6}, {149, slot9 + 5 * period, 350, 60, true, true, 80, slot9});
+        // Arrived at slot9 - 13000 (2 ms pm1 + 11 ms move), so txNotBefore == slot9 - 1000.
+        assert(eRadio.observedNotBefore == slot9 - 1000 && eRadio.wokeEarly);
+        assert(eState.txNotBefore() == 0);
+    }
 }

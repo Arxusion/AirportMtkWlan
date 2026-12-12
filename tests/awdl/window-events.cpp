@@ -111,6 +111,9 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     void updateSessionState(const MtkAwdl::MacRadioProfile &, const MtkAwdl::SessionPlan &, uint64_t) {}
     void noteHomePreempt(uint8_t, const uint8_t *, uint64_t, uint8_t, uint64_t) {}
     const uint8_t *queuedUnicastPeer() const { return nullptr; }
+    uint8_t timingPeer[6]{};
+    bool autoTimingAllowed() const { return true; }
+    void bindTimingPeer(const uint8_t *mac, uint64_t) { memcpy(timingPeer, mac, sizeof(timingPeer)); }
     bool windowStopping = false, visiting = false;
     IOService *endProvider = nullptr;
     IOOptionBits endOptions = 0;
@@ -180,6 +183,31 @@ static void visitIntent() {
     assert(submit() && !i.controller.intent.peer.mask);
     i.lastCompletions.awayAck = {{0,0,0,0,0,2},149,fakeNow};
     assert(submit() && i.controller.intent.peer.mask == 2);
+    assert(i.controller.intent.hasOwner && i.controller.intent.ownerMac[5] == 2);
+    assert(i.timingPeer[5] == 2);
+    // Secondary social ch 44 sparse Low-Power trickle (S44-04: 149x4, 44x1, 6x1) with drx1s=0
+    // must NOT lock HomeSession(visits=0) and must set suppressHomeBusyBlock in Discovery.
+    {
+        MtkAWDLInterface s44;
+        s44.infraChannel = 44;
+        s44.activeChannel = 44;
+        s44.visitSlots[2] = 149;
+        fakeNow = 5000000;
+        auto &p = s44.observedPeers[0];
+        p.address[5] = 0xfa;
+        p.channel = 44; p.frames = 10;
+        p.lastFrameUS = p.lastScheduleUS = fakeNow;
+        p.lastDataRxUS = fakeNow - 100000; // <500ms immediate trickle, drx1s=0
+        p.sync.awPeriodTU = 16; p.sync.downCounterTU = 64;
+        p.sync.channels[0] = 44; p.sync.opClasses[0] = 128;
+        p.sync.channels[2] = p.sync.channels[3] = p.sync.channels[10] = p.sync.channels[11] = 149;
+        p.sync.opClasses[2] = p.sync.opClasses[3] = p.sync.opClasses[10] = p.sync.opClasses[11] = 128;
+        p.sync.channels[8] = 6; p.sync.opClasses[8] = 81;
+        assert(s44.serviceVisitPlan(&s44.controller));
+        assert(s44.controller.intent.sessionMode == MtkAwdl::SessionMode::Discovery);
+        assert(s44.controller.intent.suppressHomeBusyBlock);
+        assert(!s44.controller.intent.hasOwner);
+    }
     // TLV 35 AirDrop availability or active discovery/data channel sequence (>=4 social slots) also boosts discovery.
     i.masterIndicationHasAirDrop = true;
     assert(submit() && i.controller.intent.discoveryBoost);

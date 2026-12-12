@@ -241,6 +241,7 @@ class IOEthernetController;
 static void mwx_awdl_observe_he(struct mwx_softc *, struct mbuf *, uint8_t) {}
 static void mwx_awdl_diag_observe_action(struct mwx_softc *, struct mbuf *, uint8_t) {}
 static void mtkAwdlObserveAction(IOEthernetController *, mbuf *, uint32_t, int32_t) {}
+static void mtkAwdlTxCompleted(IOEthernetController *) {}
 struct ieee80211_rxinfo { uint32_t rxi_flags = 0; uint16_t rxi_chan = 0; int8_t rxi_rssi = 0; };
 struct ifqueue {
     std::deque<mbuf*> q;

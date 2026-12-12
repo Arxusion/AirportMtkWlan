@@ -239,6 +239,7 @@ struct BaTrace {
 struct AnnouncementCompletions {
     VisitTraffic awayAck{};
     uint64_t visitTxUntil = 0;
+    uint64_t visitTxNotBefore = 0;
     bool offchan = false, offchan2g = false, offchanRxOpen = false, offchanRxBa = false, offchanNormalSwitch = false, visitsAvailable = false;
     bool ch149Allowed = true, ch44Allowed = true, ch6Allowed = true;
     uint16_t dwellMs = 0, homeMs = 0;

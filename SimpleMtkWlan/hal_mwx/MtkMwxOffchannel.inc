@@ -69,6 +69,8 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
         auto &v = sc->sc_offchan;
         bzero(v.slots, sizeof(v.slots));
         v.syncEnabled = false;
+        v.hasOwner = false;
+        bzero(v.ownerMac, sizeof(v.ownerMac));
         v.lastAwayData = v.urgentUntil = v.homeBusyUntil = 0;
         if (v.phase == Phase::Home) return kIOReturnSuccess;
         mwx_offchan_cancel(sc);
@@ -156,7 +158,8 @@ struct MwxVisitRadio {
         const auto startUs = now();
         sent = mwx_send_null_pm(sc, 1) == 0;
         sc->sc_offchan_tag_pm = false;
-        const auto end = startUs + 25000;
+        const uint64_t pmBudgetUS = (sc->sc_offchan.home && sc->sc_offchan.home <= 14) ? 35000ULL : 25000ULL;
+        const auto end = startUs + pmBudgetUS;
         int err = EIO;
         u_int lastFree = freeBefore;
         uint64_t settledAt = 0;
@@ -368,6 +371,13 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
     auto &v = sc->sc_offchan;
     v.disallowCh149 = !mwx_offchan_allowed(sc, 149);
     v.syncEnabled = slots != nullptr;
+    if (slots && intent && intent->hasOwner) {
+        memcpy(v.ownerMac, intent->ownerMac, sizeof(v.ownerMac));
+        v.hasOwner = true;
+    } else {
+        v.hasOwner = false;
+        bzero(v.ownerMac, sizeof(v.ownerMac));
+    }
     if (!slots || !v.enabled) intent = nullptr;
     const auto now = mwx_now_us();
     const bool wasAligned = v.alignedVisit;
@@ -406,6 +416,8 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
     }
     if (v.sessionMode == MtkAwdl::SessionMode::HomeOnly ||
         v.sessionMode == MtkAwdl::SessionMode::HomeSession) {
+        v.lastAwayData = 0;
+        v.lastAwayChannel = 0;
         mwx_offchan_cancel(sc);
         return;
     }

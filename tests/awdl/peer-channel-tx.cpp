@@ -52,7 +52,7 @@ struct MtkAWDLInterface {
     uint32_t offchanMdnsToggle = 0;
     uint16_t announcementSequence{};
     uint8_t announcementFrame[2048]{};
-    bool visiting{}, dataPumpPending{}, ipv6Enabled = true;
+    bool visiting{}, dataPumpPending{}, txQueueBackpressured{}, ipv6Enabled = true;
     ItlAWDL::PeerWindowEvidence windowEvidence{};
     ItlAWDL::PeerSchedule peerSchedule{};
     ItlAWDL::PeerPauseState dataPause{};
@@ -340,4 +340,60 @@ int main() {
     iface.enqueue();
     pump();
     assert(!iface.dataQueued && radio.sent.back() == 157 && iface.heldVisit.timeUS == 0);
+
+    // Non-owner home packet must NOT spin-block in serviceData() when timingPeer is locked to another owner.
+    const uint8_t otherOwner[6] = {0x02, 9, 9, 9, 9, 9};
+    iface.currentSessionPlan = MtkAwdl::buildSessionPlan(
+        iface.buildRadioProfile(), true, false, 0, false, 80, nullptr, otherOwner);
+    assert(iface.currentSessionPlan.hasOwner);
+    memcpy(iface.timingPeer, otherOwner, 6);
+    iface.dataActivity.note(dst, nowUS);
+    iface.enqueue();
+    pump();
+    assert(!iface.dataQueued && radio.sent.back() == 157);
+    assert(memcmp(iface.timingPeer, otherOwner, 6) == 0);
+
+    // Early away-channel arrival (visitTxNotBefore > now) holds TX without dropping frames,
+    // schedules dataPump for the remaining wait, releases on boundary or early peer RX,
+    // and channelChanged resets any pending long wait back to 1 us.
+    iface.currentSessionPlan = {};
+    iface.dataQueued = 0;
+    iface.observedPeers[0] = {};
+    iface.observedPeers[1] = {};
+    iface.hear(0, 149, nowUS);
+    radio.allowAwayQos = true;
+    radio.counts.peerWcidActive = true;
+    radio.counts.peerChannel = 149;
+    radio.counts.peerBaState = MtkAwdl::PeerBaState::Active;
+    radio.counts.peerBaWinSize = 64;
+    radio.counts.peerBw = 80;
+    memcpy(radio.counts.peerMac, dst, 6);
+    radio.counts.dataInFlight = 0;
+    radio.counts.visitTxUntil = nowUS + 200000;
+    radio.counts.visitTxNotBefore = nowUS + 12000;
+    move(149);
+    const auto sentBeforeEarlyHold = radio.sent.size();
+    iface.enqueue();
+    pump();
+    assert(iface.dataQueued == 1 && radio.sent.size() == sentBeforeEarlyHold);
+    assert(iface.dataPumpPending && iface.pump.delay == 12000);
+    nowUS += 11999;
+    pump();
+    assert(iface.dataQueued == 1 && radio.sent.size() == sentBeforeEarlyHold);
+    assert(iface.dataPumpPending && iface.pump.delay == 100);
+    ++nowUS;
+    pump();
+    assert(!iface.dataQueued && radio.sent.size() == sentBeforeEarlyHold + 1 && radio.sent.back() == 149);
+    // Early peer RX clears visitTxNotBefore and releases queued TX immediately.
+    radio.counts.visitTxNotBefore = nowUS + 12000;
+    iface.enqueue();
+    pump();
+    assert(iface.dataQueued == 1 && iface.dataPumpPending && iface.pump.delay == 12000);
+    // Returning home while dataPumpPending holds a 12 ms delay resets timer to 1 us.
+    move(157);
+    assert(iface.dataPumpPending && iface.pump.delay == 1);
+    move(149);
+    radio.counts.visitTxNotBefore = 0;
+    pump();
+    assert(!iface.dataQueued && radio.sent.back() == 149);
 }

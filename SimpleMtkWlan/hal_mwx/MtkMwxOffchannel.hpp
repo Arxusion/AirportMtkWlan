@@ -26,13 +26,14 @@ struct Visit {
     bool active;
     bool aligned = false;
     uint8_t widthMhz = 20;
+    uint64_t txStartUS = 0;
 };
 
 struct State {
     Phase phase;
     bool enabled, syncEnabled, twoGHz, disallowCh149, openUnicast, normalSwitch, paused, cancelled, dwellTuned, homeTuned;
     uint8_t urgentChannel, lastAwayChannel;
-    uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn, visitEntryLeadUS;
+    uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn, visitEntryLeadUS, visitTxNotBefore;
     uint32_t managementVisit, awayMgmtInFlight;
     bool activeVisit, alignedVisit, discoveryBoost, lastSweepBoosted;
     MtkAwdl::VisitPeerWindow peer;
@@ -55,6 +56,8 @@ struct State {
     bool allowHomeData;
     uint16_t minHomeGapMs;
     bool suppressHomeBusyBlock;
+    uint8_t ownerMac[6];
+    bool hasOwner;
     uint64_t homeSince, lastHomeData, homeBusyUntil, retryAfter, discoveryRetryAfter;
     uint64_t infraWindowStartUS, infraBusyUntil;
     uint32_t infraWindowBytes;
@@ -63,6 +66,9 @@ struct State {
     uint32_t actionRx, localDataRx, dataAck, dataFailed;
     Latency enterTime, returnTime;
 
+    bool matchesOwner(const uint8_t *mac) const {
+        return hasOwner && mac && memcmp(ownerMac, mac, 6) == 0;
+    }
     uint8_t awayWidthMhz() const {
         if (phase != Phase::Away) return 20;
         if (awayWidth == 2) return 80;
@@ -84,6 +90,16 @@ struct State {
         return phase == Phase::Away && !cancelled && visitEnd > MtkAwdl::visitTxMarginUS ?
             visitEnd - MtkAwdl::visitTxMarginUS : 0;
     }
+    uint64_t txNotBefore() const {
+        return phase == Phase::Away && !cancelled ? visitTxNotBefore : 0;
+    }
+    bool noteAwayPeerRx(uint8_t ch) {
+        if (phase == Phase::Away && ch == away && visitTxNotBefore) {
+            visitTxNotBefore = 0;
+            return true;
+        }
+        return false;
+    }
     void clearManagement() {
         // A late TX_FREE from an earlier visit must not debit the current visit.
         if (++managementVisit == 0) ++managementVisit;
@@ -99,6 +115,7 @@ struct State {
         lastAwayChannel = ch;
         lastAwayData = now;
         if (phase == Phase::Away && ch == away && !cancelled) {
+            visitTxNotBefore = 0;
             const auto request = plan(now);
             if (request.channel == ch && request.active && request.end > visitEnd)
                 applyPlan(request);
@@ -119,11 +136,19 @@ struct State {
             auto run = peer.nextRun(now, phase == Phase::Away ? 0 : lead);
             // If we arrived on the away channel slightly ahead of the scheduled slot start
             // (because of entry lead), wait in place for it instead of cancelling the visit
-            // even if enterTime.last just shrank below the lead used to enter.
+            // even if enterTime.last just shrank below the lead used to enter. Also tolerate
+            // small peer phase jitter during Phase::Entering so an in-flight pm1/move is not
+            // self-cancelled mid-transition.
             const uint64_t arrivalLead = visitEntryLeadUS > lead ? visitEntryLeadUS : lead;
-            if (phase == Phase::Away && away == peer.channel &&
-                run.endUS && run.enterUS > now && run.enterUS - now <= arrivalLead)
-                run.enterUS = now;
+            if (away == peer.channel && run.endUS && run.enterUS > now) {
+                const uint64_t enteringSlack =
+                    (visitEntryLeadUS > lead ? visitEntryLeadUS - lead : 0) + 10000ULL;
+                const uint64_t maxEarly = phase == Phase::Away ? arrivalLead :
+                    (phase == Phase::Entering ?
+                        (enteringSlack > arrivalLead ? arrivalLead : enteringSlack) : 0);
+                if (maxEarly && run.enterUS - now <= maxEarly)
+                    run.enterUS = now;
+            }
             if (stayActive) {
                 const auto extended = peer.extendRun(now);
                 if (extended.endUS && (!run.endUS || run.enterUS > now || extended.endUS > run.endUS))
@@ -142,7 +167,7 @@ struct State {
                 (sessionMode == MtkAwdl::SessionMode::OffChannelSession ? 60 : 100);
             const uint8_t widthMhz = (peer.channel >= 36 && peer.widthMhz >= 40) ? peer.widthMhz : 20;
             return {peer.channel, run.endUS, dwellTuned ? dwellMs : uint16_t(maxVisitUS / 1000),
-                    clamp(homeTuned ? homeMs : gap, gap, 2000), true, true, widthMhz};
+                    clamp(homeTuned ? homeMs : gap, gap, 2000), true, true, widthMhz, run.slotStartUS};
         }
 
         // Weight discovery by the host plan. Give a less frequent social channel
@@ -166,13 +191,17 @@ struct State {
             if (count) target = others[(sweepVisits / 4) % count];
         }
         const bool urgent = accepts(urgentChannel) && now < urgentUntil;
-        const bool data = accepts(lastAwayChannel) && lastAwayData && now - lastAwayData < 2000000;
+        const bool sessionTarget = sessionMode == MtkAwdl::SessionMode::OffChannelSession &&
+            accepts(dataChannel);
+        const bool data = accepts(lastAwayChannel) && lastAwayData && now - lastAwayData < 2000000 &&
+            (!sessionTarget || lastAwayChannel == dataChannel);
         if (urgent) target = urgentChannel;
+        else if (sessionTarget) target = dataChannel;
         else if (data) target = lastAwayChannel;
         else if (phase != Phase::Home && memchr(slots, away, sizeof(slots)) && accepts(away))
             target = away;
 
-        const bool boost = discoveryBoost || urgent || data;
+        const bool boost = discoveryBoost || urgent || data || sessionTarget;
         const bool busyInfra = infraBusy(now);
         // Including two 9 ms moves, the boosted cadence covers the 3+2-slot discovery
         // sequence across all 32/32 phases in at most two visits while leaving ~60% for
@@ -269,6 +298,7 @@ struct State {
         const auto target = request.channel;
         const Channel visitChannel = visitOverride.primary ? visitOverride : Channel{target, 0, target};
         visitEntryLeadUS = entryLead(target);
+        visitTxNotBefore = 0;
         latestReturn = radio.now() + maxVisitUS - returnMarginUS;
         applyPlan(request);
         cancelled = false;
@@ -286,8 +316,12 @@ struct State {
         if (!error && !cancelled) {
             error = radio.pm1(pmSent);
             if (error) {
-                ++pmFail;
-                pmFailed = true;
+                if (!cancelled) {
+                    ++pmFail;
+                    pmFailed = true;
+                } else {
+                    error = 0;
+                }
             } else {
                 consecutivePmFails = 0;
             }
@@ -309,8 +343,18 @@ struct State {
                 if (alignedVisit) ++peerVisits;
                 else ++sweepVisits;
                 awaySince = radio.now();
+                if (request.aligned && request.txStartUS > awaySince + 1000ULL) {
+                    const uint64_t targetStart = request.txStartUS - 1000ULL;
+                    const uint64_t maxHold = awaySince + visitEntryLeadUS;
+                    visitTxNotBefore = targetStart < maxHold ? targetStart : maxHold;
+                } else {
+                    visitTxNotBefore = 0;
+                }
                 const uint64_t dwellEnd = awaySince + uint64_t(visitDwellMs) * 1000;
                 if (dwellEnd < visitEnd) visitEnd = dwellEnd;
+                if (visitTxNotBefore && visitEnd > MtkAwdl::visitTxMarginUS &&
+                    visitTxNotBefore >= visitEnd - MtkAwdl::visitTxMarginUS)
+                    visitTxNotBefore = 0;
                 radio.changed();
                 while (!cancelled && radio.now() < visitEnd) {
                     radio.servicePeer();
@@ -320,6 +364,7 @@ struct State {
                 radio.waitPeerIdle();
             }
             // A timed-out switch may still complete in firmware. Restore home even then.
+            visitTxNotBefore = 0;
             phase = Phase::Leaving;
             radio.changed();
             (void)radio.drain();
@@ -360,9 +405,10 @@ struct State {
             } else {
                 retryAfter = finished + retryUS;
             }
-        } else {
+        } else if (!cancelled) {
             consecutivePmFails = 0;
         }
+        visitTxNotBefore = 0;
         phase = Phase::Home;
         away = 0;
         awayWidth = 0;

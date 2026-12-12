@@ -140,10 +140,12 @@ struct RxReorder {
     // an MPDU awaiting retransmission across a peer's 65.5 ms social-channel hop
     // is not prematurely skipped and later dropped as DropOld.
     static constexpr uint64_t gapTimeoutUS = 150000;
-    static constexpr uint16_t resyncZeroThreshold = 8;
-    static constexpr uint16_t resyncFarThreshold = 16;
+    static constexpr uint16_t resyncZeroThreshold = 6;
+    static constexpr uint16_t resyncFarThreshold = 3;
+    static constexpr uint16_t resyncMaxStep = 16;
     Packet frames[baWindow] = {};
-    uint16_t head = 0, window = 0, queued = 0, consecutiveDropOld = 0;
+    uint16_t head = 0, window = 0, queued = 0, consecutiveDropOld = 0, lastDropOldSn = 0;
+    bool hasLastDropOldSn = false;
     uint64_t gapSince = 0;
 
     static uint16_t distance(uint16_t sn, uint16_t from) { return (sn - from) & 0xfff; }
@@ -179,6 +181,7 @@ struct RxReorder {
     template <typename Deliver>
     void bar(uint16_t ssn, uint64_t now, Deliver deliver) {
         consecutiveDropOld = 0;
+        hasLastDropOldSn = false;
         advance(ssn, deliver);
         contiguous(now, deliver);
     }
@@ -190,25 +193,45 @@ struct RxReorder {
         const auto delta = distance(sn, head);
         if (!window || delta >= 2048) {
             // Within a single BA agreement, consumed sequence numbers must never move
-            // head backwards or be re-delivered. Keep DropOld and signal Desync only so
-            // the caller can send DELBA and let the peer renegotiate a fresh SSN via ADDBA.
+            // head backwards or be re-delivered. Require strictly advancing sequence
+            // numbers before signaling Desync so duplicate old SNs never trigger recovery,
+            // while a short randomized-SN reconnect burst heals within 3 advancing frames.
             const uint16_t behind = distance(head, sn);
-            const bool zeroReset = sn <= 4 && behind > 0;
+            const bool zeroReset = sn <= 8 && behind > 0;
             const bool farDesync = behind > baWindow;
             bool desync = false;
             if (window && !queued && (zeroReset || farDesync)) {
-                const uint16_t limit = zeroReset ? resyncZeroThreshold : resyncFarThreshold;
-                if (++consecutiveDropOld >= limit) {
+                const uint16_t limit = farDesync ? resyncFarThreshold : resyncZeroThreshold;
+                if (!hasLastDropOldSn) {
+                    lastDropOldSn = sn;
+                    hasLastDropOldSn = true;
+                    consecutiveDropOld = 1;
+                } else {
+                    const uint16_t step = distance(sn, lastDropOldSn);
+                    if (step == 0) {
+                        // Duplicate old SN: do not advance desync counter.
+                    } else if (step <= resyncMaxStep) {
+                        lastDropOldSn = sn;
+                        ++consecutiveDropOld;
+                    } else {
+                        lastDropOldSn = sn;
+                        consecutiveDropOld = 1;
+                    }
+                }
+                if (consecutiveDropOld >= limit) {
                     consecutiveDropOld = 0;
+                    hasLastDropOldSn = false;
                     desync = true;
                 }
             } else {
                 consecutiveDropOld = 0;
+                hasLastDropOldSn = false;
             }
             discard(packet);
             return desync ? ReceiveOutcome::Desync : ReceiveOutcome::DropOld;
         }
         consecutiveDropOld = 0;
+        hasLastDropOldSn = false;
         if (delta >= window)
             advance((sn - window + 1) & 0xfff, deliver);
         auto &entry = frames[sn % baWindow];
@@ -228,6 +251,7 @@ struct RxReorder {
         while (queued)
             advance((head + 1) & 0xfff, deliver);
         consecutiveDropOld = 0;
+        hasLastDropOldSn = false;
         gapSince = 0;
     }
 

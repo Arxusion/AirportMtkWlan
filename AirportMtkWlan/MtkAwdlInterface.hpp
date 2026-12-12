@@ -148,6 +148,8 @@ private:
     uint8_t publishedSessionWidth = 0;
     uint8_t publishedSocial5G = 0;
     bool publishedAllowHomeData = true;
+    uint8_t publishedSessionOwner[6] = {};
+    bool publishedHasOwner = false;
     bool sessionStatePublished = false;
     MtkAwdl::BaTrace sessionTrace;
     uint32_t homeLockEpisodes = 0;
@@ -201,6 +203,8 @@ private:
     bool txQueueBackpressured = false;
     uint32_t txQueueStalls = 0;
     uint32_t txQueueWakeups = 0;
+    uint32_t publishedTxQueueStalls = 0;
+    uint32_t publishedTxQueueWakeups = 0;
     uint32_t dataEct1Cleared = 0;
     uint64_t appliedHardwareMac = 0;
     bool hardwareMacActive = false;
@@ -290,6 +294,10 @@ private:
     void reviewPeers(uint64_t);
     void publishTimingPeer();
     bool autoTimingAllowed() const;
+    bool timingPeerLockedBySession(const uint8_t *candidate) const {
+        return currentSessionPlan.hasOwner && candidate &&
+            !currentSessionPlan.matchesOwner(candidate);
+    }
     const uint8_t *queuedUnicastPeer() const;
     void bindTimingPeer(const uint8_t *mac, uint64_t now);
     uint64_t timingPeerBoundUS = 0;

@@ -1111,8 +1111,10 @@ static void testRxBaRecoveryAndSticky()
 
     // RxReorder auto-resync:
     // - Late A-MPDU retransmissions within baWindow behind head must NEVER resync/tear down BA.
-    // - Genuine zero-reset (ADDBA ssn=2 followed by 8 consecutive sn=0) resyncs and delivers.
-    // - Far desync (> baWindow behind head for 16 consecutive frames) resyncs and delivers.
+    // - Repeated identical old SNs must NEVER trigger Desync or roll back head.
+    // - Genuine near-zero reset (advancing SNs 0..5 behind head <= baWindow) signals Desync on 6th advancing SN.
+    // - Far randomized-SN reconnect (> baWindow behind head, e.g. head=896 -> sn=3665,3666,3667)
+    //   signals Desync on the 3rd strictly advancing SN (tolerating retries of the same SN).
     {
         MtkAwdl::RxReorder<int> r{};
         r.head = 820;
@@ -1125,28 +1127,47 @@ static void testRxBaRecoveryAndSticky()
             assert(r.receive(100 + i, uint16_t(810 + (i % 8)), uint64_t(1000 + i * 100), del, dis) == O::DropOld);
         assert(delivered.empty() && discarded.size() == 20 && r.head == 820);
 
+        // Identical duplicate old SN (0 or 500) repeated 20 times must NEVER trigger Desync.
         r = {};
-        r.head = 2;
+        r.head = 20;
         r.window = 64;
         delivered.clear(); discarded.clear();
-        for (int i = 0; i < 7; ++i)
+        for (int i = 0; i < 20; ++i)
             assert(r.receive(10 + i, 0, uint64_t(1000 + i * 1000), del, dis) == O::DropOld);
-        assert(delivered.empty() && discarded.size() == 7 && r.head == 2);
-        // Repeated old SN must never roll back head or deliver duplicate old packets;
-        // it discards and signals Desync so the caller can trigger DELBA renegotiation.
-        assert(r.receive(17, 0, 8000, del, dis) == O::Desync);
-        assert(delivered.empty() && discarded.size() == 8 && r.head == 2);
-        assert(r.receive(18, 2, 9000, del, dis) == O::InOrder);
-        assert((delivered == std::vector<int>{18}) && r.head == 3);
+        assert(delivered.empty() && discarded.size() == 20 && r.head == 20);
 
+        // Genuine near-zero reset (6 strictly advancing SNs 0..5 behind head=20) triggers Desync without rolling back head.
+        r = {};
+        r.head = 20;
+        r.window = 64;
+        delivered.clear(); discarded.clear();
+        for (uint16_t sn = 0; sn < 5; ++sn)
+            assert(r.receive(10 + sn, sn, uint64_t(1000 + sn * 1000), del, dis) == O::DropOld);
+        assert(r.receive(15, 5, 6000, del, dis) == O::Desync);
+        assert(delivered.empty() && discarded.size() == 6 && r.head == 20);
+        assert(r.receive(18, 20, 9000, del, dis) == O::InOrder);
+        assert((delivered == std::vector<int>{18}) && r.head == 21);
+
+        // Identical duplicate far-old SN (500) repeated 20 times must NEVER trigger Desync.
         r = {};
         r.head = 1000;
         r.window = 64;
         delivered.clear(); discarded.clear();
-        for (int i = 0; i < 15; ++i)
+        for (int i = 0; i < 20; ++i)
             assert(r.receive(200 + i, 500, uint64_t(1000 + i * 100), del, dis) == O::DropOld);
-        assert(r.receive(215, 500, 3000, del, dis) == O::Desync);
-        assert(delivered.empty() && discarded.size() == 16 && r.head == 1000);
+        assert(delivered.empty() && discarded.size() == 20 && r.head == 1000);
+
+        // Far randomized-SN reconnect burst (head=896, new session sn=3665, 3666, 3666(retry), 3667):
+        // heals on the 3rd distinct advancing SN (3667) without rolling back head or delivering old frames.
+        r = {};
+        r.head = 896;
+        r.window = 64;
+        delivered.clear(); discarded.clear();
+        assert(r.receive(301, 3665, 1000, del, dis) == O::DropOld);
+        assert(r.receive(302, 3666, 1100, del, dis) == O::DropOld);
+        assert(r.receive(303, 3666, 1200, del, dis) == O::DropOld); // MAC retry does not advance or reset count
+        assert(r.receive(304, 3667, 1300, del, dis) == O::Desync);
+        assert(delivered.empty() && discarded.size() == 4 && r.head == 896);
 
         // ReorderEntry carries original (rxChannel, rxTimeUS) through buffered release & expire.
         MtkAwdl::RxReorder<MtkAwdl::ReorderEntry<int>> meta{};

@@ -113,6 +113,7 @@ struct VisitTraffic {
 
 struct VisitRun {
     uint64_t enterUS, endUS;
+    uint64_t slotStartUS = 0;
 };
 
 inline uint64_t visitEntryLead(uint32_t lastEnterUS, uint8_t homeChannel, uint8_t targetChannel)
@@ -134,6 +135,7 @@ struct VisitPeerWindow {
     uint16_t awayMask = 0;
     uint8_t widthMhz = 20;
     uint8_t channels[16] = {};
+    uint8_t address[6] = {};
 
     unsigned slotCount() const {
         unsigned n = 0;
@@ -147,19 +149,25 @@ struct VisitPeerWindow {
         if (!mask || !periodUS || now >= validUntilUS) return {};
         const uint64_t look = now + lead;
         const uint64_t cycle = uint64_t(periodUS) * 16;
+        const uint64_t curPhase = (now % cycle + cycle - cyclePhaseUS) % cycle;
+        const unsigned curSlot = unsigned(curPhase / periodUS);
         const uint64_t phase = (look % cycle + cycle - cyclePhaseUS) % cycle;
         unsigned slot = unsigned(phase / periodUS);
         uint64_t end = look + periodUS - phase % periodUS;
         uint64_t enter = now;
+        const bool alreadyOnChannel = (mask & (1u << curSlot)) != 0 &&
+            (slot == curSlot || (lead < periodUS && slot == ((curSlot + 1) & 15)));
+        uint64_t slotStart = alreadyOnChannel ? 0 : (look - phase % periodUS);
         while (!(mask & (1u << slot))) {
             enter = end - lead;
+            slotStart = end;
             end += periodUS;
             slot = (slot + 1) & 15;
         }
         for (unsigned i = 1; i < 16 && (mask & (1u << ((slot + i) & 15))); ++i)
             end += periodUS;
         if (end > validUntilUS) end = validUntilUS;
-        return enter < end ? VisitRun{enter, end} : VisitRun{};
+        return enter < end ? VisitRun{enter, end, slotStart} : VisitRun{};
     }
 
     // While already on the peer's channel with active traffic, allow staying across
@@ -189,6 +197,8 @@ struct VisitIntent {
     bool allowHomeData = true;
     uint16_t minHomeGapMs = 100;
     bool suppressHomeBusyBlock = false;
+    uint8_t ownerMac[6] = {};
+    bool hasOwner = false;
 };
 
 inline bool discoveryBoostActive(const uint8_t (&slots)[16], uint8_t infraChannel, bool twoGHz,
@@ -293,12 +303,16 @@ bool peerReachableOnHome(const Observations &peers, const Observation &peer,
     return classifyPeer(peers, peer.address, radio, now).isSameChannel();
 }
 
+constexpr uint64_t visitOwnerStickyUS = 1500000ULL;
+
 template <class Observations>
 VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile &radio,
-                                const VisitTraffic &ack, const VisitTraffic &held, uint64_t now) {
+                                const VisitTraffic &ack, const VisitTraffic &held, uint64_t now,
+                                const uint8_t *preferredOwner = nullptr) {
     VisitPeerWindow best{};
     uint64_t latest = 0;
     uint64_t bestScheduleUS = 0;
+    bool selectedStickyOwner = false;
     bool selectedHeld = false;
     bool selectedActiveData = false;
     for (const auto &p : peers) {
@@ -324,20 +338,28 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile
         if (ack.matches(p.address, target) && ack.timeUS > active) active = ack.timeUS;
         uint64_t until = active ? active + visitPeerFreshUS : 0;
         const bool hasActiveData = until && now < until;
+        const bool isStickyOwner = preferredOwner &&
+            !memcmp(p.address, preferredOwner, 6) &&
+            hasActiveData && now >= active && now - active < visitOwnerStickyUS;
         if (pending) {
             if (held.timeUS + peerTxHoldUS > until) until = held.timeUS + peerTxHoldUS;
             if (held.timeUS > active) active = held.timeUS;
         }
         // Only follow off-channel (including dominant-social 149/80x11) peers that
-        // actually have active away data or pending TX with this Mac. Sustained active
-        // data takes priority over a single held TX frame to a different idle peer.
+        // actually have active away data or pending TX with this Mac. An active
+        // OffChannelSession owner with recent traffic (<1.5 s) keeps ownership
+        // against bystander bursts on the same social channel, while still handing
+        // off promptly once idle.
         if (now >= until) continue;
-        if (selectedActiveData && !hasActiveData) continue;
-        if (selectedActiveData == hasActiveData) {
-            if (selectedHeld && !pending) continue;
-            if (selectedHeld == pending &&
-                (active < latest || (active == latest && p.lastScheduleUS <= bestScheduleUS)))
-                continue;
+        if (selectedStickyOwner && !isStickyOwner) continue;
+        if (selectedStickyOwner == isStickyOwner) {
+            if (selectedActiveData && !hasActiveData) continue;
+            if (selectedActiveData == hasActiveData) {
+                if (selectedHeld && !pending) continue;
+                if (selectedHeld == pending &&
+                    (active < latest || (active == latest && p.lastScheduleUS <= bestScheduleUS)))
+                    continue;
+            }
         }
         uint16_t mask = 0, awayMask = 0;
         for (unsigned i = 0; i < 16; ++i) {
@@ -353,10 +375,12 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile
         const uint8_t widthMhz = advertisedChannelWidth(p.sync.channels, p.sync.opClasses, target);
         best = {(end % cycle + cycle - uint64_t(next) * period) % cycle,
                 until < scheduleEnd ? until : scheduleEnd, period, mask, target, awayMask,
-                widthMhz > cls.preferredWidthMhz ? widthMhz : cls.preferredWidthMhz, {}};
+                widthMhz > cls.preferredWidthMhz ? widthMhz : cls.preferredWidthMhz, {}, {}};
         memcpy(best.channels, p.sync.channels, sizeof(best.channels));
+        memcpy(best.address, p.address, sizeof(best.address));
         latest = active;
         bestScheduleUS = p.lastScheduleUS;
+        selectedStickyOwner = isStickyOwner;
         selectedHeld = pending;
         selectedActiveData = hasActiveData;
     }
@@ -366,13 +390,13 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile
 template <class Observations>
 VisitPeerWindow activeVisitPeer(const Observations &peers, uint8_t home, bool twoGHz,
                                const VisitTraffic &ack, const VisitTraffic &held, uint64_t now,
-                               bool homeAllowed = true) {
+                               bool homeAllowed = true, const uint8_t *preferredOwner = nullptr) {
     MacRadioProfile radio{};
     radio.homeChannel = home;
     radio.homeAllowed = homeAllowed;
     radio.offchanEnabled = true;
     radio.allow2GVisits = twoGHz;
-    return activeVisitPeer(peers, radio, ack, held, now);
+    return activeVisitPeer(peers, radio, ack, held, now, preferredOwner);
 }
 
 inline bool holdPeerTx(uint8_t wanted, uint8_t physical,
