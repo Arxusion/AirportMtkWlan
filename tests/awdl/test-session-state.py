@@ -797,6 +797,158 @@ int main() {
         const auto handedOff = activeVisitPeer(peers, r44, {}, {}, now, uploader);
         assert(handedOff.channel == 149 && memcmp(handedOff.address, bystander, 6) == 0);
     }
+
+    // 24. Probe-Then-Commit state machine: breaks Tier 0 self-blinding deadlock on non-social 5 GHz
+    //     (e.g. ch 157/80 with 149/80x11 + 157/80x4) and 2.4 GHz (ch 1/6), while preserving G2-1b/G2-9
+    //     HomeFallback when the advertised social channel stays silent across bounded visits.
+    {
+        // 24a. 5G ch 157/80 real iPhone (149/80x11 + 157/80x4 + 6/20x1) streaming on 157 first
+        //      (drx1s=60): previously deadlocked in HomeSession(157, visits=0). With AwayProbeTracker,
+        //      enters Probing(149) -> OffChannelSession(149/80, allowHomeData=true) -> Visit #1 hears
+        //      ch 149 RX -> ConfirmedAway.
+        MacRadioProfile r157{};
+        r157.homeChannel = 157; r157.homeWidthMhz = 80; r157.homeAllowed = true; r157.offchanEnabled = true;
+        Obs p157[2]{};
+        memcpy(p157[0].address, iphone, 6);
+        p157[0].channel = 157; p157[0].frames = 80;
+        p157[0].lastFrameUS = p157[0].lastScheduleUS = p157[0].lastDataRxUS = now;
+        p157[0].drx1s = 60;
+        p157[0].sync.awPeriodTU = 16; p157[0].sync.downCounterTU = 64;
+        for (int s : {0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13}) {
+            p157[0].sync.channels[s] = 149; p157[0].sync.opClasses[s] = 128;
+        }
+        for (int s : {6, 7, 14, 15}) {
+            p157[0].sync.channels[s] = 157; p157[0].sync.opClasses[s] = 128;
+        }
+        p157[0].sync.channels[8] = 6; p157[0].sync.opClasses[8] = 81;
+
+        AwayProbeTracker probe{};
+        probe.update(p157, r157, nullptr, 0, nullptr, 0, 0, nullptr, false, 157, now);
+        assert(probe.status == AwayProbeStatus::Probing && probe.targetChannel == 149 &&
+               probe.probesStarted == 1);
+        const auto clsProbe = classifyPeer(p157, iphone, r157, now, &probe);
+        assert(clsProbe.locality == PeerLocality::OffChannel5G && clsProbe.preferredChannel == 149 &&
+               clsProbe.preferredWidthMhz == 80 && clsProbe.dominantSocial);
+        assert(peerTxChannel(p157, iphone, r157, 157, now, &probe) == 149);
+        const auto winProbe = activeVisitPeer(p157, r157, {}, {}, now, nullptr, &probe);
+        assert(winProbe.channel == 149 && winProbe.widthMhz == 80 && winProbe.slotCount() == 11 &&
+               winProbe.validUntilUS <= now + awayProbeMaxWindowUS);
+        const auto planProbe = buildSessionPlan(r157, false, true, winProbe.channel, true,
+                                                winProbe.widthMhz, winProbe.channels, winProbe.address);
+        assert(planProbe.policy.mode == SessionMode::OffChannelSession &&
+               planProbe.dataChannel == 149 && planProbe.allowHomeData && planProbe.allowAwayVisits);
+
+        // Visit #1 reaches 149 and hears real iPhone data -> ConfirmedAway!
+        const uint64_t tAway = now + 250000ULL;
+        memcpy(p157[1].address, iphone, 6);
+        p157[1].channel = 149; p157[1].frames = 10;
+        p157[1].lastFrameUS = p157[1].lastScheduleUS = p157[1].lastDataRxUS = tAway;
+        p157[1].drx1s = 40;
+        p157[1].sync = p157[0].sync;
+        assert(probe.noteAwayActivity(iphone, 149));
+        assert(probe.status == AwayProbeStatus::ConfirmedAway && probe.probesConfirmedAway == 1);
+        probe.update(p157, r157, nullptr, 0, nullptr, 0, 0, iphone, true, 149, tAway);
+        assert(probe.status == AwayProbeStatus::ConfirmedAway);
+        const auto clsConfirmed = classifyPeer(p157, iphone, r157, tAway, &probe);
+        assert(clsConfirmed.locality == PeerLocality::OffChannel5G && clsConfirmed.preferredChannel == 149);
+
+        // Reverse AirDrop (Mac -> iPhone on 157): home TX ACK alone triggers Probing(149) too.
+        AwayProbeTracker revProbe{};
+        Obs p157Rev[1] = {p157[0]};
+        p157Rev[0].lastDataRxUS = 0; p157Rev[0].drx1s = 0;
+        revProbe.update(p157Rev, r157, iphone, now, nullptr, 0, 0, nullptr, false, 157, now);
+        assert(revProbe.status == AwayProbeStatus::Probing && revProbe.targetChannel == 149);
+        assert(activeVisitPeer(p157Rev, r157, {}, {}, now, nullptr, &revProbe).channel == 149);
+
+        // 24b. G2-1b / G2-9 liar on 2.4 GHz ch 6 (advertises 149/80x15 + 6/20x1 while streaming
+        //      drx1s=50 strictly on ch 6, ZERO packets on 149): runs bounded visits, transitions to
+        //      HomeFallback, locks HomeSession(6/20, visits=0), stays stable across sustained stream,
+        //      and resets cleanly to Idle once home goes idle for >= 6 s.
+        MacRadioProfile r6{};
+        r6.homeChannel = 6; r6.homeWidthMhz = 20; r6.homeAllowed = true; r6.offchanEnabled = true;
+        Obs liar[2]{};
+        memcpy(liar[0].address, iphone, 6);
+        liar[0].channel = 6; liar[0].frames = 200;
+        liar[0].lastFrameUS = liar[0].lastScheduleUS = liar[0].lastDataRxUS = now;
+        liar[0].drx1s = 50;
+        liar[0].sync.awPeriodTU = 16; liar[0].sync.downCounterTU = 64;
+        for (int s = 0; s < 16; ++s) {
+            liar[0].sync.channels[s] = (s == 8) ? 6 : 149;
+            liar[0].sync.opClasses[s] = (s == 8) ? 81 : 128;
+        }
+        AwayProbeTracker liarProbe{};
+        liarProbe.update(liar, r6, nullptr, 0, nullptr, 0, 0, nullptr, false, 6, now);
+        assert(liarProbe.status == AwayProbeStatus::Probing && liarProbe.targetChannel == 149);
+        assert(classifyPeer(liar, iphone, r6, now, &liarProbe).locality == PeerLocality::OffChannel5G);
+        assert(activeVisitPeer(liar, r6, {}, {}, now, nullptr, &liarProbe).channel == 149);
+
+        // Simulate 2 completed quiet visits to ch 149 over 1.85 s while ch 6 keeps streaming.
+        liarProbe.noteRadioState(true, 149);
+        liarProbe.noteRadioState(false, 6);
+        liarProbe.noteRadioState(true, 149);
+        liarProbe.noteRadioState(false, 6);
+        const uint64_t tFallback = now + awayProbeMinWindowUS + 50000ULL;
+        liar[0].lastFrameUS = liar[0].lastScheduleUS = liar[0].lastDataRxUS = tFallback;
+        liarProbe.update(liar, r6, nullptr, 0, nullptr, 0, 0, nullptr, false, 6, tFallback);
+        assert(liarProbe.status == AwayProbeStatus::HomeFallback && liarProbe.probesFellBackHome == 1);
+        const auto clsFallback = classifyPeer(liar, iphone, r6, tFallback, &liarProbe);
+        assert(clsFallback.locality == PeerLocality::SameChannel && clsFallback.preferredChannel == 6 &&
+               !clsFallback.dominantSocial);
+        assert(!activeVisitPeer(liar, r6, {}, {}, tFallback, nullptr, &liarProbe).mask);
+
+        // Stays in HomeFallback without periodic re-probe hiccups while home transfer continues.
+        const uint64_t tStillStreaming = tFallback + 12000000ULL;
+        liar[0].lastFrameUS = liar[0].lastScheduleUS = liar[0].lastDataRxUS = tStillStreaming;
+        liarProbe.update(liar, r6, nullptr, 0, nullptr, 0, 0, nullptr, false, 6, tStillStreaming);
+        assert(liarProbe.status == AwayProbeStatus::HomeFallback && liarProbe.probesStarted == 1);
+
+        // Once home goes idle for >= sessionPeerFreshUS (6 s), HomeFallback resets cleanly to Idle.
+        const uint64_t tIdleAfter = tStillStreaming + sessionPeerFreshUS + 100000ULL;
+        liar[0].lastFrameUS = liar[0].lastScheduleUS = tIdleAfter;
+        liarProbe.update(liar, r6, nullptr, 0, nullptr, 0, 0, nullptr, false, 6, tIdleAfter);
+        assert(liarProbe.status == AwayProbeStatus::Idle);
+
+        // 24c. Idle bystander with dominant 149/80x11 schedule and ZERO home/away traffic
+        //      must NEVER start a probe or hijack the radio.
+        Obs quiet[1] = {p157[0]};
+        quiet[0].lastDataRxUS = 0; quiet[0].drx1s = 0;
+        AwayProbeTracker quietProbe{};
+        quietProbe.update(quiet, r157, nullptr, 0, nullptr, 0, 0, nullptr, false, 157, now);
+        assert(quietProbe.status == AwayProbeStatus::Idle && quietProbe.probesStarted == 0);
+        assert(!activeVisitPeer(quiet, r157, {}, {}, now, nullptr, &quietProbe).mask);
+
+        // 24d. Active OffChannelSession owned by peer A blocks peer B from starting a home probe.
+        AwayProbeTracker blockedProbe{};
+        blockedProbe.update(p157, r157, nullptr, 0, nullptr, 0, 0, ipad, false, 157, now);
+        assert(blockedProbe.status == AwayProbeStatus::Idle && blockedProbe.probesStarted == 0);
+
+        // 24e. Home ch 44 with genuine same-AP peer (44/80x8 + 149/80x7 -> dominantSocial=0)
+        //      never starts a probe.
+        MacRadioProfile r44{};
+        r44.homeChannel = 44; r44.homeWidthMhz = 80; r44.homeAllowed = true; r44.offchanEnabled = true;
+        Obs same44[1]{};
+        memcpy(same44[0].address, iphone, 6);
+        same44[0].channel = 44; same44[0].frames = 80;
+        same44[0].lastFrameUS = same44[0].lastScheduleUS = same44[0].lastDataRxUS = now;
+        same44[0].drx1s = 60;
+        for (int s : {0, 1, 2, 3, 8, 9, 10, 11}) { same44[0].sync.channels[s] = 44; same44[0].sync.opClasses[s] = 128; }
+        for (int s : {4, 5, 6, 7, 12, 13, 14}) { same44[0].sync.channels[s] = 149; same44[0].sync.opClasses[s] = 128; }
+        same44[0].sync.channels[15] = 6; same44[0].sync.opClasses[15] = 81;
+        AwayProbeTracker probe44{};
+        probe44.update(same44, r44, nullptr, 0, nullptr, 0, 0, nullptr, false, 44, now);
+        assert(probe44.status == AwayProbeStatus::Idle && probe44.probesStarted == 0);
+        assert(classifyPeer(same44, iphone, r44, now, &probe44).locality == PeerLocality::SameChannel);
+
+        // 24f. Hard wall-time cap (3.2 s) resolves Probing -> HomeFallback even if PM1 delayed visits.
+        liar[0].lastFrameUS = liar[0].lastScheduleUS = liar[0].lastDataRxUS = now;
+        AwayProbeTracker capProbe{};
+        capProbe.update(liar, r6, nullptr, 0, nullptr, 0, 0, nullptr, false, 6, now);
+        assert(capProbe.status == AwayProbeStatus::Probing);
+        const uint64_t tCap = now + awayProbeMaxWindowUS;
+        liar[0].lastFrameUS = liar[0].lastScheduleUS = tCap;
+        capProbe.update(liar, r6, nullptr, 0, nullptr, 0, 0, nullptr, false, 6, tCap);
+        assert(capProbe.status == AwayProbeStatus::HomeFallback && capProbe.probesFellBackHome == 1);
+    }
 }
 """
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-session-") as directory:

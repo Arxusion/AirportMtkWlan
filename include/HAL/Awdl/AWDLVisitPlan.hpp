@@ -70,10 +70,11 @@ inline bool sequenceContainsChannel(const uint8_t (&channels)[16], uint8_t chann
 // SameChannel peers ALWAYS route to home; OffChannel peers route to their social channel.
 template <class Observations>
 uint8_t peerTxChannel(const Observations &peers, const uint8_t *dst,
-                      const MacRadioProfile &radio, uint8_t physical, uint64_t now)
+                      const MacRadioProfile &radio, uint8_t physical, uint64_t now,
+                      const AwayProbeTracker *probe = nullptr)
 {
     if (dst[0] & 1) return 0;
-    const auto cls = classifyPeer(peers, dst, radio, now);
+    const auto cls = classifyPeer(peers, dst, radio, now, probe);
     if (cls.isSameChannel())
         return radio.homeChannel;
     if (cls.isOffChannel()) {
@@ -308,7 +309,8 @@ constexpr uint64_t visitOwnerStickyUS = 1500000ULL;
 template <class Observations>
 VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile &radio,
                                 const VisitTraffic &ack, const VisitTraffic &held, uint64_t now,
-                                const uint8_t *preferredOwner = nullptr) {
+                                const uint8_t *preferredOwner = nullptr,
+                                const AwayProbeTracker *probe = nullptr) {
     VisitPeerWindow best{};
     uint64_t latest = 0;
     uint64_t bestScheduleUS = 0;
@@ -319,7 +321,7 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile
         if (!p.frames || !p.channel || !p.lastScheduleUS ||
             now < p.lastScheduleUS || now - p.lastScheduleUS >= sessionPeerEvidenceUS)
             continue;
-        const auto cls = classifyPeer(peers, p.address, radio, now);
+        const auto cls = classifyPeer(peers, p.address, radio, now, probe);
         if (!cls.isOffChannel()) continue;
         const uint8_t target = cls.preferredChannel;
         if (!target || !radio.canVisitSocial(target)) continue;
@@ -344,6 +346,15 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile
         if (pending) {
             if (held.timeUS + peerTxHoldUS > until) until = held.timeUS + peerTxHoldUS;
             if (held.timeUS > active) active = held.timeUS;
+        }
+        // Bounded away verification probe: when a peer advertises a dominant 5 GHz social
+        // channel while active on home, drive aligned away visits strictly within the
+        // tracker's finite probe deadline instead of infinitely renewing on home traffic.
+        const uint64_t probeUntil = (probe && cls.dominantSocial) ?
+            probe->probeDeadlineUS(p.address, target, now) : 0;
+        if (probeUntil > until) {
+            until = probeUntil;
+            if (probe->startedUS > active) active = probe->startedUS;
         }
         // Only follow off-channel (including dominant-social 149/80x11) peers that
         // actually have active away data or pending TX with this Mac. An active
@@ -390,13 +401,14 @@ VisitPeerWindow activeVisitPeer(const Observations &peers, const MacRadioProfile
 template <class Observations>
 VisitPeerWindow activeVisitPeer(const Observations &peers, uint8_t home, bool twoGHz,
                                const VisitTraffic &ack, const VisitTraffic &held, uint64_t now,
-                               bool homeAllowed = true, const uint8_t *preferredOwner = nullptr) {
+                               bool homeAllowed = true, const uint8_t *preferredOwner = nullptr,
+                               const AwayProbeTracker *probe = nullptr) {
     MacRadioProfile radio{};
     radio.homeChannel = home;
     radio.homeAllowed = homeAllowed;
     radio.offchanEnabled = true;
     radio.allow2GVisits = twoGHz;
-    return activeVisitPeer(peers, radio, ack, held, now, preferredOwner);
+    return activeVisitPeer(peers, radio, ack, held, now, preferredOwner, probe);
 }
 
 inline bool holdPeerTx(uint8_t wanted, uint8_t physical,

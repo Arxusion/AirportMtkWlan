@@ -143,6 +143,11 @@ private:
     uint8_t activeChannel = 0;
     MtkAwdl::SessionPolicy currentSessionPolicy{};
     MtkAwdl::SessionPlan currentSessionPlan{};
+    MtkAwdl::AwayProbeTracker awayProbe{};
+    MtkAwdl::AwayProbeStatus publishedAwayProbeStatus = MtkAwdl::AwayProbeStatus::Idle;
+    uint8_t publishedAwayProbeCh = 0;
+    uint32_t publishedAwayProbeEvents = 0;
+    bool awayProbePublished = false;
     MtkAwdl::SessionMode publishedSessionMode = MtkAwdl::SessionMode::Discovery;
     uint8_t publishedSessionChannel = 0;
     uint8_t publishedSessionWidth = 0;
@@ -160,6 +165,7 @@ private:
     MtkAwdl::MacRadioProfile buildRadioProfile() const;
     void updateSessionState(const MtkAwdl::MacRadioProfile &radio, const MtkAwdl::SessionPlan &plan,
                             uint64_t now);
+    void publishAwayProbeState();
     void noteHomePreempt(uint8_t source, const uint8_t *mac, uint64_t ageUS,
                          uint8_t awayCh, uint64_t now);
     void observePeerTiming(const uint8_t *, size_t, uint32_t, int32_t rssi, uint64_t rxUS);

@@ -951,7 +951,7 @@ void MtkAWDLInterface::reviewPeers(uint64_t now)
         }
         char key[32], seqBuf[64], text[288];
         const auto radio = buildRadioProfile();
-        const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now);
+        const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now, &awayProbe);
         MtkAwdl::formatPeerSequenceSummary(entry.sync.channels, entry.sync.opClasses, seqBuf, sizeof(seqBuf));
         snprintf(key, sizeof(key), "MtkAwdlPeerCandidate%u", slot);
         snprintf(text, sizeof(text),
@@ -1185,6 +1185,7 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
                 visitAnnouncedSynced = false;
             }
         }
+        awayProbe.noteRadioState(visiting, activeChannel);
         return;
     }
     visiting = false;
@@ -1201,6 +1202,8 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
     activeChannel = next;
     currentSessionPlan = {};
     currentSessionPolicy = {};
+    awayProbe.reset();
+    publishAwayProbeState();
     for (auto &entry : observedPeers)
         entry = PeerObservation{};
     for (unsigned slot = 0; slot < peerObservationLimit; ++slot) {
@@ -2033,6 +2036,37 @@ void MtkAWDLInterface::updateSessionState(const MtkAwdl::MacRadioProfile &radio,
     }
 }
 
+void MtkAWDLInterface::publishAwayProbeState()
+{
+    const uint32_t events = awayProbe.probesStarted + awayProbe.probesConfirmedAway +
+        awayProbe.probesFellBackHome + awayProbe.visitsObserved;
+    if (awayProbePublished &&
+        publishedAwayProbeStatus == awayProbe.status &&
+        publishedAwayProbeCh == awayProbe.targetChannel &&
+        publishedAwayProbeEvents == events)
+        return;
+    awayProbePublished = true;
+    publishedAwayProbeStatus = awayProbe.status;
+    publishedAwayProbeCh = awayProbe.targetChannel;
+    publishedAwayProbeEvents = events;
+    char peerBuf[24];
+    if (awayProbe.status != MtkAwdl::AwayProbeStatus::Idle) {
+        snprintf(peerBuf, sizeof(peerBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 awayProbe.peerMac[0], awayProbe.peerMac[1], awayProbe.peerMac[2],
+                 awayProbe.peerMac[3], awayProbe.peerMac[4], awayProbe.peerMac[5]);
+    } else {
+        snprintf(peerBuf, sizeof(peerBuf), "none");
+    }
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "status=%s ch=%u peer=%s visits=%u started=%u away=%u fallback=%u",
+             MtkAwdl::awayProbeStatusName(awayProbe.status),
+             unsigned(awayProbe.targetChannel), peerBuf,
+             awayProbe.visitsObserved, awayProbe.probesStarted,
+             awayProbe.probesConfirmedAway, awayProbe.probesFellBackHome);
+    setProperty("MtkAwdlAwayProbe", buf);
+}
+
 void MtkAWDLInterface::noteHomePreempt(uint8_t source, const uint8_t *mac, uint64_t ageUS,
                                        uint8_t awayCh, uint64_t now)
 {
@@ -2080,6 +2114,8 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
     nextPeerVisitUS = 0;
     if (!slots) {
         heldVisit = {};
+        awayProbe.reset();
+        publishAwayProbeState();
         controller->serviceAwdlSlots(nullptr);
         return;
     }
@@ -2092,6 +2128,15 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
         }
     }
     const auto radio = buildRadioProfile();
+    const uint8_t *preferredAwayOwner =
+        (currentSessionPlan.policy.mode == MtkAwdl::SessionMode::OffChannelSession &&
+         currentSessionPlan.hasOwner) ? currentSessionPlan.ownerMac : nullptr;
+    const uint8_t *homeAckMac = (radio.homeAllowed && lastCompletions.peerWcidActive &&
+        lastCompletions.peerChannel == infraChannel) ? lastCompletions.peerMac : nullptr;
+    awayProbe.update(observedPeers, radio, homeAckMac, lastCompletions.peerLastDataAckUS,
+                     lastCompletions.awayAck.address, lastCompletions.awayAck.channel,
+                     lastCompletions.awayAck.timeUS, preferredAwayOwner, visiting,
+                     activeChannel, now);
     MtkAwdl::VisitIntent intent{};
     bool homeSessionRecent = false;
     bool homeSessionLive = false;
@@ -2126,7 +2171,7 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
         lastCompletions.peerChannel == infraChannel &&
         lastCompletions.peerLastDataAckUS && now >= lastCompletions.peerLastDataAckUS &&
         now - lastCompletions.peerLastDataAckUS < MtkAwdl::sessionHomeGraceUS) {
-        const auto cls = MtkAwdl::classifyPeer(observedPeers, lastCompletions.peerMac, radio, now);
+        const auto cls = MtkAwdl::classifyPeer(observedPeers, lastCompletions.peerMac, radio, now, &awayProbe);
         const bool sparseTrickle = cls.sparseHome && cls.homeDataRx1s < MtkAwdl::sessionActiveHomeRx1s;
         if (cls.isSameChannel() && !sparseTrickle) {
             const uint64_t age = now - lastCompletions.peerLastDataAckUS;
@@ -2145,7 +2190,7 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
     for (const auto &entry : observedPeers) {
         if (!entry.frames || !entry.channel)
             continue;
-        const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now);
+        const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now, &awayProbe);
         if (radio.homeAllowed && entry.channel == infraChannel &&
             entry.lastDataRxUS && now >= entry.lastDataRxUS &&
             now - entry.lastDataRxUS < MtkAwdl::sessionHomeGraceUS) {
@@ -2172,7 +2217,7 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
     }
     if (!homeSessionLive && radio.homeAllowed && !visiting && dataQueued) {
         if (const auto *dst = queuedUnicastPeer()) {
-            const auto cls = MtkAwdl::classifyPeer(observedPeers, dst, radio, now);
+            const auto cls = MtkAwdl::classifyPeer(observedPeers, dst, radio, now, &awayProbe);
             const bool sparseTrickle = cls.sparseHome && cls.homeDataRx1s < MtkAwdl::sessionActiveHomeRx1s;
             if (cls.isSameChannel() && !sparseTrickle) {
                 homeSessionRecent = homeSessionLive = true;
@@ -2185,12 +2230,9 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
             }
         }
     }
-    const uint8_t *preferredAwayOwner =
-        (currentSessionPlan.policy.mode == MtkAwdl::SessionMode::OffChannelSession &&
-         currentSessionPlan.hasOwner) ? currentSessionPlan.ownerMac : nullptr;
     const auto peer = MtkAwdl::activeVisitPeer(observedPeers, radio,
                                                lastCompletions.awayAck, heldVisit, now,
-                                               preferredAwayOwner);
+                                               preferredAwayOwner, &awayProbe);
     if (peer.mask) {
         const auto lead = MtkAwdl::visitEntryLead(0, infraChannel, peer.channel);
         nextPeerVisitUS = peer.nextRun(now, lead).enterUS;
@@ -2250,6 +2292,7 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
     if (currentSessionPlan.hasOwner)
         memcpy(intent.ownerMac, currentSessionPlan.ownerMac, sizeof(intent.ownerMac));
     updateSessionState(radio, currentSessionPlan, now);
+    publishAwayProbeState();
     controller->serviceAwdlSlots(slots, &intent);
 }
 
@@ -2308,6 +2351,8 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
         urgentChannel = 0;
         urgentUntil = 0;
         heldVisit = {};
+        awayProbe.reset();
+        publishAwayProbeState();
         drainDataCompletions();
         for (auto *q : queues)
             if (q)
@@ -2662,7 +2707,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
                         if (announcementTimer)
                             announcementTimer->setTimeoutUS(500);
                     }
-                    const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now);
+                    const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now, &awayProbe);
                     if (cls.locality == MtkAwdl::PeerLocality::OffChannel5G &&
                         radio.canVisitSocial(cls.preferredChannel))
                         nsTarget = cls.preferredChannel;
@@ -2681,7 +2726,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
                 uint64_t newestUS = 0;
                 for (const auto &entry : observedPeers) {
                     if (!entry.frames || !entry.channel) continue;
-                    const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now);
+                    const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now, &awayProbe);
                     if (cls.locality != MtkAwdl::PeerLocality::OffChannel5G ||
                         !radio.canVisitSocial(cls.preferredChannel))
                         continue;
@@ -2722,7 +2767,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             auto radio = currentRadio();
             radio.offchanEnabled = true;
             radio.allow2GVisits = counts.offchan2g;
-            preferred = MtkAwdl::peerTxChannel(observedPeers, head.bytes, radio, activeChannel, now);
+            preferred = MtkAwdl::peerTxChannel(observedPeers, head.bytes, radio, activeChannel, now, &awayProbe);
             memcpy(cachedDst, head.bytes, sizeof(cachedDst));
         }
         bool peerOnHomeNow = false;
@@ -3153,8 +3198,10 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, ui
         if (dataSlot)
             dataSlot->noteDataRx(rxUS);
         const uint32_t rxRate1s = dataSlot ? dataSlot->recentDataRx1s(rxUS) : 0;
+        const bool probeConfirmed = channel && channel != infraChannel &&
+            awayProbe.noteAwayActivity(view.source, uint8_t(channel));
         const bool awayPromote = channel && channel != infraChannel &&
-            currentSessionPlan.policy.mode == MtkAwdl::SessionMode::Discovery;
+            (currentSessionPlan.policy.mode == MtkAwdl::SessionMode::Discovery || probeConfirmed);
         const bool homeDataOverride = channel && channel == infraChannel &&
             currentSessionPlan.policy.mode == MtkAwdl::SessionMode::OffChannelSession &&
             rxRate1s == MtkAwdl::sessionSustainedDataRx1s;
@@ -3401,12 +3448,10 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     workLoop->retain();
 
     stage("allocating-pools");
-    auto createPool = [&](const char *name, uint32_t &allocatedCount) -> IOSkywalkPacketBufferPool * {
-        // 1024 packets gives ample headroom above queues[0](128) + dataDone(120) +
-        // queues[1](128) + multi-CPU skmem_cache magazines during 10-30 MB/s bursts,
-        // preventing non-sleeping skc.kmd slab exhaustion that stalls libquic.
-        constexpr uint32_t kPoolSizes[] = {1024, 512, 256};
-        for (const uint32_t count : kPoolSizes) {
+    auto createPool = [&](const char *name, const uint32_t *sizes, size_t sizeCount,
+                          uint32_t &allocatedCount) -> IOSkywalkPacketBufferPool * {
+        for (size_t i = 0; i < sizeCount; ++i) {
+            const uint32_t count = sizes[i];
             const IOSkywalkPacketBufferPool::PoolOptions opts = {count, count, 2048, 1, 4096, 0, 0};
             if (auto *pool = IOSkywalkPacketBufferPool::withName(name, this, 0, &opts)) {
                 allocatedCount = count;
@@ -3416,9 +3461,16 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         allocatedCount = 0;
         return nullptr;
     };
+    // FQ_CODEL on awdl0 (300 Mbps bandwidth report, MTU 1484) sizes its queue to 1488 packets.
+    // Keep TX pool well above FQ_CODEL(1488) + queues[0](128) + dataDone(120) +
+    // queues[1](128) + multi-CPU skmem_cache magazines (~256-512) so FQ_CODEL backpressure
+    // always engages before skc.kmd.mtk-awdl-tx runs dry (avoiding permanent nw_socket
+    // "Link is flow controlled" stalls under reverse AirDrop bursts).
+    constexpr uint32_t kTxPoolSizes[] = {4096, 2048, 1024, 512, 256};
+    constexpr uint32_t kRxPoolSizes[] = {1024, 512, 256};
     uint32_t txPoolCount = 0, rxPoolCount = 0;
-    txPool = createPool("mtk-awdl-tx", txPoolCount);
-    rxPool = createPool("mtk-awdl-rx", rxPoolCount);
+    txPool = createPool("mtk-awdl-tx", kTxPoolSizes, sizeof(kTxPoolSizes) / sizeof(kTxPoolSizes[0]), txPoolCount);
+    rxPool = createPool("mtk-awdl-rx", kRxPoolSizes, sizeof(kRxPoolSizes) / sizeof(kRxPoolSizes[0]), rxPoolCount);
     if (!txPool || !rxPool)
         return fail(kIOReturnNoMemory);
     setProperty("MtkAwdlTxPoolPackets", txPoolCount, 32);

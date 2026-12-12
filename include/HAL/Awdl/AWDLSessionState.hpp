@@ -14,6 +14,11 @@ constexpr uint64_t sessionHomeYieldUS = 1500000;
 constexpr uint64_t sessionSparseHomeTrickleUS = 500000;
 constexpr uint32_t sessionActiveHomeRx1s = 4;
 constexpr uint32_t sessionSustainedDataRx1s = 16;
+constexpr uint64_t awayProbeMinWindowUS = 1800000ULL;
+constexpr uint64_t awayProbeMaxWindowUS = 3200000ULL;
+constexpr uint64_t awayProbeVisitMinElapsedUS = 900000ULL;
+constexpr uint32_t awayProbeMinVisits = 2;
+constexpr uint32_t awayProbeMaxVisits = 3;
 
 namespace detail {
 template <class Observation>
@@ -298,11 +303,253 @@ struct TxGateDecision {
     uint8_t targetChannel = 0;
 };
 
+// Bounded away-channel verification state ("probe-then-commit") for peers advertising a dominant
+// 5 GHz social channel while live traffic is currently flowing on home. Prevents Tier 0
+// self-blinding deadlocks (e.g. 5G ch 157/80 peer on 149/80x11 + 157/80x4) while preserving
+// G2-1b/G2-9 HomeFallback protection when the advertised social channel stays silent.
+enum class AwayProbeStatus : uint8_t {
+    Idle = 0,
+    Probing,
+    ConfirmedAway,
+    HomeFallback
+};
+
+inline const char *awayProbeStatusName(AwayProbeStatus status)
+{
+    switch (status) {
+        case AwayProbeStatus::Probing: return "probing";
+        case AwayProbeStatus::ConfirmedAway: return "away";
+        case AwayProbeStatus::HomeFallback: return "home_fallback";
+        default: return "idle";
+    }
+}
+
+struct AwayProbeTracker {
+    AwayProbeStatus status = AwayProbeStatus::Idle;
+    uint8_t peerMac[6] = {};
+    uint8_t targetChannel = 0;
+    uint8_t homeChannel = 0;
+    uint64_t startedUS = 0;
+    uint64_t lastHomeTrafficUS = 0;
+    uint32_t visitsObserved = 0;
+    uint32_t probesStarted = 0;
+    uint32_t probesConfirmedAway = 0;
+    uint32_t probesFellBackHome = 0;
+    bool wasVisitingTarget = false;
+
+    void reset() {
+        status = AwayProbeStatus::Idle;
+        memset(peerMac, 0, sizeof(peerMac));
+        targetChannel = 0;
+        homeChannel = 0;
+        startedUS = 0;
+        lastHomeTrafficUS = 0;
+        visitsObserved = 0;
+        wasVisitingTarget = false;
+    }
+
+    bool matches(const uint8_t *mac, uint8_t target) const {
+        return status != AwayProbeStatus::Idle && mac && target &&
+            targetChannel == target && memcmp(peerMac, mac, 6) == 0;
+    }
+
+    bool matchesPeer(const uint8_t *mac) const {
+        return status != AwayProbeStatus::Idle && mac && memcmp(peerMac, mac, 6) == 0;
+    }
+
+    bool isProbing(const uint8_t *mac, uint8_t target, uint64_t now) const {
+        return status == AwayProbeStatus::Probing && matches(mac, target) &&
+            now >= startedUS && now - startedUS < awayProbeMaxWindowUS;
+    }
+
+    uint64_t probeDeadlineUS(const uint8_t *mac, uint8_t target, uint64_t now) const {
+        return isProbing(mac, target, now) ? (startedUS + awayProbeMaxWindowUS) : 0;
+    }
+
+    bool isHomeFallback(const uint8_t *mac, uint8_t target) const {
+        return status == AwayProbeStatus::HomeFallback && matches(mac, target);
+    }
+
+    bool isConfirmedAway(const uint8_t *mac, uint8_t target) const {
+        return status == AwayProbeStatus::ConfirmedAway && matches(mac, target);
+    }
+
+    bool hasRecentHomeTraffic(uint64_t now) const {
+        return lastHomeTrafficUS && now >= lastHomeTrafficUS &&
+            now - lastHomeTrafficUS < sessionPeerFreshUS;
+    }
+
+    bool noteAwayActivity(const uint8_t *mac, uint8_t channel) {
+        if (!mac || (mac[0] & 1) || !channel || !matches(mac, channel))
+            return false;
+        if (status == AwayProbeStatus::ConfirmedAway)
+            return false;
+        if (status == AwayProbeStatus::Probing)
+            ++probesConfirmedAway;
+        status = AwayProbeStatus::ConfirmedAway;
+        wasVisitingTarget = false;
+        return true;
+    }
+
+    void noteRadioState(bool visiting, uint8_t activeChannel) {
+        if (status != AwayProbeStatus::Probing) {
+            wasVisitingTarget = false;
+            return;
+        }
+        const bool onTarget = visiting && activeChannel == targetChannel;
+        if (onTarget) {
+            wasVisitingTarget = true;
+        } else if (wasVisitingTarget) {
+            wasVisitingTarget = false;
+            ++visitsObserved;
+        }
+    }
+
+    template <class Observations>
+    void update(const Observations &peers, const MacRadioProfile &radio,
+                const uint8_t *homeAckMac, uint64_t homeAckUS,
+                const uint8_t *awayAckMac, uint8_t awayAckCh, uint64_t awayAckUS,
+                const uint8_t *activeAwayOwner, bool visiting, uint8_t activeChannel,
+                uint64_t now) {
+        if (!radio.offchanEnabled || !radio.homeAllowed || !radio.homeChannel || radio.homeIs5GSocial()) {
+            if (status != AwayProbeStatus::Idle)
+                reset();
+            return;
+        }
+        if (status != AwayProbeStatus::Idle && homeChannel != radio.homeChannel)
+            reset();
+
+        noteRadioState(visiting, activeChannel);
+
+        auto freshUS = [&](uint64_t t, uint64_t limit) {
+            return t && now >= t && now - t < limit;
+        };
+
+        auto inspectPeer = [&](const uint8_t *mac, uint8_t &domChOut,
+                               uint64_t &homeTrafficOut, bool &awayFreshOut) {
+            domChOut = 0;
+            homeTrafficOut = 0;
+            awayFreshOut = false;
+            uint64_t newestSchedUS = 0;
+            for (const auto &p : peers) {
+                if (!p.frames || !p.channel || memcmp(p.address, mac, 6))
+                    continue;
+                if (p.channel == radio.homeChannel && freshUS(p.lastDataRxUS, sessionPeerFreshUS)) {
+                    if (p.lastDataRxUS > homeTrafficOut)
+                        homeTrafficOut = p.lastDataRxUS;
+                }
+                if (p.lastScheduleUS && freshUS(p.lastScheduleUS, sessionPeerFreshUS) &&
+                    p.lastScheduleUS >= newestSchedUS) {
+                    const uint8_t domCh = dominantSocialChannel(p.sync.channels, p.sync.opClasses, radio);
+                    const bool hasHome = sequenceContains(p.sync.channels, radio.homeChannel);
+                    if (p.lastScheduleUS > newestSchedUS || domCh || (!domChOut && hasHome)) {
+                        newestSchedUS = p.lastScheduleUS;
+                        domChOut = domCh;
+                    }
+                }
+            }
+            if (homeAckMac && !memcmp(homeAckMac, mac, 6) && freshUS(homeAckUS, sessionPeerFreshUS)) {
+                if (homeAckUS > homeTrafficOut)
+                    homeTrafficOut = homeAckUS;
+            }
+            if (!domChOut)
+                return;
+            for (const auto &p : peers) {
+                if (!p.frames || p.channel != domChOut || memcmp(p.address, mac, 6))
+                    continue;
+                if (freshUS(p.lastDataRxUS, sessionPeerFreshUS)) {
+                    awayFreshOut = true;
+                    break;
+                }
+            }
+            if (!awayFreshOut && awayAckMac && awayAckCh == domChOut &&
+                !memcmp(awayAckMac, mac, 6) && freshUS(awayAckUS, sessionPeerFreshUS)) {
+                awayFreshOut = true;
+            }
+        };
+
+        if (status != AwayProbeStatus::Idle) {
+            uint8_t domCh = 0;
+            uint64_t homeTrafficUS = 0;
+            bool awayFresh = false;
+            inspectPeer(peerMac, domCh, homeTrafficUS, awayFresh);
+            if (homeTrafficUS > lastHomeTrafficUS)
+                lastHomeTrafficUS = homeTrafficUS;
+            if (awayFresh && domCh == targetChannel)
+                noteAwayActivity(peerMac, targetChannel);
+            if (!domCh || domCh != targetChannel) {
+                reset();
+            } else if (status == AwayProbeStatus::Probing) {
+                const uint64_t elapsed = now >= startedUS ? now - startedUS : 0;
+                const bool homeStillLive = hasRecentHomeTraffic(now);
+                const bool softDone = elapsed >= awayProbeMinWindowUS &&
+                    visitsObserved >= awayProbeMinVisits;
+                const bool visitCapDone = visitsObserved >= awayProbeMaxVisits &&
+                    elapsed >= awayProbeVisitMinElapsedUS;
+                const bool hardCapDone = elapsed >= awayProbeMaxWindowUS;
+                if (!homeStillLive) {
+                    reset();
+                } else if (softDone || visitCapDone || hardCapDone) {
+                    status = AwayProbeStatus::HomeFallback;
+                    wasVisitingTarget = false;
+                    ++probesFellBackHome;
+                }
+            } else if (status == AwayProbeStatus::HomeFallback) {
+                if (!hasRecentHomeTraffic(now))
+                    reset();
+            } else if (status == AwayProbeStatus::ConfirmedAway) {
+                if (!awayFresh)
+                    reset();
+            }
+        }
+
+        if (status != AwayProbeStatus::Idle)
+            return;
+
+        const uint8_t *bestMac = nullptr;
+        uint8_t bestTarget = 0;
+        uint64_t bestHomeUS = 0;
+        for (const auto &p : peers) {
+            if (!p.frames || !p.channel)
+                continue;
+            if (activeAwayOwner && memcmp(activeAwayOwner, p.address, 6) != 0)
+                continue;
+            if (bestMac && memcmp(bestMac, p.address, 6) == 0)
+                continue;
+            uint8_t domCh = 0;
+            uint64_t homeTrafficUS = 0;
+            bool awayFresh = false;
+            inspectPeer(p.address, domCh, homeTrafficUS, awayFresh);
+            if (!domCh || !radio.canVisitSocial(domCh) || awayFresh)
+                continue;
+            if (!freshUS(homeTrafficUS, sessionHomeYieldUS))
+                continue;
+            if (!bestMac || homeTrafficUS > bestHomeUS) {
+                bestMac = p.address;
+                bestTarget = domCh;
+                bestHomeUS = homeTrafficUS;
+            }
+        }
+        if (bestMac && bestTarget) {
+            status = AwayProbeStatus::Probing;
+            memcpy(peerMac, bestMac, 6);
+            targetChannel = bestTarget;
+            homeChannel = radio.homeChannel;
+            startedUS = now;
+            lastHomeTrafficUS = bestHomeUS;
+            visitsObserved = 0;
+            wasVisitingTarget = visiting && activeChannel == bestTarget;
+            ++probesStarted;
+        }
+    }
+};
+
 // Classify a single peer MAC across all recent observations on home and social channels.
 // Requires observation fields: address[6], channel, frames, lastFrameUS, lastScheduleUS, lastDataRxUS, sync.channels[16], sync.opClasses[16].
 template <class Observations>
 PeerClassification classifyPeer(const Observations &peers, const uint8_t *mac,
-                                const MacRadioProfile &radio, uint64_t now)
+                                const MacRadioProfile &radio, uint64_t now,
+                                const AwayProbeTracker *probe = nullptr)
 {
     if (!mac || (mac[0] & 1))
         return {};
@@ -423,10 +670,21 @@ PeerClassification classifyPeer(const Observations &peers, const uint8_t *mac,
     const bool sparseHome = homeIsSecondarySocial5G && newestFreshSchedUS &&
         newestFreshHomeSlots <= 1 && newestFreshPrimarySocialSlots > newestFreshHomeSlots;
 
+    const bool dominantSocialAvailable = newestFreshSchedUS && newestFreshDominantCh != 0;
+    const bool probeHomeFallback = probe && dominantSocialAvailable &&
+        probe->isHomeFallback(mac, newestFreshDominantCh);
+    const bool allowHomeSustainedOverride = !dominantSocialAvailable || !probe || probeHomeFallback;
+
     // Tier 0: Sustained live data-plane reality overrides advertised schedule when the peer
     // is actively streaming bulk unicast data on a physical channel while the advertised
     // social channel carries zero traffic (e.g. G2-1b/G2-9 ch 6 stream vs 149/80x15 TLV 18).
-    if (homeUsable && freshHomeDataUS && homeDataRx1s >= sessionSustainedDataRx1s && !freshAway5GDataUS) {
+    // When an AwayProbeTracker is supplied and the peer advertises a dominant 5 GHz social
+    // channel, wait for a bounded away probe to conclude HomeFallback before locking
+    // HomeSession, preventing self-blinding deadlocks where visits=0 prevents ever hearing ch 149.
+    const bool homeDataOverrideReady =
+        (freshHomeDataUS && homeDataRx1s >= sessionSustainedDataRx1s) ||
+        (probeHomeFallback && (freshHomeDataUS || probe->hasRecentHomeTraffic(now)));
+    if (homeUsable && !freshAway5GDataUS && allowHomeSustainedOverride && homeDataOverrideReady) {
         return {PeerLocality::SameChannel, radio.homeChannel, homeBw, false, sparseHome, homeDataRx1s};
     }
     if (newestFreshSchedUS && newestFreshDominantCh &&

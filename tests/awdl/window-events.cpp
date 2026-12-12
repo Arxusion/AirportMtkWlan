@@ -87,15 +87,18 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     } lastCompletions{};
     struct { uint8_t bytes[6], heldForChannel; uint64_t queuedUS; } dataFrames[1]{};
     unsigned dataHead = 0, dataQueued = 0;
-    struct {
+    struct PeerObs {
         uint32_t frames, channel;
         uint8_t address[6];
         uint64_t lastFrameUS, lastDataRxUS, lastScheduleUS;
+        uint32_t drx1s = 0;
         ItlAWDL::PeerSyncInfo sync;
+        uint32_t recentDataRx1s(uint64_t) const { return drx1s; }
     } observedPeers[2]{};
     bool infraAllowed = true;
     MtkAwdl::SessionPolicy currentSessionPolicy{};
     MtkAwdl::SessionPlan currentSessionPlan{};
+    MtkAwdl::AwayProbeTracker awayProbe{};
     MtkAwdl::MacRadioProfile buildRadioProfile() const {
         MtkAwdl::MacRadioProfile r{};
         r.homeChannel = infraChannel;
@@ -109,6 +112,7 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
         return r;
     }
     void updateSessionState(const MtkAwdl::MacRadioProfile &, const MtkAwdl::SessionPlan &, uint64_t) {}
+    void publishAwayProbeState() {}
     void noteHomePreempt(uint8_t, const uint8_t *, uint64_t, uint8_t, uint64_t) {}
     const uint8_t *queuedUnicastPeer() const { return nullptr; }
     uint8_t timingPeer[6]{};
@@ -207,6 +211,58 @@ static void visitIntent() {
         assert(s44.controller.intent.sessionMode == MtkAwdl::SessionMode::Discovery);
         assert(s44.controller.intent.suppressHomeBusyBlock);
         assert(!s44.controller.intent.hasOwner);
+    }
+    // Real submitVisitPlan() Probe-Then-Commit integration on non-social 5 GHz ch 157/80:
+    // 1. Peer streaming on 157 (drx1s=40) enters Data Mode (149/80x11 + 157/80x4 + 6/20x1):
+    //    must immediately enter Probing -> OffChannelSession(149/80, allowHomeData=true, visits=1),
+    //    NOT deadlock in HomeSession(157, visits=0).
+    // 2. If 149 stays completely silent across >=2 visits & 1.8 s, must fall back cleanly to
+    //    HomeFallback -> HomeSession(157/80, visits=0).
+    {
+        MtkAWDLInterface p157;
+        p157.infraChannel = p157.activeChannel = 157;
+        p157.infraAllowed = true;
+        p157.lastCompletions.radioBw = 80;
+        p157.visitSlots[2] = p157.visitSlots[10] = 149;
+        fakeNow = 50000000ULL;
+        auto &p = p157.observedPeers[0];
+        const uint8_t peerMac[6] = {0x7a, 0x18, 0x30, 0xa0, 0xa5, 0xcc};
+        memcpy(p.address, peerMac, 6);
+        p.channel = 157; p.frames = 120;
+        p.lastFrameUS = p.lastScheduleUS = p.lastDataRxUS = fakeNow;
+        p.drx1s = 40;
+        p.sync.awPeriodTU = 16; p.sync.downCounterTU = 64;
+        for (int s : {0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13}) {
+            p.sync.channels[s] = 149; p.sync.opClasses[s] = 128;
+        }
+        for (int s : {6, 7, 14, 15}) {
+            p.sync.channels[s] = 157; p.sync.opClasses[s] = 128;
+        }
+        p.sync.channels[8] = 6; p.sync.opClasses[8] = 81;
+
+        assert(p157.serviceVisitPlan(&p157.controller));
+        assert(p157.awayProbe.status == MtkAwdl::AwayProbeStatus::Probing);
+        assert(p157.controller.intent.sessionMode == MtkAwdl::SessionMode::OffChannelSession);
+        assert(p157.controller.intent.dataChannel == 149 && p157.controller.intent.dataWidthMhz == 80);
+        assert(p157.controller.intent.allowHomeData && p157.controller.intent.peer.channel == 149);
+        assert(p157.controller.intent.hasOwner && !memcmp(p157.controller.intent.ownerMac, peerMac, 6));
+
+        // Simulate 2 quiet visits to 149 over 1.85 s while 157 keeps streaming -> HomeFallback -> HomeSession(157).
+        p157.visiting = true; p157.activeChannel = 149;
+        p157.awayProbe.noteRadioState(true, 149);
+        p157.visiting = false; p157.activeChannel = 157;
+        p157.awayProbe.noteRadioState(false, 157);
+        p157.visiting = true; p157.activeChannel = 149;
+        p157.awayProbe.noteRadioState(true, 149);
+        p157.visiting = false; p157.activeChannel = 157;
+        p157.awayProbe.noteRadioState(false, 157);
+        fakeNow += MtkAwdl::awayProbeMinWindowUS + 50000ULL;
+        p.lastFrameUS = p.lastScheduleUS = p.lastDataRxUS = fakeNow;
+        assert(p157.serviceVisitPlan(&p157.controller));
+        assert(p157.awayProbe.status == MtkAwdl::AwayProbeStatus::HomeFallback);
+        assert(p157.controller.intent.sessionMode == MtkAwdl::SessionMode::HomeSession);
+        assert(p157.controller.intent.dataChannel == 157 && !p157.controller.intent.peer.mask);
+        assert(!p157.currentSessionPlan.allowAwayVisits);
     }
     // TLV 35 AirDrop availability or active discovery/data channel sequence (>=4 social slots) also boosts discovery.
     i.masterIndicationHasAirDrop = true;

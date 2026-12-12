@@ -47,6 +47,7 @@ struct MtkAWDLInterface {
     uint8_t activeChannel = 157, infraChannel = 157, urgentChannel{}, timingPeer[6]{};
     bool infraAllowed = true;
     MtkAwdl::SessionPlan currentSessionPlan{};
+    MtkAwdl::AwayProbeTracker awayProbe{};
     MtkAwdl::VisitTraffic heldVisit{};
     uint64_t urgentUntil{}, nextNdpSyncUS = 1, requestedMac = 4;
     uint32_t offchanMdnsToggle = 0;
