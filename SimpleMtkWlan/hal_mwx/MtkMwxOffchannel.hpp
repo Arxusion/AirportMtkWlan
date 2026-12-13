@@ -4,7 +4,7 @@
 
 namespace MwxOffchannel {
 
-enum class Phase : uint8_t { Home, Entering, Away, Leaving };
+enum class Phase : uint8_t { Home, Entering, Away, Leaving, Recovery };
 
 struct Channel {
     uint8_t primary, width, center;
@@ -35,7 +35,7 @@ struct State {
     uint8_t urgentChannel, lastAwayChannel;
     uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn, visitEntryLeadUS, visitTxNotBefore;
     uint32_t managementVisit, awayMgmtInFlight;
-    bool activeVisit, alignedVisit, discoveryBoost, lastSweepBoosted;
+    bool activeVisit, alignedVisit, discoveryBoost, lastSweepBoosted, visitPeerHeard;
     MtkAwdl::VisitPeerWindow peer;
     uint32_t sweepVisits, peerVisits;
     uint16_t visitDwellMs;
@@ -56,7 +56,7 @@ struct State {
     bool allowHomeData;
     uint16_t minHomeGapMs;
     bool suppressHomeBusyBlock;
-    uint8_t ownerMac[6];
+    uint8_t ownerMac[6], lastAwayMac[6];
     bool hasOwner;
     uint64_t homeSince, lastHomeData, homeBusyUntil, retryAfter, discoveryRetryAfter;
     uint64_t infraWindowStartUS, infraBusyUntil;
@@ -69,6 +69,18 @@ struct State {
     bool matchesOwner(const uint8_t *mac) const {
         return hasOwner && mac && memcmp(ownerMac, mac, 6) == 0;
     }
+    void setOwner(const uint8_t *mac) {
+        if (mac ? matchesOwner(mac) : !hasOwner) return;
+        visitPeerHeard = false;
+        // Preserve the first unicast of a discovery handshake only for its sender.
+        if (!mac || memcmp(lastAwayMac, mac, sizeof(lastAwayMac))) {
+            lastAwayData = 0;
+            lastAwayChannel = 0;
+        }
+        hasOwner = mac != nullptr;
+        if (mac) memcpy(ownerMac, mac, sizeof(ownerMac));
+        else memset(ownerMac, 0, sizeof(ownerMac));
+    }
     uint8_t awayWidthMhz() const {
         if (phase != Phase::Away) return 20;
         if (awayWidth == 2) return 80;
@@ -79,6 +91,9 @@ struct State {
     static uint16_t clamp(int value, int low, int high) {
         return uint16_t(value < low ? low : value > high ? high : value);
     }
+    bool inVisit() const {
+        return phase == Phase::Entering || phase == Phase::Away || phase == Phase::Leaving;
+    }
     uint8_t physical() const {
         return phase == Phase::Home ? home : phase == Phase::Away ? away : 0;
     }
@@ -87,18 +102,22 @@ struct State {
             !(frame[4] & 1) && memcmp(frame + 4, local, 6) != 0;
     }
     uint64_t txUntil() const {
-        return phase == Phase::Away && !cancelled && visitEnd > MtkAwdl::visitTxMarginUS ?
-            visitEnd - MtkAwdl::visitTxMarginUS : 0;
+        if (phase != Phase::Away || cancelled || visitEnd <= MtkAwdl::visitTxMarginUS)
+            return 0;
+        const uint64_t close = visitEnd - MtkAwdl::visitTxMarginUS;
+        return visitTxNotBefore < close ? close : 0;
     }
     uint64_t txNotBefore() const {
-        return phase == Phase::Away && !cancelled ? visitTxNotBefore : 0;
+        return phase == Phase::Away && !cancelled && !visitPeerHeard ? visitTxNotBefore : 0;
     }
-    bool noteAwayPeerRx(uint8_t ch) {
-        if (phase == Phase::Away && ch == away && visitTxNotBefore) {
-            visitTxNotBefore = 0;
-            return true;
-        }
-        return false;
+    bool canTransmitData(uint64_t now) const {
+        return now >= txNotBefore() && now < txUntil();
+    }
+    bool noteAwayPeerRx(uint8_t ch, const uint8_t *mac) {
+        if (!mac || ch != away || (hasOwner && !matchesOwner(mac)) || !txNotBefore() || !txUntil())
+            return false;
+        visitPeerHeard = true;
+        return true;
     }
     void clearManagement() {
         // A late TX_FREE from an earlier visit must not debit the current visit.
@@ -111,15 +130,15 @@ struct State {
     uint8_t windowChannel() const {
         return phase == Phase::Entering ? away : phase == Phase::Leaving ? home : physical();
     }
-    void noteAwayData(uint8_t ch, uint64_t now) {
+    void noteAwayData(uint8_t ch, const uint8_t *mac, uint64_t now) {
+        if (phase != Phase::Away || cancelled || ch != away || !mac || (hasOwner && !matchesOwner(mac)))
+            return;
+        memcpy(lastAwayMac, mac, sizeof(lastAwayMac));
         lastAwayChannel = ch;
         lastAwayData = now;
-        if (phase == Phase::Away && ch == away && !cancelled) {
-            visitTxNotBefore = 0;
-            const auto request = plan(now);
-            if (request.channel == ch && request.active && request.end > visitEnd)
-                applyPlan(request);
-        }
+        const auto request = plan(now);
+        if (request.channel == ch && request.active && request.end > visitEnd)
+            applyPlan(request);
     }
     bool peerAligned(uint64_t now) const {
         return accepts(peer.channel) && peer.mask && now < peer.validUntilUS;
@@ -129,7 +148,7 @@ struct State {
     }
     Visit plan(uint64_t now) const {
         if (peerAligned(now)) {
-            const bool liveAwayTraffic = phase == Phase::Away && away == peer.channel &&
+            const bool liveAwayTraffic = phase == Phase::Away && away == peer.channel && lastAwayChannel == away &&
                 lastAwayData && now >= lastAwayData && now - lastAwayData < 200000;
             const bool stayActive = liveAwayTraffic && peer.sparse();
             const uint64_t lead = entryLead(peer.channel);
@@ -284,6 +303,7 @@ struct State {
     void applyPlan(Visit request) {
         activeVisit = request.active;
         alignedVisit = request.aligned;
+        visitTxNotBefore = request.aligned && request.txStartUS > 1000ULL ? request.txStartUS - 1000ULL : 0;
         visitDwellMs = request.dwellMs;
         visitEnd = request.end < latestReturn ? request.end : latestReturn;
         if (phase == Phase::Away) {
@@ -298,7 +318,7 @@ struct State {
         const auto target = request.channel;
         const Channel visitChannel = visitOverride.primary ? visitOverride : Channel{target, 0, target};
         visitEntryLeadUS = entryLead(target);
-        visitTxNotBefore = 0;
+        visitPeerHeard = false;
         latestReturn = radio.now() + maxVisitUS - returnMarginUS;
         applyPlan(request);
         cancelled = false;
@@ -343,18 +363,9 @@ struct State {
                 if (alignedVisit) ++peerVisits;
                 else ++sweepVisits;
                 awaySince = radio.now();
-                if (request.aligned && request.txStartUS > awaySince + 1000ULL) {
-                    const uint64_t targetStart = request.txStartUS - 1000ULL;
-                    const uint64_t maxHold = awaySince + visitEntryLeadUS;
-                    visitTxNotBefore = targetStart < maxHold ? targetStart : maxHold;
-                } else {
-                    visitTxNotBefore = 0;
-                }
+                if (visitTxNotBefore <= awaySince) visitTxNotBefore = 0;
                 const uint64_t dwellEnd = awaySince + uint64_t(visitDwellMs) * 1000;
                 if (dwellEnd < visitEnd) visitEnd = dwellEnd;
-                if (visitTxNotBefore && visitEnd > MtkAwdl::visitTxMarginUS &&
-                    visitTxNotBefore >= visitEnd - MtkAwdl::visitTxMarginUS)
-                    visitTxNotBefore = 0;
                 radio.changed();
                 while (!cancelled && radio.now() < visitEnd) {
                     radio.servicePeer();
@@ -370,15 +381,22 @@ struct State {
             (void)radio.drain();
             radio.closeVisitRx();
             start = radio.now();
+            bool returned = false;
             for (unsigned attempt = 0; attempt < 2; ++attempt) {
                 int back = radio.move(base, crossBand);
                 radio.restore(filter, base.primary);
-                if (!back) { ++returns; break; }
+                if (!back) { ++returns; returned = true; break; }
                 ++fails;
                 lastErr = uint32_t(back);
                 paused = true;
             }
             returnTime.record(radio.now() - start);
+            if (!returned) {
+                phase = Phase::Recovery;
+                away = awayWidth = awayCenter = 0;
+                radio.changed();
+                return;
+            }
         }
         const auto finished = radio.now();
         if (moved) homeSince = finished;

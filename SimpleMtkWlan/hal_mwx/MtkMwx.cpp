@@ -459,7 +459,7 @@ struct mwx_txwi {
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 	MwxAwdlTx			mt_awdl;
 	uint32_t			mt_awdl_epoch;
-	uint32_t			mt_awdl_mgmt_visit;
+	uint32_t			mt_awdl_visit;
 	bool				mt_awdl_peer;
 	bool				mt_awdl_aggregate;
 	uint8_t				mt_awdl_away;
@@ -1502,6 +1502,12 @@ mwx_init_hw(struct ifnet *ifp)
 	mwx_write(sc, MT_WF_RFCR(0), sc->sc_rxfilter);
 	MWX_DEV_LOG(sc, "init rxfilter set 0x%08x\n", sc->sc_rxfilter);
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (sc->sc_offchan.phase == Phase::Recovery) {
+		sc->sc_offchan.home = 0;
+		sc->sc_offchan.phase = Phase::Home;
+	}
+#endif
 	ifp->if_flags |= IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
 	sc->sc_dma_stall_logged = 0;
@@ -2909,12 +2915,11 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 	mt->mt_awdl_away = awdlAnnouncement != MwxAwdlTx::None && sc->sc_offchan.phase == Phase::Away ?
 	    sc->sc_offchan.away : 0;
 	mt->mt_awdl = awdlAnnouncement;
+	mt->mt_awdl_visit = mt->mt_awdl_away ? sc->sc_offchan.managementVisit : 0;
 	if (awdlAnnouncement == MwxAwdlTx::Data || awdlAnnouncement == MwxAwdlTx::GroupData)
 		++sc->sc_awdl_completions.dataInFlight;
-	else if (mt->mt_awdl_away) {
-		mt->mt_awdl_mgmt_visit = sc->sc_offchan.managementVisit;
+	else if (mt->mt_awdl_away)
 		++sc->sc_offchan.awayMgmtInFlight;
-	}
 	if (awdlAnnouncement == MwxAwdlTx::VerifiedService || awdlAnnouncement == MwxAwdlTx::Data)
 		mt->mt_awdl_epoch = sc->sc_awdl_channel_epoch;
 	if (awdlAnnouncement != MwxAwdlTx::None) {
@@ -3440,7 +3445,8 @@ mwx_offchan_split(struct mwx_softc *sc, mbuf_t m, uint8_t channel)
 				return true;
 			}
 			++sc->sc_offchan.localDataRx;
-			sc->sc_offchan.noteAwayData(channel, mwx_now_us());
+			sc->sc_offchan.noteAwayPeerRx(channel, frame + 10);
+			sc->sc_offchan.noteAwayData(channel, frame + 10, mwx_now_us());
 		}
 		memcpy(frame + 4, frame + hdr, 6);
 		frame[0] = 0x08;
@@ -3515,9 +3521,8 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 				++v.rx;
 				if (IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac)) {
 					++v.localDataRx;
-					const bool wokeTx = (!v.hasOwner || v.matchesOwner(wh->i_addr2)) &&
-					    v.noteAwayPeerRx(v.away);
-					v.noteAwayData(v.away, mwx_now_us());
+					const bool wokeTx = v.noteAwayPeerRx(v.away, wh->i_addr2);
+					v.noteAwayData(v.away, wh->i_addr2, mwx_now_us());
 					if (wokeTx) mtkAwdlTxCompleted(sc->sc_awdl_controller);
 				}
 			}
@@ -3560,9 +3565,7 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 				if (sc->sc_offchan.phase == Phase::Away && sc->sc_offchan.away == rxi.rxi_chan) {
 					++sc->sc_offchan.rx;
 					++sc->sc_offchan.actionRx;
-					wokeAwayTx = (!sc->sc_offchan.hasOwner ||
-					    sc->sc_offchan.matchesOwner(wh->i_addr2)) &&
-					    sc->sc_offchan.noteAwayPeerRx(rxi.rxi_chan);
+					wokeAwayTx = sc->sc_offchan.noteAwayPeerRx(rxi.rxi_chan, wh->i_addr2);
 				}
 				mtkAwdlObserveAction(sc->sc_awdl_controller, m, rxi.rxi_chan, rxi.rxi_rssi);
 				if (wokeAwayTx) mtkAwdlTxCompleted(sc->sc_awdl_controller);
@@ -4836,14 +4839,13 @@ mwx_txwi_put(struct mwx_softc *sc, struct mwx_txwi *mt)
 	memset(mt->mt_desc, 0, sizeof(*mt->mt_desc));
 	mt->mt_busy = 0;
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
-	if ((mt->mt_awdl == MwxAwdlTx::Data || mt->mt_awdl == MwxAwdlTx::GroupData) &&
-	    sc->sc_awdl_completions.dataInFlight > 0)
-		--sc->sc_awdl_completions.dataInFlight;
-	if (mt->mt_awdl_mgmt_visit) {
-		if (mt->mt_awdl_mgmt_visit == sc->sc_offchan.managementVisit)
-			--sc->sc_offchan.awayMgmtInFlight;
-		mt->mt_awdl_mgmt_visit = 0;
+	if (mt->mt_awdl == MwxAwdlTx::Data || mt->mt_awdl == MwxAwdlTx::GroupData) {
+		if (sc->sc_awdl_completions.dataInFlight > 0)
+			--sc->sc_awdl_completions.dataInFlight;
+	} else if (mt->mt_awdl_visit && mt->mt_awdl_visit == sc->sc_offchan.managementVisit) {
+		--sc->sc_offchan.awayMgmtInFlight;
 	}
+	mt->mt_awdl_visit = 0;
 	if (mt->mt_awdl_aggregate) {
 		mt->mt_awdl_aggregate = false;
 		auto &inFlight = sc->sc_awdl_peer.ba.inFlight;
@@ -10205,11 +10207,8 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 				sc->sc_offchan.dataAck += (status == 0);
 				sc->sc_offchan.dataFailed += (status != 0);
 			}
-			if (mt->mt_awdl_away && !status) {
+			if (mt->mt_awdl_away && !status)
 				++sc->sc_offchan.tx;
-				if (mt->mt_awdl == MwxAwdlTx::Data)
-					sc->sc_offchan.noteAwayData(mt->mt_awdl_away, mwx_now_us());
-			}
 			counts.lastStatus = status;
 			if (mt->mt_awdl == MwxAwdlTx::Data || mt->mt_awdl == MwxAwdlTx::GroupData) {
 				awdlDataReleased = true;
@@ -10234,17 +10233,28 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 						const auto *destination = mtod(mt->mt_mbuf, const uint8_t *) + 4;
 						const auto now = mwx_now_us();
 						counts.unicastAcks.note(destination, now);
-						if (mt->mt_awdl_away) {
+						auto &visit = sc->sc_offchan;
+						const bool validAway = mt->mt_awdl_away && mt->mt_awdl_visit &&
+						    mt->mt_awdl_visit == visit.managementVisit &&
+						    (!visit.hasOwner || visit.matchesOwner(destination));
+						if (validAway) {
+							visit.noteAwayData(mt->mt_awdl_away, destination, now);
 							memcpy(counts.awayAck.address, destination, 6);
 							counts.awayAck.channel = mt->mt_awdl_away;
 							counts.awayAck.timeUS = now;
-						} else if (sc->sc_offchan.enabled && sc->sc_offchan.phase == Phase::Home &&
-						           (!sc->sc_offchan.hasOwner || sc->sc_offchan.matchesOwner(destination))) {
-							sc->sc_offchan.noteHomeActivity(now);
+						} else if (!mt->mt_awdl_away && visit.enabled && visit.phase == Phase::Home &&
+						           (!visit.hasOwner || visit.matchesOwner(destination))) {
+							visit.noteHomeActivity(now);
 						}
-						if (mt->mt_awdl_peer && sc->sc_awdl_peer.active &&
-						    !memcmp(destination, sc->sc_awdl_peer.mac, 6))
-							sc->sc_awdl_peer.lastDataAckUS = now;
+						auto &peer = sc->sc_awdl_peer;
+						if (mt->mt_awdl_peer && peer.active && !memcmp(destination, peer.mac, 6) &&
+						    (!mt->mt_awdl_away || validAway)) {
+							peer.lastDataAckUS = now;
+							if (mt->mt_awdl_away)
+								peer.awayAck = {mt->mt_awdl_away, now};
+							else
+								peer.homeAck = {sc->sc_awdl_tx_channel, now};
+						}
 					}
 					counts.unicastReportedFailed += (status != 0);
 					if (status != 0)
@@ -13603,9 +13613,8 @@ mwx_awdl_amsdu_rx(struct mwx_softc *sc, mbuf_t m, const struct ieee80211_rxinfo 
 	}
 	if (onAway && forLocal) {
 		++sc->sc_offchan.localDataRx;
-		const bool wokeTx = (!sc->sc_offchan.hasOwner || sc->sc_offchan.matchesOwner(ta)) &&
-		    sc->sc_offchan.noteAwayPeerRx(channel);
-		sc->sc_offchan.noteAwayData(channel, now);
+		const bool wokeTx = sc->sc_offchan.noteAwayPeerRx(channel, ta);
+		sc->sc_offchan.noteAwayData(channel, ta, now);
 		if (wokeTx) mtkAwdlTxCompleted(sc->sc_awdl_controller);
 	}
 	memcpy(frame + 4, frame + hdr, 6);
@@ -14118,6 +14127,8 @@ mwx_awdl_associated_width(struct mwx_softc *sc, struct ieee80211_node *node, uin
 uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windowChannel)
 {
 	allowed = false;
+	if (visitHome) *visitHome = 0;
+	if (windowChannel) *windowChannel = 0;
 	auto *sc = com;
 	auto *loop = getMainWorkLoop();
 	if (!sc || !loop || !loop->inGate())
@@ -14131,6 +14142,7 @@ uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windo
 	if (!hwReady)
 		return 0;
 	auto &v = sc->sc_offchan;
+	if (v.phase == Phase::Recovery) return 0;
 	if (visitHome) *visitHome = v.phase == Phase::Home ? 0 : v.home;
 	if (windowChannel) *windowChannel = v.windowChannel();
 	if (v.phase != Phase::Home) {
@@ -14250,7 +14262,7 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 	const bool eligible = kind == MtkAwdl::TxKind::DataBaEligible;
 	const bool data = eligible || kind == MtkAwdl::TxKind::Data;
 	if ((data || kind == MtkAwdl::TxKind::GroupData) && sc->sc_offchan.phase == Phase::Away &&
-	    mwx_now_us() >= sc->sc_offchan.txUntil())
+	    !sc->sc_offchan.canTransmitData(mwx_now_us()))
 		return kIOReturnNotReady;
 	if ((data || kind == MtkAwdl::TxKind::GroupData) && sc->sc_offchan.phase == Phase::Home &&
 	    sc->sc_offchan.sessionMode == MtkAwdl::SessionMode::OffChannelSession &&
@@ -14351,7 +14363,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	    peer.usableOnChannel(peer.mac, curChan, com->sc_offchan.enabled,
 	        com->sc_awdl_tx_channel, com->sc_awdl_width.code);
 	counts.peerChannel = counts.peerWcidActive ? curChan : 0;
-	counts.peerLastDataAckUS = counts.peerWcidActive ? peer.lastDataAckUS : 0;
+	counts.peerLastDataAckUS = counts.peerWcidActive ? peer.lastAckOnChannel(curChan) : 0;
 	if (counts.peerWcidActive) {
 		memcpy(counts.peerMac, peer.mac, sizeof(counts.peerMac));
 		for (uint8_t tid = 0; tid < MwxAwdlPeer::rxBaTids; ++tid)

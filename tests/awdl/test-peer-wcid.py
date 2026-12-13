@@ -978,6 +978,10 @@ static void testLifecycle()
     assert(slot.matches(firstMac, 157) && !slot.matches(nextMac, 157) && !slot.matches(firstMac, 149));
     assert(!slot.stickyForOtherPeer(157, 1000000));
     slot.lastDataAckUS = 1000000;
+    slot.homeAck = {161, 800000};
+    slot.awayAck = {149, 1000000};
+    assert(slot.lastAckOnChannel(161) == 800000 && slot.lastAckOnChannel(149) == 1000000);
+    assert(!slot.lastAckOnChannel(44) && !slot.lastAckOnChannel(0));
     assert(slot.stickyForOtherPeer(157, 3999999));
     assert(!slot.stickyForOtherPeer(157, 4000000));
     assert(!slot.stickyForOtherPeer(149, 2000000));
@@ -997,6 +1001,7 @@ static void testLifecycle()
         Firmware::ClearRxBa, Firmware::ClearRxBa, Firmware::DeleteSta, Firmware::DeleteBss,
         Firmware::AddBss, Firmware::Rlm, Firmware::AddSta, Firmware::AssociateSta}));
     assert(slot.matches(nextMac, 157) && slot.inFlight == 0);
+    assert(!slot.lastAckOnChannel(161) && !slot.lastAckOnChannel(149));
 
     firmware.clearBaError = EIO;
     slot.ba.firmwareMayExist = true;

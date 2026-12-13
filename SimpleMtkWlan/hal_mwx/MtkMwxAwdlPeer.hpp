@@ -654,6 +654,17 @@ struct Slot {
     TxBa ba;
     RxBa rxBa[rxBaTids];
     uint64_t lastDataAckUS, lastDataRxUS;
+    // The same WCID may carry data on both the associated and visit channels.
+    struct ChannelAck {
+        uint8_t channel;
+        uint64_t timeUS;
+    } homeAck, awayAck;
+
+    uint64_t lastAckOnChannel(uint8_t ch) const {
+        if (!ch) return 0;
+        if (homeAck.channel == ch) return homeAck.timeUS;
+        return awayAck.channel == ch ? awayAck.timeUS : 0;
+    }
 
     void stopRxBa() {
         for (auto &session : rxBa)
@@ -752,6 +763,7 @@ struct Slot {
         for (auto &session : rxBa)
             session = {};
         lastDataAckUS = lastDataRxUS = 0;
+        homeAck = awayAck = {};
         channel = newChannel;
         width = newWidth;
         memcpy(mac, destination, sizeof(mac));

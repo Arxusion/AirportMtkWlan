@@ -15,7 +15,7 @@ mwx_offchan_publish(struct mwx_softc *sc)
     auto *controller = sc->sc_awdl_controller;
     if (!controller) return;
     const auto &v = sc->sc_offchan;
-    const char *names[] = {"Home", "Entering", "OffChannel", "Leaving"};
+    const char *names[] = {"Home", "Entering", "OffChannel", "Leaving", "Recovery"};
     char stats[448];
     snprintf(stats, sizeof(stats),
         "en=%u 2g=%u dwellMs=%u homeMs=%u enters=%u returns=%u fails=%u pmFail=%u lastErr=%u "
@@ -54,7 +54,7 @@ mwx_offchan_publish(struct mwx_softc *sc)
 static void
 mwx_offchan_cancel(struct mwx_softc *sc)
 {
-    if (sc->sc_offchan.phase == Phase::Home) return;
+    if (!sc->sc_offchan.inVisit()) return;
     sc->sc_offchan.cancelled = true;
     wakeup(&sc->sc_offchan);
 }
@@ -69,17 +69,16 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
         auto &v = sc->sc_offchan;
         bzero(v.slots, sizeof(v.slots));
         v.syncEnabled = false;
-        v.hasOwner = false;
-        bzero(v.ownerMac, sizeof(v.ownerMac));
+        v.setOwner(nullptr);
         v.lastAwayData = v.urgentUntil = v.homeBusyUntil = 0;
-        if (v.phase == Phase::Home) return kIOReturnSuccess;
+        if (!v.inVisit()) return kIOReturnSuccess;
         mwx_offchan_cancel(sc);
         auto *ih = static_cast<pci_intr_handle_t>(sc->sc_ih);
         if (ih->workloop->onThread()) {
             sc->sc_offchan_stop = true;
             return kIOReturnBusy;
         }
-        while (v.phase != Phase::Home)
+        while (v.inVisit())
             tsleep_nsec(&v, 0, "mwxhome", MSEC_TO_NSEC(100));
         return kIOReturnSuccess;
     }, ih, sc) == kIOReturnSuccess;
@@ -234,6 +233,12 @@ struct MwxVisitRadio {
     void changed() {
         if (sc->sc_offchan.phase == Phase::Entering)
             ifq_set_oactive(&sc->sc_ic.ic_if.if_snd);
+        if (sc->sc_offchan.phase == Phase::Recovery) {
+            sc->sc_hard_reset = 1;
+            if (!sc->sc_offchan_stop && !sc->sc_suspended && !sc->sc_sys_suspended)
+                mwx_reset(sc);
+            wakeup(&sc->sc_offchan);
+        }
         mtkAwdlChannelChanged(sc->sc_awdl_controller);
         mwx_offchan_publish(sc);
     }
@@ -357,6 +362,7 @@ mwx_offchan_task(void *arg)
             }
             sc->sc_offchan_restart = false;
         }
+        if (v.phase == Phase::Recovery) return kIOReturnSuccess;
         if (!sc->sc_awdl_want_dev && sc->sc_awdl_dev_active && !sc->sc_detaching && !sc->sc_suspended)
             (void)mwx_awdl_peer_shutdown(sc, true, true);
         mwx_offchan_finish_bgscan(sc);
@@ -371,13 +377,7 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
     auto &v = sc->sc_offchan;
     v.disallowCh149 = !mwx_offchan_allowed(sc, 149);
     v.syncEnabled = slots != nullptr;
-    if (slots && intent && intent->hasOwner) {
-        memcpy(v.ownerMac, intent->ownerMac, sizeof(v.ownerMac));
-        v.hasOwner = true;
-    } else {
-        v.hasOwner = false;
-        bzero(v.ownerMac, sizeof(v.ownerMac));
-    }
+    v.setOwner(slots && intent && intent->hasOwner ? intent->ownerMac : nullptr);
     if (!slots || !v.enabled) intent = nullptr;
     const auto now = mwx_now_us();
     const bool wasAligned = v.alignedVisit;

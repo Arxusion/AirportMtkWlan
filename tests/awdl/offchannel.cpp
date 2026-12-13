@@ -50,7 +50,7 @@ struct mwx_softc {
     uint16_t sc_offchan_late_mask = 0;
     struct { int mcu_done; } sc_mcu_wait[16]{};
     bool sc_offchan_pm_done = false, sc_offchan_ack = false, sc_offchan_tag_pm = false;
-    bool sc_offchan_bgscan = false;
+    bool sc_offchan_bgscan = false, sc_offchan_stop = false, sc_hard_reset = false;
     unsigned sc_offchan_pm_index = 0;
     struct { unsigned mt_nfree = 64 - MT_PACKET_ID_FIRST, mt_count = 64; } sc_txwi;
     struct { unsigned dataInFlight = 0; } sc_awdl_completions;
@@ -138,13 +138,15 @@ void ifq_set_oactive(int *q) { *q = 1; }
 void ifq_clr_oactive(int *q) { *q = 0; }
 void mwx_start(If *ifp) { assert(!ifp->if_snd); ++sim.resumes; }
 void wakeup(void *) {}
+void mwx_reset(mwx_softc *sc) { assert(sc->sc_hard_reset); sc->sc_resetting = true; }
 static unsigned awayPeerServices;
 static void mwx_offchan_service_awdl_peer(mwx_softc *) { ++awayPeerServices; }
 void mtkAwdlChannelChanged(void *sc) {
     auto &s = *static_cast<mwx_softc *>(sc);
     assert(s.sc_ic.ic_if.if_snd == (s.sc_offchan.phase != Phase::Home));
     auto &v = s.sc_offchan;
-    assert(v.windowChannel() == (v.phase == Phase::Entering || v.phase == Phase::Away ? v.away : v.home));
+    assert(v.windowChannel() == (v.phase == Phase::Entering || v.phase == Phase::Away ? v.away :
+        v.phase == Phase::Home || v.phase == Phase::Leaving ? v.home : 0));
     sim.channels.push_back(v.physical());
 }
 void mwx_offchan_publish(mwx_softc *) {}
@@ -176,11 +178,12 @@ static void visitAccounting() {
                          MwxAwdlTx::BaAction, MwxAwdlTx::BaRequest, MwxAwdlTx::Data,
                          MwxAwdlTx::GroupData, MwxAwdlTx::None}) {
             assign(&sc, &old, tag);
+            assert(old.mt_awdl_visit == (old.mt_awdl_away ? v.managementVisit : 0));
             bool data = tag == MwxAwdlTx::Data || tag == MwxAwdlTx::GroupData;
             assert(sc.sc_awdl_completions.dataInFlight == unsigned(data));
             assert(v.awayMgmtInFlight == unsigned(phase == Phase::Away && !data && tag != MwxAwdlTx::None));
             release(&sc, &old);
-            assert(!old.mt_awdl_mgmt_visit && !v.awayMgmtInFlight && !sc.sc_awdl_completions.dataInFlight);
+            assert(!old.mt_awdl_visit && !v.awayMgmtInFlight && !sc.sc_awdl_completions.dataInFlight);
         }
     }
     assign(&sc, &old, MwxAwdlTx::BaAction);
@@ -473,6 +476,7 @@ static void activePeerRuns() {
     const uint64_t slot1 = heard + period + 5000;
     assert(!ext.plan(slot1).channel);
     // With fresh away data (< 200 ms) -> stays on 149 across slots 1 and 2, stopping at slot 3 (ch 6).
+    ext.lastAwayChannel = 149;
     ext.lastAwayData = slot1 - 10000;
     const auto extPlan = ext.plan(slot1);
     assert(extPlan.channel == 149 && extPlan.aligned && extPlan.end == heard + 3 * period);
@@ -546,6 +550,7 @@ int main() {
     activePeerRuns();
     visitFilter();
     mwx_softc rx; rx.sc_offchan.away = 149;
+    rx.sc_offchan.phase = Phase::Away;
     for (uint8_t order : {0,0x80}) {
         Mbuf m; m.len = 90; auto *f = m.bytes;
         const uint8_t bssid[] = {0,0x25,0,0xff,0x94,0x73};
@@ -629,11 +634,25 @@ int main() {
     assert(sim.commands.size() == 2 && sim.timing == std::vector<int>({149,157}) && sim.nulls[0]);
     assert(!failed.sc_offchan.paused && failed.sc_offchan.retryAfter == sim.now + 500000);
     for (int retry : {0,ETIMEDOUT}) {
-        sim = {}; mwx_softc ret; sim.errors = {0,ETIMEDOUT,retry}; visit(ret,149);
+        sim = {}; mwx_softc ret; sim.errors = {0,ETIMEDOUT,retry};
+        MwxVisitRadio radio{&ret};
+        auto &v = ret.sc_offchan;
+        v.visit(radio, {157,CMD_CBW_80MHZ,155}, {149,sim.now+150000,60,250,false});
         assert(sim.commands.size() == 3 && ret.sc_offchan.paused && ret.sc_offchan.lastErr == ETIMEDOUT);
-        assert(ret.sc_offchan.returns == unsigned(!retry) && sim.nulls[0]);
+        assert(v.returns == unsigned(!retry) && sim.nulls[0] == unsigned(!retry));
+        assert(sim.resumes == unsigned(!retry) && bool(ret.sc_ic.ic_if.if_snd) == bool(retry));
+        assert(v.physical() == (retry ? 0 : 157) && sim.channels.back() == v.physical());
+        assert(v.homeDataAllowed(157, 157) == !retry && !v.txUntil());
+        assert(!v.inVisit() && ret.sc_hard_reset == bool(retry) && ret.sc_resetting == bool(retry));
+        assert(v.phase == (retry ? Phase::Recovery : Phase::Home));
         assert(sim.timing == std::vector<int>({149,157,157}));
     }
+    sim = {}; mwx_softc stopping; sim.errors = {0,ETIMEDOUT,ETIMEDOUT};
+    stopping.sc_offchan_stop = true;
+    MwxVisitRadio stopRadio{&stopping};
+    stopping.sc_offchan.visit(stopRadio, {157,CMD_CBW_80MHZ,155}, {149,sim.now+150000,60,250,false});
+    assert(stopping.sc_offchan.phase == Phase::Recovery && !stopping.sc_offchan.inVisit());
+    assert(stopping.sc_hard_reset && !stopping.sc_resetting && !sim.nulls[0] && !sim.resumes);
     sim = {}; mwx_softc band; sim.errors = {ETIMEDOUT,0,0};
     visit(band,6);
     assert(sim.commands.size() == 3 && band.sc_offchan.returns == 1 && !band.sc_offchan.enters);
@@ -855,6 +874,7 @@ int main() {
         const uint64_t synNow = t0 + 3 * eaw + 5000;
         sweep.peer = MtkAwdl::activeVisitPeer(p, 44, false, {}, {}, synNow);
         assert(sweep.peer.sparse() && (sweep.peer.awayMask & (1u << 3)));
+        sweep.lastAwayChannel = 149;
         sweep.lastAwayData = synNow;
         const auto hold = sweep.plan(synNow + 2000);
         assert(hold.channel == 149 && hold.end == synNow + 80000);
@@ -1130,9 +1150,18 @@ int main() {
             uint64_t now() const { return t; }
             void sleepUntil(uint64_t end) {
                 if (state->phase == Phase::Away && state->txNotBefore()) {
-                    wokeEarly = state->noteAwayPeerRx(149);
-                    assert(wokeEarly && state->txNotBefore() == 0);
-                    assert(!state->noteAwayPeerRx(149));
+                    const uint8_t other[6] = {4};
+                    const auto open = state->txNotBefore();
+                    assert(!state->canTransmitData(t));
+                    assert(!state->noteAwayPeerRx(149, other));
+                    state->noteAwayData(149, other, t);
+                    assert(!state->lastAwayData && state->visitEnd == end && state->txNotBefore() == open);
+                    const auto close = state->txUntil();
+                    assert(!state->canTransmitData(close));
+                    assert(state->canTransmitData(open) == (close != 0));
+                    wokeEarly = state->noteAwayPeerRx(149, state->ownerMac);
+                    assert(wokeEarly == (close != 0) && state->canTransmitData(t) == wokeEarly);
+                    assert(!state->noteAwayPeerRx(149, state->ownerMac));
                 }
                 t = end;
             }
@@ -1154,10 +1183,40 @@ int main() {
         MwxOffchannel::State eState{};
         eState.enabled = eState.syncEnabled = true;
         eState.home = 6;
+        eState.hasOwner = true;
+        eState.ownerMac[0] = 2;
         EarlyTxRadio eRadio{slot9 - 26000, &eState, 0, false};
         eState.visit(eRadio, {6, 0, 6}, {149, slot9 + 5 * period, 350, 60, true, true, 80, slot9});
         // Arrived at slot9 - 13000 (2 ms pm1 + 11 ms move), so txNotBefore == slot9 - 1000.
         assert(eRadio.observedNotBefore == slot9 - 1000 && eRadio.wokeEarly);
         assert(eState.txNotBefore() == 0);
+        EarlyTxRadio clipped{slot9 - 26000, &eState, 0, false};
+        eState.visit(clipped, {6, 0, 6}, {149, slot9 + 9000, 350, 60, true, true, 80, slot9});
+        assert(clipped.observedNotBefore == slot9 - 1000 && !clipped.wokeEarly);
+
+        const uint8_t first[6] = {2}, second[6] = {4};
+        MwxOffchannel::State handoff{};
+        handoff.phase = Phase::Away;
+        handoff.away = 149;
+        handoff.awaySince = slot9 - 13000;
+        handoff.latestReturn = slot9 + 100000;
+        handoff.noteAwayData(149, first, handoff.awaySince);
+        handoff.setOwner(first);
+        assert(handoff.lastAwayData == handoff.awaySince);
+        handoff.applyPlan({149, slot9 + 80000, 100, 60, true, true, 80, slot9});
+        assert(handoff.noteAwayPeerRx(149, first));
+        handoff.setOwner(first);
+        assert(handoff.canTransmitData(handoff.awaySince));
+        handoff.setOwner(second);
+        assert(!handoff.lastAwayData && !handoff.canTransmitData(handoff.awaySince));
+        assert(!handoff.noteAwayPeerRx(149, first));
+        handoff.applyPlan({149, slot9 + 14000, 100, 60, true, true, 80, slot9});
+        assert(!handoff.txUntil() && !handoff.noteAwayPeerRx(149, second));
+        handoff.applyPlan({149, slot9 + 80000, 100, 60, true, true, 80, slot9 + 2000});
+        assert(!handoff.canTransmitData(slot9) && handoff.canTransmitData(slot9 + 1000));
+        handoff.setOwner(nullptr);
+        handoff.noteAwayData(149, first, slot9);
+        handoff.setOwner(second);
+        assert(!handoff.lastAwayData && !handoff.lastAwayChannel);
     }
 }

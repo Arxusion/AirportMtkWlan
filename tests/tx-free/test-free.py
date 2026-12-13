@@ -17,7 +17,7 @@ struct mbuf {unsigned char* raw;size_t len,off;};
 #define __MAC_26_0 260000
 #include <HAL/MtkAwdlAnnouncement.hpp>
 enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest };
-struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away;};
+struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit;};
 #include "MtkMwxOffchannel.hpp"
 using MwxOffchannel::Phase;
 void wakeup(void*) {}
@@ -28,7 +28,10 @@ struct mwx_softc {
  struct { uint8_t fixedMcs; } sc_awdl_he;
  void *sc_awdl_controller;
  struct { unsigned num_streams; } sc_capa;
- struct { bool active; uint8_t channel; uint64_t lastDataAckUS; uint8_t mac[6]; } sc_awdl_peer;
+ struct {
+  bool active; uint8_t channel; uint64_t lastDataAckUS; uint8_t mac[6];
+  struct {uint8_t channel; uint64_t timeUS;} homeAck, awayAck;
+ } sc_awdl_peer;
  struct {int mt_count;mwx_txwi mt_data[16];} sc_txwi;
  MtkAwdl::AnnouncementCompletions sc_awdl_completions;
  uint32_t sc_awdl_channel_epoch;
@@ -47,7 +50,8 @@ void m_freem(mbuf*m){free(m->raw);delete m;}
 #define MT_TX_FREE0_MSDU_CNT_GET(x) (((x)>>16)&0x3ff)
 #define MT_TX_FREE_MSDU_ID_GET(x) (((x)>>16)&0x7fff)
 void mwx_tx_kick(mwx_softc*){}
-uint64_t mwx_now_us(){return 1000;}
+uint64_t nowUS=1000;
+uint64_t mwx_now_us(){return nowUS;}
 unsigned releases;
 unsigned awdlWakes;
 void mtkAwdlTxCompleted(void *) { ++awdlWakes; }
@@ -187,13 +191,14 @@ int main(int argc,char**argv){
  assert(counts.verifiedCompletionLastUS==500 && counts.verifiedCompletionMaxUS==500);
 
  // A delayed ACK on the previous channel cannot sustain the current peer.
- auto ack = [](mwx_softc &device, const uint8_t *mac, uint32_t epoch, uint8_t away = 0, unsigned status = 0) {
+ auto ack = [](mwx_softc &device, const uint8_t *mac, uint32_t epoch, uint8_t away = 0,
+               unsigned status = 0, uint32_t visit = 0, bool dedicated = false) {
   auto tx = packet(24), completion = packet(12);
   memcpy(mtod(tx,uint8_t*)+4,mac,6);
   auto txFree=mtod(completion,uint32_t*);
   txFree[0]=1u<<16;
   txFree[2]=(7u<<16) | (status<<13);
-  device.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,epoch,0,false,false,tx,away};
+  device.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,epoch,0,dedicated,false,tx,away,visit};
   mwx_mac_tx_free(&device,completion);
  };
  const auto beforeAwayAck = sc.sc_offchan.dataAck, beforeAwayFail = sc.sc_offchan.dataFailed;
@@ -206,8 +211,7 @@ int main(int argc,char**argv){
  assert(rate_acks == homeAcks + 1 && !feedbackWide && !feedbackMcs && !feedbackOfdmOnly);
  ack(sc,other,9,6);
  assert(rate_acks == homeAcks + 2 && !feedbackWide && !feedbackMcs && feedbackOfdmOnly);
- assert(sc.sc_offchan.phase == Phase::Home && sc.sc_offchan.lastAwayChannel == 6 &&
-        sc.sc_offchan.lastAwayData == 1000);
+ assert(sc.sc_offchan.phase == Phase::Home && !sc.sc_offchan.lastAwayChannel && !sc.sc_offchan.lastAwayData);
  assert(!counts.unicastAcks.lastActive(other));
  ack(sc,other,10);
  assert(counts.unicastAcks.lastActive(other)==1000); // Also track fallback Data without a WCID.
@@ -215,6 +219,9 @@ int main(int argc,char**argv){
  ack(sc,other,10,149,1);
  assert(!counts.awayAck.timeUS);
  ack(sc,other,10,149);
+ assert(!counts.awayAck.timeUS);
+ sc.sc_offchan.clearManagement();
+ ack(sc,other,10,149,0,sc.sc_offchan.managementVisit);
  assert(counts.awayAck.timeUS == 1000 && counts.awayAck.matches(other,149) && !counts.awayAck.matches(other,6));
  // Home-channel lastHomeData is only updated on ACKed home TX, never on failed home TX.
  sc.sc_offchan.enabled = true; sc.sc_offchan.phase = Phase::Home; sc.sc_offchan.lastHomeData = 0;
@@ -233,6 +240,31 @@ int main(int argc,char**argv){
  sc.sc_offchan.phase = Phase::Home;
  ack(sc,other,10,149,1);
  assert(rate_fails == prevFails + 1);
+
+ // Shared WCID: a 149 ACK cannot refresh 161, or vice versa.
+ auto &v = sc.sc_offchan;
+ const auto &slot = sc.sc_awdl_peer;
+ sc.sc_awdl_tx_channel = 161;
+ ack(sc,peer,10,0,0,0,true);
+ assert(slot.homeAck.channel == 161 && slot.homeAck.timeUS == 1000 && !slot.awayAck.timeUS);
+ nowUS = 2000;
+ v.phase = Phase::Away; v.away = 149; v.visitEnd = 50000; v.visitTxNotBefore = 9000;
+ v.hasOwner = true; memcpy(v.ownerMac,peer,6); v.managementVisit = 2;
+ ack(sc,peer,9,149,0,2,true);
+ ack(sc,peer,10,149,0,1,true);
+ ack(sc,other,10,149,0,2);
+ assert(!v.lastAwayData && !slot.awayAck.timeUS && counts.awayAck.timeUS == 1000);
+ assert(v.txNotBefore() == 9000 && slot.lastDataAckUS == 1000);
+ ack(sc,peer,10,149,0,2,true);
+ assert(v.lastAwayData == nowUS && v.txNotBefore() == 9000);
+ assert(counts.awayAck.matches(peer,149) && counts.awayAck.timeUS == nowUS);
+ assert(slot.awayAck.channel == 149 && slot.awayAck.timeUS == nowUS && slot.homeAck.timeUS == 1000);
+ nowUS = 3000;
+ v.phase = Phase::Home;
+ ack(sc,peer,10,0,0,0,true);
+ assert(slot.homeAck.timeUS == nowUS && slot.awayAck.timeUS == 2000);
+ ack(sc,peer,10,149,0,2,true);
+ assert(v.lastAwayData == 2000 && slot.homeAck.timeUS == nowUS && slot.awayAck.timeUS == nowUS);
  puts("PASS: AWDL completion attribution & rate feedback, short headers,64 valid mixed PAIR/MSDU events,63 truncated PAIR lists; extracted firmware TX-free parser ASan/UBSan.");
 }
 '''
