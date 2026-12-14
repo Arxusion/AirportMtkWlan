@@ -77,6 +77,10 @@ IOReturn AirportItlwmSkywalkInterface::getHE_CAPABILITY(apple80211_he_capability
 IOReturn AirportItlwmSkywalkInterface::getSIB_COEX_STATUS(apple80211_sib_coex_status *d)
 {
     if (!d) return kIOReturnBadArgument;
+    {
+        static unsigned calls = 0;
+        XYLog("getSIB_COEX_STATUS: #%u -> success (zeroed)\n", ++calls);
+    }
     bzero(reinterpret_cast<uint8_t *>(d), 16);
     return kIOReturnSuccess;
 }
@@ -1109,6 +1113,10 @@ getCOLOCATED_NETWORK_SCOPE_ID(apple80211_colocated_network_scope_id *as)
 {
     if (!as)
         return kIOReturnBadArgument;
+    {
+        static unsigned calls = 0;
+        XYLog("getCOLOCATED_NETWORK_SCOPE_ID: #%u -> success\n", ++calls);
+    }
     as->version = APPLE80211_VERSION;
     return kIOReturnSuccess;
 }

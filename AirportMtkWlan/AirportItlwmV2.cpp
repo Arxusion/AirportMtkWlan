@@ -1303,6 +1303,15 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
     that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
     static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->handleWCLLink(
         (IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
+    /*
+     * WCLNetManager::firstLinkUp() cross-checks its BSS state through the
+     * bulletin board; an 802.1X enterprise join reports "join out of sync"
+     * and drops the link after 10 s unless the standard BSS/SSID/link
+     * notifications are published (AppleBCMWLAN does this on link change).
+     */
+    that->fNetIf->postMessage(APPLE80211_M_LINK_CHANGED, nullptr, 0, false);
+    that->fNetIf->postMessage(APPLE80211_M_BSSID_CHANGED, nullptr, 0, false);
+    that->fNetIf->postMessage(APPLE80211_M_SSID_CHANGED, nullptr, 0, false);
     return kIOReturnSuccess;
 #else
     IOReturn ret = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
@@ -1398,7 +1407,17 @@ IOReturn AirportItlwm::outputStartGated(OSObject *owner, void *arg0, void *arg1,
         mbuf_t next = mbuf_nextpkt(m);
         mbuf_setnextpkt(m, NULL);
 #ifdef AIRPORT_WCL
-        self->enqueuePacket(m);
+        {
+            /* Tell IO80211's InterfaceMonitor that a packet entered the
+               submission path. Its LQM/PeerMonitor "data path stuck" logic
+               depends on these counters; without them the link is torn down
+               every ~10 s even though traffic flows normally. */
+            uint32_t frameLen = mbuf_pkthdr_len(m);
+            UInt32 enqStatus = self->enqueuePacket(m);
+            if (enqStatus == kIOReturnOutputSuccess && self->fNetIf)
+                self->fNetIf->recordOutputPacket(
+                    (apple80211_wme_ac)APPLE80211_WME_AC_BE, 1, int(frameLen));
+        }
 #else
         self->outputPacket(m, NULL);
 #endif

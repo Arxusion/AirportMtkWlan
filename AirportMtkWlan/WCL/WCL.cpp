@@ -164,6 +164,10 @@ IOReturn AirportItlwmSkywalkInterface::updateWCLLinkQualityGated(
     }
     if (arg1 || quality != self->wclReportedLinkQuality ||
         interface != self->wclLinkQualityInterface) {
+        XYLog("updateWCLLinkQuality: quality=%d (was %d) portAuthorized=%d linkUp=%d state=%d\n",
+              quality, self->wclReportedLinkQuality, self->portAuthorized ? 1 : 0,
+              self->linkState() == kIO80211NetworkLinkUp ? 1 : 0,
+              ic ? int(ic->ic_state) : -1);
         self->setLQM(static_cast<unsigned long long>(static_cast<long long>(quality)));
         self->wclReportedLinkQuality = quality;
         self->wclLinkQualityInterface = interface;
@@ -178,11 +182,48 @@ void AirportItlwmSkywalkInterface::free()
     IO80211InfraProtocol::free();
 }
 
-IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *, void *a0, void *a1, void *a2, void *)
+IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *owner, void *a0, void *a1, void *a2, void *a3)
+{
+    auto self = static_cast<AirportItlwmSkywalkInterface *>(a0);
+    IOReturn rv = self->wclCommandImpl(owner, a0, a1, a2, a3);
+    /* Exit log: pair with the entry log in wclCommandImpl so a single reboot
+       shows both the command the framework issued and how we answered it. */
+    ieee80211com *ic = (self && self->fHalService) ? self->fHalService->get80211Controller() : nullptr;
+    XYLog("wclCommandRsp: cmd=%lu rv=0x%x state=%d joinPending=%d firstBeacon=%d "
+          "portAuthorized=%d bssValid=%d bss=%d\n",
+          (unsigned long)uintptr_t(a1), int(rv), ic ? int(ic->ic_state) : -1,
+          self && self->joinPending ? 1 : 0, self && self->firstBeaconNotified ? 1 : 0,
+          self && self->portAuthorized ? 1 : 0, self && self->wclBssValid ? 1 : 0,
+          ic && ic->ic_bss ? 1 : 0);
+    return rv;
+}
+
+IOReturn AirportItlwmSkywalkInterface::wclCommandImpl(OSObject *, void *a0, void *a1, void *a2, void *)
 {
     auto self = static_cast<AirportItlwmSkywalkInterface *>(a0);
     if (self->wclStopping)
         return kIOReturnNotReady;
+    {
+        /*
+         * Instrumentation (brief r7 §6 P1): record every WCL command the
+         * framework issues while the link is up, so the ~10 s forced-leave
+         * sequence (WCL_REASSOC -> resetStuckDataPathCheck -> case 3) can be
+         * attributed to the queries that preceded it. Timestamps use
+         * mach_absolute_time (nanoseconds) so they survive sleep and align
+         * with the kernel unified log.
+         */
+        ieee80211com *dbgIc = self->fHalService ? self->fHalService->get80211Controller() : nullptr;
+        uint64_t dbgNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &dbgNs);
+        XYLog("wclCommand: cmd=%lu ns=%llu state=%d scanPending=%d joinPending=%d "
+              "portAuthorized=%d assocNotified=%d firstBeacon=%d bssValid=%d beacons=%u\n",
+              (unsigned long)uintptr_t(a1), (unsigned long long)dbgNs,
+              dbgIc ? int(dbgIc->ic_state) : -1,
+              self->scanPending ? 1 : 0, self->joinPending ? 1 : 0,
+              self->portAuthorized ? 1 : 0, self->assocNotified ? 1 : 0,
+              self->firstBeaconNotified ? 1 : 0, self->wclBssValid ? 1 : 0,
+              (unsigned)self->wclAssociatedBeacons);
+    }
     switch (uintptr_t(a1)) {
         case 13: return self->copyWCLChannels(a2);
         case 14: return self->copyWCLTrafficCounters(a2);
@@ -199,18 +240,37 @@ IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *, void *a0, void *a1
         case 0: return self->beginWCLScan(static_cast<apple80211ScanRequest *>(a2));
         case 1: return self->beginWCLJoin(static_cast<apple80211AssocCandidates *>(a2));
         case 2: return self->abortWCLJoin();
-        case 3: return self->leaveWCLNetwork();
-        case 6: return self->copyWCLExtendedBss(a2);
+        case 3: return self->leaveWCLNetwork("wcl-command");
+        case 6: {
+            IOReturn rv = self->copyWCLExtendedBss(a2);
+            XYLog("getWCL_EXTENDED_BSS_INFO: state=%d bss=%d rv=0x%x\n",
+                  int(self->fHalService->get80211Controller()->ic_state),
+                  self->fHalService->get80211Controller()->ic_bss != nullptr, int(rv));
+            return rv;
+        }
         case 7:
             if (!a2 || !self->wclBssValid || !self->wclAssociatedBeacons)
                 return kIOReturnNotReady;
             memcpy(a2, self->wclBeaconInfo, sizeof(self->wclBeaconInfo));
             return kIOReturnSuccess;
-        case 5:
-            if (!a2 || !self->wclBssValid)
-                return kIOReturnNotReady;
-            memcpy(a2, self->wclBssInfo, sizeof(self->wclBssInfo));
-            return kIOReturnSuccess;
+        case 5: {
+            bool valid = a2 && self->wclBssValid;
+            if (valid)
+                memcpy(a2, self->wclBssInfo, sizeof(self->wclBssInfo));
+            ieee80211com *wic = self->fHalService->get80211Controller();
+            XYLog("getWCL_BSS_INFO: bssValid=%d assocNotified=%d assocBeacons=%u bss=%d curBssid=%02x:%02x:%02x:%02x:%02x:%02x joinBssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                  valid ? 1 : 0, self->assocNotified ? 1 : 0,
+                  self->wclAssociatedBeacons, wic->ic_bss != nullptr,
+                  wic->ic_bss ? wic->ic_bss->ni_bssid[0] : 0,
+                  wic->ic_bss ? wic->ic_bss->ni_bssid[1] : 0,
+                  wic->ic_bss ? wic->ic_bss->ni_bssid[2] : 0,
+                  wic->ic_bss ? wic->ic_bss->ni_bssid[3] : 0,
+                  wic->ic_bss ? wic->ic_bss->ni_bssid[4] : 0,
+                  wic->ic_bss ? wic->ic_bss->ni_bssid[5] : 0,
+                  self->joinBSSID[0], self->joinBSSID[1], self->joinBSSID[2],
+                  self->joinBSSID[3], self->joinBSSID[4], self->joinBSSID[5]);
+            return valid ? kIOReturnSuccess : kIOReturnNotReady;
+        }
         case 4:
             self->finishWCLScan(kIOReturnAborted);
             return kIOReturnSuccess;
@@ -251,11 +311,19 @@ IOReturn AirportItlwmSkywalkInterface::setWCL_REASSOC(apple80211_reassoc *)
 {
     /*
      * IO80211PeerMonitor::checkForDPS() fires WCL_REASSOC after idle intervals
-     * with successfulTx:0. Returning kIOReturnUnsupported (matching v2.1.6 and
-     * Sequoia) prevents unsolicited same-BSSID REASSOC_REQ frames from tearing
-     * down active RSN keys and AWDL sessions.
+     * with successfulTx:0, as a *recovery* action: kernel-side evidence shows
+     *   Set WCL_REASSOC -> FAIL(Unsupported)
+     *   resetStuckDataPathCheck        (27 ms later)
+     *   setLinkStateInternal: DOWN     (forced WCL_LEAVE_NETWORK, case 3)
+     * i.e. a refused recovery escalates straight into a forced tear-down.
+     *
+     * We still do NOT emit an unsolicited same-BSSID REASSOC_REQ (that would
+     * tear down the live RSN keys / AWDL), but we now answer success so the
+     * framework stops treating the data path as unrecoverable.
+     * [r9 A/B-1 experiment: flip Unsupported -> Success]
      */
-    return kIOReturnUnsupported;
+    XYLog("setWCL_REASSOC: called -> returning SUCCESS (no frame sent)\n");
+    return kIOReturnSuccess;
 }
 
 void AirportItlwmSkywalkInterface::replayWCLCachedScan(const AirportWCL::ScanRequest &scan)
@@ -294,6 +362,12 @@ IOReturn AirportItlwmSkywalkInterface::beginWCLScan(apple80211ScanRequest *reque
     if (!AirportWCL::decodeScan(request, 0x1550, scan))
         return kIOReturnBadArgument;
     ieee80211com *ic = fHalService->get80211Controller();
+    // Instrumentation (r7 §6 P2): quantify the framework-requested scan duty
+    // cycle vs. the home/away budget it handed us (case 15).
+    XYLog("beginWCLScan: channels=%u type=%u targets=%u wildcard=%d awayBudgetMs=%u\n",
+          scan.channelCount, scan.type, (unsigned)scan.targets.count,
+          scan.targets.wildcard ? 1 : 0,
+          ic ? ic->ic_wcl_scan_away_time_ms : 0);
     if (!(ic->ic_if.if_flags & IFF_RUNNING))
         return kIOReturnNotReady;
     // Clear stale F_BGSCAN left if the link exited RUN while a background scan ran.
@@ -375,7 +449,8 @@ void AirportItlwmSkywalkInterface::finishWCLScan(IOReturn status)
     scanCompleted = false;
     scanSource->cancelTimeout();
     fHalService->get80211Controller()->ic_wcl_scan_requested = false;
-    instance->postMessage(this, AirportWCL::ScanDone, &status, sizeof(status), true);
+    XYLog("finishWCLScan: status=0x%x -> post ScanDone\n", int(status));
+    postMessage(AirportWCL::ScanDone, &status, sizeof(status), true);
 }
 
 void AirportItlwmSkywalkInterface::completeWCLScan()
@@ -420,12 +495,21 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
     size_t messageSize = sizeof(*metadata) + metadata->ieLength;
     if (assocNotified && IEEE80211_ADDR_EQ(node->ni_bssid, joinBSSID)) {
         wclBssValid = messageSize <= sizeof(wclBssInfo);
+        /* Beacon arrives every ~100 ms; log only the first association window
+           and sparsely afterwards so the ring buffer keeps join/leave evidence. */
+        if (!firstBeaconNotified || (wclAssociatedBeacons % 1000) == 0)
+            XYLog("publishWCLBeacon: bssid=%02x:%02x:%02x:%02x:%02x:%02x ssidLen=%u ch=%u rssi=%d ieLen=%u msgSize=%zu bssValid=%d firstBeacon=%d portAuthorized=%d\n",
+              metadata->bssid[0], metadata->bssid[1], metadata->bssid[2],
+              metadata->bssid[3], metadata->bssid[4], metadata->bssid[5],
+              metadata->ssidLength, metadata->channel, int(metadata->rssi),
+              unsigned(metadata->ieLength), messageSize, wclBssValid ? 1 : 0,
+              firstBeaconNotified ? 1 : 0, portAuthorized ? 1 : 0);
         if (wclBssValid) {
             bzero(wclBssInfo, sizeof(wclBssInfo));
             memcpy(wclBssInfo, metadata, messageSize);
         }
     }
-    instance->postMessage(this, AirportWCL::ScanResult, metadata, messageSize, true);
+    postMessage(AirportWCL::ScanResult, metadata, messageSize, true);
     IOFree(metadata, size);
 }
 
@@ -448,29 +532,70 @@ IOReturn AirportItlwmSkywalkInterface::setCLEAR_PMKSA_CACHE(void *)
 IOReturn AirportItlwmSkywalkInterface::installWCLKey(apple80211_key *key)
 {
     static_assert(sizeof(apple80211_key) == 0x94, "WCL cipher key layout");
-    if (!key || !AirportWCL::validCipherKey(key->key_cipher_type, key->key_len,
-            key->key_flags, key->key_index, key->key_rsc_len))
+    if (!key) {
+        XYLog("installWCLKey: null key\n");
+        return kIOReturnBadArgument;
+    }
+    /*
+     * WCL's eapolclient first issues an empty (len=0) PMK/MSK/PMKSA call to
+     * clear the cached key, then sends the real 32-byte MSK after the 802.1X
+     * handshake completes.  Treat the empty call as success like the legacy
+     * (non-WCL) path does; returning BadArgument makes the supplicant declare
+     * 802.1X failure and tear the link down every retry interval.
+     */
+    if (key->key_len == 0 &&
+        (key->key_cipher_type == APPLE80211_CIPHER_PMK ||
+         key->key_cipher_type == APPLE80211_CIPHER_PMKSA ||
+         key->key_cipher_type == APPLE80211_CIPHER_MSK)) {
+        XYLog("installWCLKey: clear cipher=%u len=0 -> success\n",
+              unsigned(key->key_cipher_type));
+        return kIOReturnSuccess;
+    }
+    bool valid = AirportWCL::validCipherKey(key->key_cipher_type, key->key_len,
+            key->key_flags, key->key_index, key->key_rsc_len);
+    XYLog("installWCLKey: cipher=%u len=%u flags=0x%x idx=%u rscLen=%u valid=%d\n",
+          unsigned(key->key_cipher_type), unsigned(key->key_len),
+          unsigned(key->key_flags), unsigned(key->key_index),
+          unsigned(key->key_rsc_len), valid);
+    if (!valid)
         return kIOReturnBadArgument;
     auto ic = fHalService->get80211Controller();
     auto ni = ic->ic_bss;
-    if (!ic->ic_wcl_enterprise || !ni || ic->ic_state != IEEE80211_S_RUN)
+    if (!ic->ic_wcl_enterprise || !ni || ic->ic_state != IEEE80211_S_RUN) {
+        XYLog("installWCLKey: not ready enterprise=%d ni=%d state=%d\n",
+              ic->ic_wcl_enterprise ? 1 : 0, ni != nullptr ? 1 : 0,
+              int(ic->ic_state));
         return kIOReturnNotReady;
+    }
     if (key->key_cipher_type == APPLE80211_CIPHER_PMK ||
         key->key_cipher_type == APPLE80211_CIPHER_PMKSA ||
         key->key_cipher_type == APPLE80211_CIPHER_MSK) {
         // WCL's native user-client rejects PTK/GTK, and delivers a PMK/MSK
         // instead. Use the existing net80211 four-way/group-key handshake.
-        if (!ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms))
+        if (!ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
+            XYLog("installWCLKey: rejected PMK/PMKSA/MSK akm=0x%x (not 8021x)\n",
+                  unsigned(ni->ni_rsnakms));
             return kIOReturnBadArgument;
+        }
         uint8_t any = 0;
         for (auto byte : key->key_ea.octet) any |= byte;
-        if (any && !IEEE80211_ADDR_EQ(key->key_ea.octet, ni->ni_bssid))
+        if (any && !IEEE80211_ADDR_EQ(key->key_ea.octet, ni->ni_bssid)) {
+            XYLog("installWCLKey: rejected PMK/PMKSA/MSK key_ea=%02x:%02x:%02x:%02x:%02x:%02x bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                  key->key_ea.octet[0], key->key_ea.octet[1], key->key_ea.octet[2],
+                  key->key_ea.octet[3], key->key_ea.octet[4], key->key_ea.octet[5],
+                  ni->ni_bssid[0], ni->ni_bssid[1], ni->ni_bssid[2],
+                  ni->ni_bssid[3], ni->ni_bssid[4], ni->ni_bssid[5]);
             return kIOReturnBadArgument;
+        }
         auto pmk = ieee80211_pmksa_add(ic, (enum ieee80211_akm)ni->ni_rsnakms,
                                      ni->ni_macaddr, key->key, 0);
+        XYLog("installWCLKey: PMK add cipher=%u result=%s\n",
+              unsigned(key->key_cipher_type),
+              pmk ? "ok" : "failed");
         IOReturn result = pmk ? kIOReturnSuccess : kIOReturnNoMemory;
         return result;
     }
+    XYLog("installWCLKey: unsupported cipher=%u\n", unsigned(key->key_cipher_type));
     return kIOReturnUnsupported;
 }
 
@@ -479,6 +604,8 @@ IOReturn AirportItlwmSkywalkInterface::accessWCLRSN(apple80211_rsn_ie_data *data
     if (!data) return kIOReturnBadArgument;
     auto ic = fHalService->get80211Controller();
     if (write) {
+        XYLog("accessWCLRSN: write len=%u -> Unsupported (net80211 owns RSN IE)\n",
+              unsigned(data->len));
         if (!AirportWCL::validRSNOverride(data->ie, data->len))
             return kIOReturnBadArgument;
         // net80211 constructs negotiated IEs for its own key handshake.
@@ -486,13 +613,17 @@ IOReturn AirportItlwmSkywalkInterface::accessWCLRSN(apple80211_rsn_ie_data *data
 
     }
     const uint8_t *ie = ic->ic_bss ? ic->ic_bss->ni_rsnie : nullptr;
-    if (!ie) return kIOReturnNotReady;
+    if (!ie) {
+        XYLog("accessWCLRSN: read -> NotReady (no RSN IE)\n");
+        return kIOReturnNotReady;
+    }
     size_t length = size_t(ie[1]) + 2;
     if (length > sizeof(data->ie)) return kIOReturnBadArgument;
     bzero(data, sizeof(*data));
     data->version = APPLE80211_VERSION;
     data->len = length;
     memcpy(data->ie, ie, length);
+    XYLog("accessWCLRSN: read len=%zu -> Success\n", length);
     return kIOReturnSuccess;
 }
 
@@ -551,7 +682,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         return !supported ? kIOReturnUnsupported : kIOReturnBusy;
     }
     if (ic->ic_state == IEEE80211_S_RUN || ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
-        leaveWCLNetwork();
+        leaveWCLNetwork("rejoin-preempt");
     ieee80211_disable_rsn(ic);
     ieee80211_disable_wep(ic);
     explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
@@ -672,6 +803,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     wclBssValid = false;
     joinPending = true;
     assocNotified = firstBeaconNotified = portAuthorized = false;
+    wclFirstBeaconPending = false;
     wclAssociatedBeacons = 0;
     wclLqmBeacons = 0;
     wclLqmReportedBeacons = 0;
@@ -731,10 +863,16 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
     joinDeferred = false;
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     joinTimer->cancelTimeout();
+    XYLog("finishWCLJoin: status=%u reason=%u driver=0x%x peer=%02x:%02x:%02x:%02x:%02x:%02x size=%lu firstBeacon=%d portAuthorized=%d bssValid=%d\n",
+          unsigned(status), unsigned(reason), unsigned(driverStatus),
+          event.peers[0].bssid[0], event.peers[0].bssid[1], event.peers[0].bssid[2],
+          event.peers[0].bssid[3], event.peers[0].bssid[4], event.peers[0].bssid[5],
+          sizeof(event), firstBeaconNotified ? 1 : 0, portAuthorized ? 1 : 0,
+          wclBssValid ? 1 : 0);
     if (instance && instance->getAwdlInterface()) {
         instance->enableVirtualInterface(instance->getAwdlInterface());
     }
-    instance->postMessage(this, AirportWCL::ConnectComplete, &event, sizeof(event), true);
+    postMessage(AirportWCL::ConnectComplete, &event, sizeof(event), true);
     if (status) {
         portAuthorized = false;
         updateWCLLinkQuality(true);
@@ -751,13 +889,19 @@ void AirportItlwmSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventS
     auto self = OSDynamicCast(AirportItlwmSkywalkInterface, owner);
     if (self && !self->wclStopping) {
         self->finishWCLJoin(1, 1004, kIOReturnTimeout);
-        self->leaveWCLNetwork();
+        self->leaveWCLNetwork("join-timeout");
     }
 }
 
-IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
+IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork(const char *reason)
 {
     ieee80211com *ic = fHalService->get80211Controller();
+    XYLog("leaveWCLNetwork: reason=%s state=%d joinPending=%d joinDeferred=%d portAuthorized=%d assocNotified=%d firstBeacon=%d deauthReason=0x%x\n",
+          reason ? reason : "?", ic ? int(ic->ic_state) : -1,
+          joinPending ? 1 : 0, joinDeferred ? 1 : 0,
+          portAuthorized ? 1 : 0, assocNotified ? 1 : 0,
+          firstBeaconNotified ? 1 : 0,
+          ic ? unsigned(ic->ic_deauth_reason) : 0);
     /* Explicitly deauthenticate PMF/Hotspot APs before dropping to SCAN. */
     if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss &&
         (ic->ic_state == IEEE80211_S_ASSOC || ic->ic_state == IEEE80211_S_RUN)) {
@@ -769,6 +913,7 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
     updateWCLLinkQuality(true);
     joinPending = false;
     joinDeferred = false;
+    wclFirstBeaconPending = false;
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     joinTimer->cancelTimeout();
     ic->ic_wcl_join_requested = false;
@@ -800,8 +945,9 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
 
 IOReturn AirportItlwmSkywalkInterface::abortWCLJoin()
 {
-    leaveWCLNetwork();
-    instance->postMessage(this, AirportWCL::JoinAbortComplete, nullptr, 0, true);
+    XYLog("abortWCLJoin: -> leave + post JoinAbortComplete\n");
+    leaveWCLNetwork("join-abort");
+    postMessage(AirportWCL::JoinAbortComplete, nullptr, 0, true);
     return kIOReturnSuccess;
 }
 
@@ -809,6 +955,10 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
 {
     if (wclStopping)
         return;
+    int icState = fHalService ? fHalService->get80211Controller()->ic_state : -1;
+    XYLog("handleWCLLink: up=%d icState=%d joinPending=%d firstBeacon=%d portAuthorized(before)=%d\n",
+          up ? 1 : 0, icState, joinPending ? 1 : 0, firstBeaconNotified ? 1 : 0,
+          portAuthorized ? 1 : 0);
     portAuthorized = up;
     if (!up && wclLinkIndicated) {
         AirportWCL::LinkStatusEvent event = {};
@@ -816,7 +966,10 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
         event.reason = 255;
         wclLinkIndicated = false;
         wclBssValid = false;
-        instance->postMessage(this, AirportWCL::LinkStatus, &event, sizeof(event), true);
+        XYLog("handleWCLLink: DOWN -> post LinkStatus reason=255 bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+              event.bssid[0], event.bssid[1], event.bssid[2],
+              event.bssid[3], event.bssid[4], event.bssid[5]);
+        postMessage(AirportWCL::LinkStatus, &event, sizeof(event), true);
     }
     if (up && joinPending && firstBeaconNotified)
         finishWCLJoin(0, 0, kIOReturnSuccess);
@@ -837,6 +990,11 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
         return;
     }
     ieee80211com *ic = fHalService->get80211Controller();
+    XYLog("handleWCLEvent: code=%d state=%d joinPending=%d joinDeferred=%d assocNotified=%d "
+          "firstBeacon=%d portAuthorized=%d bssValid=%d\n",
+          code, ic ? int(ic->ic_state) : -1, joinPending ? 1 : 0, joinDeferred ? 1 : 0,
+          assocNotified ? 1 : 0, firstBeaconNotified ? 1 : 0,
+          portAuthorized ? 1 : 0, wclBssValid ? 1 : 0);
     switch (code) {
         case IEEE80211_EVT_STATE_CHANGED:
             instance->setEAPOLTransport(!wclStopping && ic->ic_wcl_enterprise &&
@@ -860,7 +1018,9 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 break;
             }
             uint32_t reset = 0; // Native resetInterfacesBegin.
-            instance->postMessage(this, AirportWCL::ResetInterface, &reset, sizeof(reset), true);
+            XYLog("handleWCLEvent: DRIVER_RESET_BEGIN -> post ResetInterface(0) macReconfig=%d\n",
+                  ic->ic_wcl_mac_reconfig ? 1 : 0);
+            postMessage(AirportWCL::ResetInterface, &reset, sizeof(reset), true);
             break;
         }
         case IEEE80211_EVT_DRIVER_READY:
@@ -887,13 +1047,16 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             }
             if (ready) {
                 uint32_t reset = 1; // Native resetInterfacesComplete, only after HAL success.
-                instance->postMessage(this, AirportWCL::ResetInterface, &reset, sizeof(reset), true);
+                XYLog("handleWCLEvent: DRIVER_READY -> post ResetInterface(1)\n");
+                postMessage(AirportWCL::ResetInterface, &reset, sizeof(reset), true);
             }
             AirportWCL::DriverAvailability event = {};
             event.version = 3;
             event.available = ready;
             event.reason = ready ? 0xe0821803 : 0xe0821804;
-            instance->postMessage(this, AirportWCL::DriverAvailable, &event, sizeof(event), true);
+            XYLog("handleWCLEvent: -> post DriverAvailable ready=%d reason=0x%x\n",
+                  ready ? 1 : 0, event.reason);
+            postMessage(AirportWCL::DriverAvailable, &event, sizeof(event), true);
             if (ready)
                 resumeWCLJoin();
             break;
@@ -924,7 +1087,22 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                         AirportWCL::SequoiaLqmUpdate update = {};
                         update.rssiValid = 1;
                         update.rssi = rssi.aggregate_rssi;
-                        instance->postMessage(this, AirportWCL::LqmUpdate,
+                        /* WCLConfigManager::handleLqmUpdate parses this 0x150
+                           snapshot: rssi@0x04, snrValid@0x0b/snr@0x0c,
+                           noiseValid@0x0e/noise@0x10. */
+                        int16_t noiseDbm = -fHalService->getDriverInfo()->getBSSNoise();
+                        if (noiseDbm >= 0)
+                            noiseDbm = -95;
+                        update.snrValid = 1;
+                        update.snr = int16_t(rssi.aggregate_rssi - noiseDbm);
+                        update.noiseValid = 1;
+                        update.noise = noiseDbm;
+                        update.core0Rssi = int8_t(rssi.aggregate_rssi);
+                        update.core1Rssi = int8_t(rssi.aggregate_rssi);
+                        XYLog("handleWCLEvent: BEACON -> post LqmUpdate rssi=%d snr=%d noise=%d beacons=%u\n",
+                              int(update.rssi), int(update.snr), int(update.noise),
+                              (unsigned)wclLqmBeacons);
+                        postMessage(AirportWCL::LqmUpdate,
                             &update, sizeof(update), true);
                     }
 #else
@@ -938,7 +1116,9 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                     AirportWCL::LqmBeaconUpdate update;
                     if (AirportWCL::makeBeaconUpdate(
                             wclLqmBeacons - wclLqmReportedBeacons, rssiDbm, noiseDbm, update)) {
-                        instance->postMessage(this, AirportWCL::LqmUpdate,
+                        XYLog("handleWCLEvent: BEACON -> post LqmUpdate rssi=%d noise=%d beacons=%u\n",
+                              rssiDbm, noiseDbm, (unsigned)wclLqmBeacons);
+                        postMessage(AirportWCL::LqmUpdate,
                             &update, sizeof(update), true);
                         wclLqmReportedBeacons = wclLqmBeacons;
                     }
@@ -961,10 +1141,20 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 link.up = 1;
                 link.reason = 255;
                 wclLinkIndicated = true;
-                instance->postMessage(this, AirportWCL::LinkStatus, &link, sizeof(link), true);
-                instance->postMessage(this, AirportWCL::FirstBeacon, &event, sizeof(event), true);
-                if (portAuthorized)
-                    finishWCLJoin(0, 0, kIOReturnSuccess);
+                /*
+                 * Send LinkStatus/FirstBeacon as soon as the first beacon of
+                 * the joined BSS arrives. WCL's supplicant (eapolclient) only
+                 * starts the EAP/4-way exchange after the framework observes
+                 * link-up; holding FirstBeacon until portAuthorized deadlocks
+                 * enterprise joins (4-way never starts, join times out).
+                 * The ~10 s DPS teardown is addressed separately in
+                 * setWCL_REASSOC()/getWCL_LOW_LATENCY_INFO_STATS().
+                 */
+                XYLog("firstBeacon: sending link up bssValid=%d assocBeacons=%u portAuthorized=%d\n",
+                      wclBssValid ? 1 : 0, wclAssociatedBeacons, portAuthorized ? 1 : 0);
+                postMessage(AirportWCL::LinkStatus, &link, sizeof(link), true);
+                postMessage(AirportWCL::FirstBeacon, &event, sizeof(event), true);
+                finishWCLJoin(0, 0, kIOReturnSuccess);
             }
             break;
         }
@@ -987,9 +1177,11 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 AirportWCL::AssociationEvent event = {};
                 event.status = ic->ic_assoc_status;
                 memcpy(event.bssid, joinBSSID, 6);
-                event.driverStatus = event.status ? kIOReturnError : kIOReturnSuccess;
                 assocNotified = !event.status;
-                instance->postMessage(this, AirportWCL::AssocComplete, &event, sizeof(event), true);
+                XYLog("handleWCLEvent: STA_ASSOC_DONE -> post AssocComplete status=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                      unsigned(event.status), event.bssid[0], event.bssid[1], event.bssid[2],
+                      event.bssid[3], event.bssid[4], event.bssid[5]);
+                postMessage(AirportWCL::AssocComplete, &event, sizeof(event), true);
                 if (event.status)
                     finishWCLJoin(event.status, 0, kIOReturnError);
             }
@@ -1001,7 +1193,10 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             event.reason = ic->ic_deauth_reason;
             if (ic->ic_bss)
                 memcpy(event.bssid, ic->ic_bss->ni_bssid, 6);
-            instance->postMessage(this, AirportWCL::Deauth, &event, sizeof(event), true);
+            XYLog("handleWCLEvent: STA_DEAUTH -> post Deauth reason=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                  unsigned(event.reason), event.bssid[0], event.bssid[1], event.bssid[2],
+                  event.bssid[3], event.bssid[4], event.bssid[5]);
+            postMessage(AirportWCL::Deauth, &event, sizeof(event), true);
             finishWCLJoin(1, event.reason, kIOReturnOffline);
             break;
         }
@@ -1018,6 +1213,7 @@ IOReturn AirportItlwmSkywalkInterface::getWCL_VALID_CHANNEL_COUNT(unsigned long 
     for (unsigned i = 1; i < IEEE80211_CHAN_MAX; ++i)
         if (isset(ic->ic_chan_active, i))
             ++*count;
+    XYLog("getWCL_VALID_CHANNEL_COUNT: count=%lu\n", (unsigned long)*count);
     return kIOReturnSuccess;
 }
 
@@ -1028,17 +1224,22 @@ IOReturn AirportItlwmSkywalkInterface::setWCL_LINK_STATE_UPDATE(apple80211_wcl_u
 #if __IO80211_TARGET == __MAC_15_2
     const auto bytes = reinterpret_cast<const uint8_t *>(data);
     if (bytes[6]) {
+        uint32_t debounce = AirportWCL::read32(bytes + 12);
+        XYLog("setWCL_LINK_STATE_UPDATE: UP setAp=%d setLink=%d debounce=%u\n",
+              bytes[8] ? 1 : 0, bytes[7] ? 1 : 0, debounce);
         if (bytes[8])
             setCurrentApAddress(reinterpret_cast<ether_addr *>(data));
         if (bytes[7])
             setLinkState(kIO80211NetworkLinkUp, 0, false, 0);
     } else {
         uint32_t debounce = AirportWCL::read32(bytes + 12);
+        XYLog("setWCL_LINK_STATE_UPDATE: DOWN debounce=%u\n", debounce);
         setCurrentApAddress(nullptr);
         setLinkState(kIO80211NetworkLinkDown, 0, debounce != 0, debounce);
     }
     IOReturn status = kIOReturnSuccess;
 #else
+    XYLog("setWCL_LINK_STATE_UPDATE: forwarding to IO80211InfraInterface\n");
     IOReturn status = IO80211InfraInterface::setWCL_LINK_STATE_UPDATE(data);
 #endif
     if (status == kIOReturnSuccess)
@@ -1110,6 +1311,8 @@ IOReturn AirportItlwmSkywalkInterface::setWCL_UPDATE_FAST_LANE(apple80211_fastla
     if (!data)
         return kIOReturnBadArgument;
     const auto bytes = reinterpret_cast<const uint8_t *>(data);
+    XYLog("setWCL_UPDATE_FAST_LANE: b0=%u b1=%u -> %s\n", bytes[0], bytes[1],
+          (bytes[0] || bytes[1]) ? "Unsupported" : "Success");
     return (bytes[0] || bytes[1]) ? kIOReturnUnsupported : kIOReturnSuccess;
 }
 
@@ -1118,6 +1321,17 @@ IOReturn AirportItlwmSkywalkInterface::getWCL_LOW_LATENCY_INFO(apple80211_low_la
     if (!data)
         return kIOReturnBadArgument;
     // No low-latency or P2P session is implemented by this adapter.
+    // Instrumentation (r9): dump the caller's input bytes to learn whether the
+    // framework prefills a peer address / session id we must echo back.
+    {
+        static unsigned calls = 0;
+        ++calls;
+        const uint8_t *in = reinterpret_cast<const uint8_t *>(data);
+        XYLog("getWCL_LOW_LATENCY_INFO: #%u in=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x data=%p\n",
+              calls, in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
+              in[8], in[9], in[10], in[11], in[12], in[13], in[14], in[15],
+              in[16], in[17], in[18], in[19], (void *)data);
+    }
     bzero(data, 4);
     return kIOReturnSuccess;
 }
@@ -1144,6 +1358,9 @@ IOReturn AirportItlwmSkywalkInterface::getWCL_CHANNELS_INFO(apple80211ChannelInf
     apple80211_country_code_data country = {};
     if (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess)
         memcpy(info->country, country.cc, 3);
+    XYLog("getWCL_CHANNELS_INFO: count=%u country=%c%c%c -> %s\n", info->count,
+          info->country[0], info->country[1], info->country[2],
+          info->count ? "Success" : "NotReady");
     return info->count ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
@@ -1174,6 +1391,9 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
     apple80211_country_code_data country = {};
     if (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess)
         memcpy(info->country, country.cc, sizeof(country.cc));
+    XYLog("copyWCLChannels: count=%u country=%c%c%c -> %s\n", info->count,
+          info->country[0], info->country[1], info->country[2],
+          info->count ? "Success" : "NotReady");
     return info->count ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
@@ -1193,6 +1413,13 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLTrafficCounters(void *data)
     absolutetime_to_nanoseconds(mach_absolute_time(), &timestamp);
     const auto counters = AirportWCL::makeTrafficCounters(
         ic->ic_wcl_tx_packets, ic->ic_wcl_rx_packets, timestamp);
+    // Instrumentation (r7 §6 P3): what the framework sees as "successfulTx".
+    XYLog("copyWCLTrafficCounters: tx=%u,%u,%u,%u rx=%u,%u,%u,%u ts=%llu\n",
+          ic->ic_wcl_tx_packets[0], ic->ic_wcl_tx_packets[1],
+          ic->ic_wcl_tx_packets[2], ic->ic_wcl_tx_packets[3],
+          ic->ic_wcl_rx_packets[0], ic->ic_wcl_rx_packets[1],
+          ic->ic_wcl_rx_packets[2], ic->ic_wcl_rx_packets[3],
+          (unsigned long long)timestamp);
     memcpy(data, &counters, sizeof(counters));
     return kIOReturnSuccess;
 }
@@ -1201,6 +1428,9 @@ IOReturn AirportItlwmSkywalkInterface::setWCL_SET_SCAN_HOME_AWAY_TIME(scanHomeAn
 {
     if (!data)
         return kIOReturnBadArgument;
+    const auto bytes = reinterpret_cast<const uint8_t *>(data);
+    XYLog("setWCL_SET_SCAN_HOME_AWAY_TIME: b0=%u b4=%u b8=%u\n",
+          bytes[0], AirportWCL::read32(bytes), AirportWCL::read32(bytes + 8));
     if (!_fCommandGate)
         return kIOReturnNotReady;
     return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(15), data);
