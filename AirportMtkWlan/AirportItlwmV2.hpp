@@ -26,6 +26,7 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
+#include <kern/thread_call.h>
 
 #include "MtkMwx.hpp"
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
@@ -185,6 +186,15 @@ public:
     IOTimerEventSource *roleTimer;
     uint32_t roleChecks;
     void watchdogAction(IOTimerEventSource *timer);
+    /*
+     * MT7921 combo workaround: on a warm reboot the BT USB function can fail
+     * SET_ADDRESS and xHCI gives up, leaving Bluetooth absent until a full
+     * power cycle. Reset the BT port once after Wi-Fi init so USB re-enumerates
+     * it. Disable with -mtkbtportresetoff.
+     */
+    static void btPortResetThread(void *arg, void *);
+    void btPortResetAction();
+    thread_call_t fBtPortResetCall = nullptr;
     static IOReturn halDebugPollGated(OSObject *, void *, void *, void *, void *);
     uint32_t watchdogBusyCount = 0;
     

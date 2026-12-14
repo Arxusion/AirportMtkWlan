@@ -12,6 +12,8 @@
 #include <crypto/sha1.h>
 #include <net80211/ieee80211_priv.h>
 #include <net80211/ieee80211_var.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSDictionary.h>
 
 #include "AirportItlwmSkywalkInterface.hpp"
 #include "CountryLocale.hpp"
@@ -720,6 +722,91 @@ initCCLogs()
     return driverLogPipe && driverDataPathPipe && driverSnapshotsPipe && driverFaultReporter;
 }
 
+void AirportItlwm::btPortResetThread(void *arg, void *)
+{
+    auto self = static_cast<AirportItlwm *>(arg);
+    if (!self)
+        return;
+    self->btPortResetAction();
+    thread_call_t call = self->fBtPortResetCall;
+    self->fBtPortResetCall = nullptr;
+    if (call)
+        thread_call_free(call);
+    self->release();
+}
+
+void AirportItlwm::btPortResetAction()
+{
+    /* Skip when the BT USB device (MT7921/MT7922, remapped or not) is present. */
+    bool btPresent = false;
+    OSDictionary *devMatch = IOService::serviceMatching("IOUSBHostDevice");
+    if (devMatch) {
+        OSIterator *iter = IOService::getMatchingServices(devMatch);
+        if (iter) {
+            while (IOService *dev = OSDynamicCast(IOService, iter->getNextObject())) {
+                OSNumber *vid = OSDynamicCast(OSNumber, dev->getProperty("idVendor"));
+                if (vid && (vid->unsigned32BitValue() == 0x0e8d ||
+                            vid->unsigned32BitValue() == 0x13d3)) {
+                    btPresent = true;
+                    break;
+                }
+            }
+            iter->release();
+        }
+        devMatch->release();
+    }
+    if (btPresent) {
+        XYLog("btPortReset: BT USB device already present, skip\n");
+        return;
+    }
+
+    OSDictionary *xhcMatch = IOService::serviceMatching("AppleUSBXHCIPCI");
+    IOService *xhc = xhcMatch ? IOService::copyMatchingService(xhcMatch) : nullptr;
+    if (xhcMatch)
+        xhcMatch->release();
+    if (!xhc) {
+        XYLog("btPortReset: AppleUSBXHCIPCI not found\n");
+        return;
+    }
+    OSNumber *loc = OSDynamicCast(OSNumber, xhc->getProperty("locationID"));
+    if (!loc || loc->unsigned32BitValue() != 0x14000000U) {
+        XYLog("btPortReset: unexpected XHCI locationID=%u, skip\n",
+              loc ? loc->unsigned32BitValue() : 0U);
+        xhc->release();
+        return;
+    }
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, xhc->getProvider());
+    if (!pci) {
+        XYLog("btPortReset: XHCI provider is not IOPCIDevice\n");
+        xhc->release();
+        return;
+    }
+    IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, 0);
+    if (!map) {
+        XYLog("btPortReset: map BAR0 failed\n");
+        xhc->release();
+        return;
+    }
+    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    /* USB2 port 10 (HS10, locationID 0x14a00000): PORTSC = 0x400 + 9*0x10. */
+    volatile uint32_t *portsc = base + (0x490 / sizeof(uint32_t));
+    uint32_t before = *portsc;
+    /* Do not write 1 to PED (bit 1); set PORTSC_PR (bit 4). */
+    *portsc = (before & ~0x00000002U) | 0x00000010U;
+    bool cleared = false;
+    for (int i = 0; i < 500; i++) {
+        if ((*portsc & 0x00000010U) == 0) {
+            cleared = true;
+            break;
+        }
+        IOSleep(1);
+    }
+    XYLog("btPortReset: port 0x14a00000 PORTSC before=0x%08x after=0x%08x cleared=%d\n",
+          before, *portsc, cleared ? 1 : 0);
+    map->release();
+    xhc->release();
+}
+
 bool AirportItlwm::start(IOService *provider)
 {
 #if __IO80211_TARGET == __MAC_15_2
@@ -964,6 +1051,21 @@ bool AirportItlwm::start(IOService *provider)
         roleTimer->setTimeoutMS(1000);
     else
         OSSafeReleaseNULL(roleTimer);
+    {
+        int disableBtPortReset = 0;
+        if (!PE_parse_boot_argn("-mtkbtportresetoff", &disableBtPortReset,
+                                sizeof(disableBtPortReset))) {
+            fBtPortResetCall = thread_call_allocate(btPortResetThread, this);
+            if (fBtPortResetCall) {
+                retain();
+                thread_call_enter_delayed(fBtPortResetCall,
+                    mach_absolute_time() + 15ULL * 1000 * 1000 * 1000);
+                XYLog("btPortReset: scheduled in 15s\n");
+            } else {
+                XYLog("btPortReset: thread_call_allocate failed\n");
+            }
+        }
+    }
     return true;
 }
 
