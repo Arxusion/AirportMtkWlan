@@ -93,6 +93,9 @@ bool MtkAwdlNeighborManager::init(const char *ifaceName)
     }
 
     stopping = false;
+    workerQueued = false;
+    workerRunning = false;
+    workDirty = false;
     stats = {};
     stats.enabled = enabled;
     initialized = true;
@@ -117,8 +120,25 @@ void MtkAwdlNeighborManager::destroy()
 void MtkAwdlNeighborManager::workerTrampoline(thread_call_param_t p0, thread_call_param_t)
 {
     auto *self = static_cast<MtkAwdlNeighborManager *>(p0);
-    if (self)
-        self->runPass();
+    if (!self || !self->lock)
+        return;
+
+    IOLockLock(self->lock);
+    self->workerQueued = false;
+    self->workerRunning = true;
+    for (;;) {
+        const bool stopNow = self->stopping;
+        const bool dirty = self->workDirty;
+        self->workDirty = false;
+        IOLockUnlock(self->lock);
+        if (!stopNow && dirty)
+            self->runPass();
+        IOLockLock(self->lock);
+        if (self->stopping || !self->workDirty)
+            break;
+    }
+    self->workerRunning = false;
+    IOLockUnlock(self->lock);
 }
 
 bool MtkAwdlNeighborManager::ensureSocket()
@@ -270,9 +290,12 @@ void MtkAwdlNeighborManager::updateDesiredState(bool awdlActive, uint64_t nowNS,
             peers[target].activeData |= (dataPeers & (1u << i)) != 0;
         }
     }
+    workDirty = true;
+    if (!workerQueued && !workerRunning) {
+        workerQueued = true;
+        thread_call_enter(workCall);
+    }
     IOLockUnlock(lock);
-
-    thread_call_enter(workCall);
 }
 
 void MtkAwdlNeighborManager::runPass()
@@ -401,10 +424,25 @@ void MtkAwdlNeighborManager::stopBlocking()
     IOLockLock(lock);
     stopping = true;
     desiredActive = false;
+    workDirty = false;
+    const bool wasQueued = workerQueued;
     IOLockUnlock(lock);
 
-    if (workCall)
-        thread_call_cancel_wait(workCall);
+    if (workCall && wasQueued && thread_call_cancel(workCall)) {
+        IOLockLock(lock);
+        workerQueued = false;
+        IOLockUnlock(lock);
+    }
+    if (workCall) {
+        for (;;) {
+            IOLockLock(lock);
+            const bool busy = workerQueued || workerRunning;
+            IOLockUnlock(lock);
+            if (!busy)
+                break;
+            IOSleep(1);
+        }
+    }
 
     // Final synchronous delete pass while stopping = true.
     runPass();

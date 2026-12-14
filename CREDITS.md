@@ -61,6 +61,8 @@ files.
     ASan/UBSan tests.
   - yuanshuai2017 (PR #44): bidirectional Wi-Fi 6 HE80 2SS AWDL (`OpClass 128`, P-RXV HE upgrade), hardware TX A-MSDU (`3839B`) + direct TX pump, and `AirportMtkBtPatcher` `DisableEnhancedConnections` fix for Tahoe `STATUS 712` crash loops.
   - KagamineHaku (`kagaminehaku`, PR #48): cold-boot ROM patch semaphore contention retry (`EAGAIN`), `PATCH_IS_DL` (`-1`) skip-to-WM handling, non-resetting semaphore timeout (`resetOnTimeout = false`), and `mwx_preinit()` DMA/WFSYS recovery retry.
+  - XiaoweiTSN (PR #54): Strategy B multi-channel off-channel AWDL session (`AwayProbeTracker`, 4096-entry Skywalk TX pool, DataMode airtime scheduling, bidirectional off-channel Block Ack, failed channel-return recovery & WCID 14 home/away ACK tracking), `net80211` `from_bss` / generation guards (`#45`), lifecycle/MCU/DMA hardening, and Tahoe Bluetooth S3 wake / `FindTransportType` / `BTDeviceDestroy` fixes (`#51`, `#53`).
+  - IceFire-Fox (`IceFire-Fox`, PR #50): MediaTek MT7920 (`14c3:7920`) PCIe Wi-Fi (`WIFI_*_MT7961_1a`) and Foxconn Bluetooth (`0489:e134` / `e135` / `e158`) support.
   - yunssahn (Issue #22): AMD Ryzen / MT7922 diagnostic logs pinpointing attach ASPM ordering, PCIe FLR D0 + WFSYS reset recovery, `IOPCIEDeviceWrapper` workloop lifetime, and `mtk-grab-logs.sh` budget scheduling.
   - Arxusion (`AppleSunriseWLAN`) & `morluto/rea`: reverse-engineering validation
     of native macOS Sequoia/Tahoe Apple80211/IO80211AWDLProtocol vtables,

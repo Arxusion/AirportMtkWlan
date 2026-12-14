@@ -1,3 +1,31 @@
+## AirportMtkWlan v2.4.4 (Multi-Channel AWDL Strategy B, MT7920 Support, BT S3 Wake & Async USB Panic Fix)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.4`** delivers multi-channel off-channel **Strategy B AWDL / AirDrop**, **MediaTek MT7920 (`14c3:7920`)** Wi-Fi + Bluetooth support, critical **Bluetooth panic and S3 sleep/wake fixes** (`#56`, `#53`, `#52`, `#51`), **`net80211` neighbor-frame / generation isolation** (`#45`), and deeper **PCIe D3hot->D0 recovery** (`#47`).
+
+### What's Fixed & New Since v2.4.3
+1. **Fix `IOUSBHostFamily` / `bluetoothd` Kernel Panic on USB Device Requests (`bluetooth/AirportMtkBtPatcher/AirportMtkBtPatcher.cpp`, `MtkBtIds.hpp`, Issue #56)**:
+   - **`isTargetMtkBtHostDevice()` + `bRequest == 0` Filter**: `newHostDeviceRequest()` now strictly filters to known/remapped MediaTek Bluetooth `IOUSBHostDevice` instances and HCI class command requests (`request.bRequest == 0`), leaving unrelated USB audio DACs, hubs, and HID devices untouched.
+   - **Pre-Dispatch Descriptor Completion & `gHciStateLock`**: Completes `IOMemoryDescriptor` immediately after `readBytes` *before* forwarding async `oldHostDeviceRequest(..., completion, ...)` transfers (preventing use-after-completion panics), eliminates shared unlocked global request descriptors/buffers, and guards `_randomAddressInit`, `gAdvHandles`, and `gExtAdvLogCount` under `gHciStateLock` (released before USB I/O).
+   - **Regression Test Coverage (`tests/bluetooth/test-device-request.py`)**: Verifies target BT device matching, descriptor completion ordering, and locking invariants.
+2. **Strategy B Multi-Channel Off-Channel AWDL & Skywalk Stability (`PR #54` by `@XiaoweiTSN`, Issues #55, #49, #46, #43, #41, #39, #36)**:
+   - **Cross-Channel AWDL (`AWDLSessionState`, `AWDLVisitPlan`, `MtkMwxOffchannel`, `MtkAwdlInterface`)**: Implements probe-then-commit `AwayProbeTracker` (`Idle` -> `Probing` -> `ConfirmedAway` / `HomeFallback`), `DataMode` home/away airtime budgeting (`updateInterfaceDataStats`), bidirectional off-channel Block Ack, 4096-entry Skywalk TX packet pool cascade (`{4096, 2048, 1024, 512, 256}`), and failed channel-return recovery with separate WCID 14 home/away ACK tracking.
+   - **`net80211` Neighbor-Frame & Scan/Assoc Isolation (`ieee80211_input.c`, Issue #45)**: Enforces `from_bss` validation plus `sc_assoc_gen`, `key_gen`, and `sc_scan_gen` guards across RX/BGSCAN paths alongside lifecycle/MCU/DMA/BA safety hardening (`57eb78f`), plus public-KPI `MtkAwdlNeighborManager` teardown (`thread_call_cancel` drain instead of private KPI `thread_call_cancel_wait`).
+3. **Bluetooth S3 Wake, Warm-Reboot Reset Race & Tahoe `bluetoothd` Fixes (`PR #54` by `@XiaoweiTSN`, Issues #53, #52, #51)**:
+   - **`AirportMtkBtFw` Lifecycle & `configNum == 0` Recovery (`AirportMtkBtFw.cpp`, `BtMtk.cpp`, `USBDeviceController.cpp`)**: Fixes `super::start` / `PMinit` ordering, `super::stop(provider)` cleanup, publishing IOReg properties before `close(this)`, `configNum == 0` interface configuration recovery, and `subsystemReset()` retry handling.
+   - **Tahoe `bluetoothd` S3 Wake & Transport Bypass (`AirportMtkBtPatcher.cpp`, `tests/bluetooth/test-patcher-s3-wake.py`)**: Adds `3b`/`3c`/`3d` patches (`FindTransportType` `0x0b` NVRAM bypass for `#53` and `BTDeviceDestroy` clean restart for S3 zombie controllers) and USB interface child remapping.
+4. **MediaTek MT7920 (`14c3:7920`) Wi-Fi + Bluetooth Support (`PR #50` by `@IceFire-Fox`)**:
+   - Adds MT7920 PCIe ID (`14c3:7920`) and `CHIPID 0x7961` + `MT_HW_BOUND` detection using bundled `WIFI_*_MT7961_1a` (`mwx-mt7961_patch_mcu_1a_2_hdr`, `mwx-mt7961_ram_code_1a`) firmware blobs in `include/FwBinary.cpp`, plus Foxconn MT7920 USB BT IDs (`0489:e134`, `0489:e135`, `0489:e158`) mapped through `AirportMtkBtFw` / `AirportMtkBtPatcher`.
+5. **PCIe `LPCTL` D3hot->D0 Recovery & Diagnostic Log Grabber (`SimpleMtkWlan/hal_mwx/MtkMwx.cpp`, `tools/mtk-grab-logs.sh`, Issues #47, #51, #53)**:
+   - `mwx_ensure_drv_own()` adds `mwx_pci_d3_cycle()` (`D3hot->D0`) + `mwx_wfsys_reset()` escalation after FLR when `LPCTL` driver-own remains wedged, with `misc` and `wfsys_rv` logging.
+   - `mtk-grab-logs.sh` adds `smbtp` to both the kernel log predicate and `dmesg` capture filter.
+
+---
+
 ## AirportMtkWlan v2.4.3 (Fix Cold-Boot Wi-Fi + Bluetooth Firmware Semaphore Race & `cmd=0x10` Timeout)
 
 > [!CAUTION]

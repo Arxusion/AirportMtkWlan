@@ -79,6 +79,7 @@ static KernelPatcher::KextInfo AirportMtkBtPatcher_IOUsbHostInfo {
 
 static IONotifier *gUsbIfNotifier = nullptr;
 static bool gSkipMt7921Srs = false;
+static IOLock *gHciStateLock = nullptr;
 
 static void setUsbVidPidProperties(IOService *svc)
 {
@@ -466,6 +467,8 @@ bool CAirportMtkBtPatcher::init()
     DBGLOG(DRV_NAME, "%s", __PRETTY_FUNCTION__);
     callbackMtkBtPatcher = this;
     gSkipMt7921Srs = checkKernelArgument("-mtkbtno7921srs");
+    if (!gHciStateLock)
+        gHciStateLock = IOLockAlloc();
     if (getKernelVersion() < KernelVersion::Monterey) {
         lilu.onKextLoadForce(&AirportMtkBtPatcher_IOBluetoothInfo, 1,
         [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
@@ -489,6 +492,10 @@ void CAirportMtkBtPatcher::free()
     if (gUsbIfNotifier) {
         gUsbIfNotifier->remove();
         gUsbIfNotifier = nullptr;
+    }
+    if (gHciStateLock) {
+        IOLockFree(gHciStateLock);
+        gHciStateLock = nullptr;
     }
 }
 
@@ -587,10 +594,8 @@ IOReturn CAirportMtkBtPatcher::newFindQueueRequest(void *that, unsigned short ar
 
 #pragma mark - For Monterey+ patch for intercept HCI REQ and RESP
 
-StandardUSB::DeviceRequest randomAddressRequest;
 // Hardcoded Random Address HCI Command
-const uint8_t randomAddressHci[9] = {0x05, 0x20, 0x06, 0x94, 0x50, 0x64, 0xD0, 0x78, 0x6B}; 
-IOBufferMemoryDescriptor *writeHCIDescriptor = nullptr;
+const uint8_t randomAddressHci[9] = {0x05, 0x20, 0x06, 0x94, 0x50, 0x64, 0xD0, 0x78, 0x6B};
 
 #define MAX_HCI_BUF_LEN                 255
 #define HCI_OP_RESET                    0x0c03
@@ -630,31 +635,51 @@ static bool isTrackedExtAdvOpcode(uint16_t opcode)
            opcode == HCI_OP_LE_SET_EXT_SCAN_ENABLE;
 }
 
+static bool isTargetMtkBtHostDevice(void *that)
+{
+    if (!that)
+        return false;
+    IOService *dev = static_cast<IOService *>(that);
+    if (dev->getProperty("FirmwareLoaded") == kOSBooleanTrue)
+        return true;
+    auto *vidObj = OSDynamicCast(OSNumber, dev->getProperty("idVendor"));
+    auto *pidObj = OSDynamicCast(OSNumber, dev->getProperty("idProduct"));
+    if (!vidObj || !pidObj)
+        return false;
+    return MtkBtIds::isKnownMtkBtUsbId(vidObj->unsigned32BitValue(), pidObj->unsigned32BitValue());
+}
+
 IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout)
 {
     HciCommandHdr *hdr = nullptr;
     uint32_t hdrLen = 0;
     char hciBuf[MAX_HCI_BUF_LEN] = {0};
-    bool didPrepare = false;
 
-    const bool isOutClassReq = (request.bmRequestType & 0xE0) == 0x20;
-    if (isOutClassReq) {
+    // Inspect only Class Host-to-Device HCI control requests (bRequest == 0) aimed
+    // at our MediaTek Bluetooth controller. Non-BT USB devices (audio DACs, HID,
+    // hubs) must never have async descriptors prepared/completed or HCI patched.
+    const bool isOutHciReq = ((request.bmRequestType & 0xE0) == 0x20) &&
+                             request.bRequest == 0 &&
+                             isTargetMtkBtHostDevice(that);
+    if (isOutHciReq) {
         if (data == nullptr) {
             if (descriptor != nullptr) {
-                // Newer kernels require DMA preparation before reading the descriptor.
                 bool needsPrepare = getKernelVersion() >= KernelVersion::Sequoia;
                 IOReturn status = needsPrepare
                     ? descriptor->prepare(kIODirectionOut)
                     : kIOReturnSuccess;
 
                 if (status == kIOReturnSuccess) {
-                    if (needsPrepare)
-                        didPrepare = true;
                     IOByteCount descLen = descriptor->getLength();
                     if (descLen > 0) {
                         hdrLen = (uint32_t)descriptor->readBytes(
                             0, hciBuf, min(descLen, (IOByteCount)MAX_HCI_BUF_LEN));
                     }
+                    // Complete immediately after copying out our small header: when
+                    // completion != nullptr, oldHostDeviceRequest runs asynchronously
+                    // and owns the descriptor lifetime until the USB transfer finishes.
+                    if (needsPrepare)
+                        descriptor->complete(kIODirectionOut);
                 }
             }
             if (hdrLen >= 3)
@@ -666,18 +691,18 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     }
 
     if (hdr && hdrLen >= 3) {
+        bool doHexLog = false;
+        uint32_t logSeq = 0;
+        bool needSendRandomAddr = false;
+        uint8_t replayHandles[8] = {};
+        uint8_t replayAddrs[8][6] = {};
+        bool replayHasCached[8] = {};
+        uint8_t replayCount = 0;
+
+        if (gHciStateLock) IOLockLock(gHciStateLock);
         if (isTrackedExtAdvOpcode(hdr->opcode) && gExtAdvLogCount < 80) {
-            ++gExtAdvLogCount;
-            if (ADDPR(debugEnabled)) {
-                size_t dumpLen = min((size_t)hdrLen, (size_t)40);
-                const char *dump = _hexDumpHCIData((uint8_t *)hdr, dumpLen);
-                if (dump) {
-                    DBGLOG(DRV_NAME, "[HCI #%u] bmReq=0x%02x bReq=0x%02x op=0x%04x len=%u total=%u data=%s",
-                           gExtAdvLogCount, request.bmRequestType, request.bRequest,
-                           hdr->opcode, hdr->len, hdrLen, dump);
-                    IOFree((void *)dump, dumpLen * 3 + 1);
-                }
-            }
+            logSeq = ++gExtAdvLogCount;
+            doHexLog = ADDPR(debugEnabled);
         }
 
         if (hdr->opcode == HCI_OP_RESET) {
@@ -725,27 +750,13 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
                 gAdvHandles[handle].paramsSet = true;
             }
         } else if ((hdr->opcode == HCI_OP_LE_SET_SCAN_PARAM || hdr->opcode == HCI_OP_LE_SET_EXT_SCAN_PARAMS) && !_randomAddressInit) {
-            randomAddressRequest.bmRequestType = request.bmRequestType;
-            randomAddressRequest.bRequest = request.bRequest;
-            randomAddressRequest.wIndex = request.wIndex;
-            randomAddressRequest.wValue = request.wValue;
-            randomAddressRequest.wLength = 9;
-            unsigned int randLen = 9;
-            if (writeHCIDescriptor == nullptr)
-                writeHCIDescriptor = IOBufferMemoryDescriptor::withBytes(randomAddressHci, 9, kIODirectionOut);
-            if (writeHCIDescriptor != nullptr) {
-                writeHCIDescriptor->prepare(kIODirectionOut);
-                unsigned int randTimeout = timeout > 0 ? min(timeout, 2000U) : 2000U;
-                IOReturn ret = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(that, provider, randomAddressRequest, nullptr, writeHCIDescriptor, randLen, nullptr, randTimeout);
-                writeHCIDescriptor->complete(kIODirectionOut);
-                SYSLOG(DRV_NAME, "[PATCH] Sent 0x2005 before 0x%04x ret=0x%x", hdr->opcode, ret);
-                _randomAddressInit = true;
-            }
+            _randomAddressInit = true;
+            needSendRandomAddr = true;
         } else if (hdr->opcode == HCI_OP_LE_SET_EXT_ADV_ENABLE && hdr->len >= 2 && hdrLen >= 5) {
             uint8_t enable = hdr->data[0];
             uint8_t numSets = hdr->data[1];
             if (enable == 1) {
-                for (uint8_t i = 0; i < numSets; ++i) {
+                for (uint8_t i = 0; i < numSets && replayCount < 8; ++i) {
                     size_t off = 2 + (size_t)i * 4;
                     if (3 + off >= hdrLen)
                         break;
@@ -753,36 +764,76 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
                     if (handle < 8 &&
                         (gAdvHandles[handle].ownAddrType == 1 || gAdvHandles[handle].ownAddrType == 3) &&
                         !gAdvHandles[handle].addrSent) {
-                        uint8_t setAddrCmd[10] = {
-                            0x35, 0x20, 0x07, handle,
-                            0x6B, 0x78, 0xD0, 0x64, 0x50, (uint8_t)(0xC0 | handle)
-                        };
+                        gAdvHandles[handle].addrSent = true;
+                        replayHandles[replayCount] = handle;
+                        replayHasCached[replayCount] = gAdvHandles[handle].hasLastAddr;
                         if (gAdvHandles[handle].hasLastAddr)
-                            memcpy(&setAddrCmd[4], gAdvHandles[handle].lastAddr, 6);
-                        StandardUSB::DeviceRequest setAddrReq = request;
-                        setAddrReq.wLength = sizeof(setAddrCmd);
-                        unsigned int setAddrLen = sizeof(setAddrCmd);
-                        auto *desc = IOBufferMemoryDescriptor::withBytes(setAddrCmd, sizeof(setAddrCmd), kIODirectionOut);
-                        if (desc) {
-                            desc->prepare(kIODirectionOut);
-                            unsigned int cmdTimeout = timeout > 0 ? min(timeout, 2000U) : 2000U;
-                            IOReturn ret = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(
-                                that, provider, setAddrReq, nullptr, desc, setAddrLen, nullptr, cmdTimeout);
-                            desc->complete(kIODirectionOut);
-                            desc->release();
-                            gAdvHandles[handle].addrSent = true;
-                            SYSLOG(DRV_NAME, "[PATCH] Replayed 0x2035 handle=%u (cached=%u) addr=%02x:%02x:%02x:%02x:%02x:%02x ret=0x%x",
-                                   handle, gAdvHandles[handle].hasLastAddr ? 1 : 0,
-                                   setAddrCmd[9], setAddrCmd[8], setAddrCmd[7],
-                                   setAddrCmd[6], setAddrCmd[5], setAddrCmd[4], ret);
-                        }
+                            memcpy(replayAddrs[replayCount], gAdvHandles[handle].lastAddr, 6);
+                        ++replayCount;
                     }
                 }
             }
         }
+        if (gHciStateLock) IOLockUnlock(gHciStateLock);
+
+        if (doHexLog) {
+            size_t dumpLen = min((size_t)hdrLen, (size_t)40);
+            const char *dump = _hexDumpHCIData((uint8_t *)hdr, dumpLen);
+            if (dump) {
+                DBGLOG(DRV_NAME, "[HCI #%u] bmReq=0x%02x bReq=0x%02x op=0x%04x len=%u total=%u data=%s",
+                       logSeq, request.bmRequestType, request.bRequest,
+                       hdr->opcode, hdr->len, hdrLen, dump);
+                IOFree((void *)dump, dumpLen * 3 + 1);
+            }
+        }
+
+        if (needSendRandomAddr) {
+            StandardUSB::DeviceRequest randReq = {};
+            randReq.bmRequestType = request.bmRequestType;
+            randReq.bRequest = request.bRequest;
+            randReq.wIndex = request.wIndex;
+            randReq.wValue = request.wValue;
+            randReq.wLength = sizeof(randomAddressHci);
+            unsigned int randLen = sizeof(randomAddressHci);
+            auto *randDesc = IOBufferMemoryDescriptor::withBytes(randomAddressHci, sizeof(randomAddressHci), kIODirectionOut);
+            if (randDesc != nullptr) {
+                if (randDesc->prepare(kIODirectionOut) == kIOReturnSuccess) {
+                    unsigned int randTimeout = timeout > 0 ? min(timeout, 2000U) : 2000U;
+                    IOReturn ret = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(
+                        that, provider, randReq, nullptr, randDesc, randLen, nullptr, randTimeout);
+                    randDesc->complete(kIODirectionOut);
+                    SYSLOG(DRV_NAME, "[PATCH] Sent 0x2005 before 0x%04x ret=0x%x", hdr->opcode, ret);
+                }
+                randDesc->release();
+            }
+        }
+
+        for (uint8_t idx = 0; idx < replayCount; ++idx) {
+            uint8_t handle = replayHandles[idx];
+            uint8_t setAddrCmd[10] = {
+                0x35, 0x20, 0x07, handle,
+                0x6B, 0x78, 0xD0, 0x64, 0x50, (uint8_t)(0xC0 | handle)
+            };
+            if (replayHasCached[idx])
+                memcpy(&setAddrCmd[4], replayAddrs[idx], 6);
+            StandardUSB::DeviceRequest setAddrReq = request;
+            setAddrReq.wLength = sizeof(setAddrCmd);
+            unsigned int setAddrLen = sizeof(setAddrCmd);
+            auto *desc = IOBufferMemoryDescriptor::withBytes(setAddrCmd, sizeof(setAddrCmd), kIODirectionOut);
+            if (desc) {
+                if (desc->prepare(kIODirectionOut) == kIOReturnSuccess) {
+                    unsigned int cmdTimeout = timeout > 0 ? min(timeout, 2000U) : 2000U;
+                    IOReturn ret = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(
+                        that, provider, setAddrReq, nullptr, desc, setAddrLen, nullptr, cmdTimeout);
+                    desc->complete(kIODirectionOut);
+                    SYSLOG(DRV_NAME, "[PATCH] Replayed 0x2035 handle=%u (cached=%u) addr=%02x:%02x:%02x:%02x:%02x:%02x ret=0x%x",
+                           handle, replayHasCached[idx] ? 1 : 0,
+                           setAddrCmd[9], setAddrCmd[8], setAddrCmd[7],
+                           setAddrCmd[6], setAddrCmd[5], setAddrCmd[4], ret);
+                }
+                desc->release();
+            }
+        }
     }
-    IOReturn res = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
-    if (didPrepare && descriptor != nullptr)
-        descriptor->complete(kIODirectionOut);
-    return res;
+    return FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
 }

@@ -6,6 +6,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 cpp_src = (root / "AirportMtkWlan/MtkAwdlNeighbors.cpp").read_text()
+assert "thread_call_cancel_wait" not in cpp_src, "Private KPI thread_call_cancel_wait breaks kmutil linking"
 
 def extract_fn(src: str, sig: str) -> str:
     idx = src.index(sig)

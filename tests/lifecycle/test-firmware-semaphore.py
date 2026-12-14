@@ -35,6 +35,7 @@ harness = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #define __packed __attribute__((packed))
@@ -46,6 +47,8 @@ harness = r"""
 #define MT7921_FIRMWARE_WM "mwx-mt7961_ram_code_1"
 #define MT7922_ROM_PATCH "mwx-mt7922_patch_mcu_1_1_hdr"
 #define MT7922_FIRMWARE_WM "mwx-mt7922_ram_code_1"
+#define MT7920_ROM_PATCH "mwx-mt7961_patch_mcu_1a_2_hdr"
+#define MT7920_FIRMWARE_WM "mwx-mt7961_ram_code_1a"
 #define PATCH_SEC_TYPE_MASK 0xffff
 #define PATCH_SEC_TYPE_INFO 0x2
 #define MCU_CMD_FW_SCATTER 0xee
@@ -125,6 +128,7 @@ struct mwx_fw_region {
 struct mwx_softc {
     int sc_hwtype = MWX_HW_MT7921;
     int sc_detaching = 0;
+    bool sc_is_mt7920 = false;
 };
 
 struct State {
@@ -141,6 +145,8 @@ struct State {
     int alloc_count = 0;
     int free_count = 0;
     bool saw_reset_on_timeout_true = false;
+    std::string last_patch;
+    std::string last_wm;
 } g;
 
 static uint32_t mwx_read(struct mwx_softc *, uint32_t) { return 0; }
@@ -151,6 +157,7 @@ static void delay(int) { g.delay_calls++; }
 static int loadfirmware(const char *name, u_char **buf, size_t *len) {
     g.alloc_count++;
     if (strstr(name, "patch")) {
+        g.last_patch = name;
         size_t total = sizeof(mwx_patch_hdr) + sizeof(mwx_patch_sec) + 16;
         u_char *p = (u_char *)calloc(1, total);
         auto *hdr = (mwx_patch_hdr *)p;
@@ -164,6 +171,7 @@ static int loadfirmware(const char *name, u_char **buf, size_t *len) {
         *len = total;
         return 0;
     }
+    g.last_wm = name;
     size_t total = 16 + sizeof(mwx_fw_region) + sizeof(mwx_fw_trailer);
     u_char *p = (u_char *)calloc(1, total);
     auto *fwhdr = (mwx_fw_trailer *)(p + total - sizeof(mwx_fw_trailer));
@@ -278,6 +286,17 @@ int main() {
     assert(mwx_load_firmware(&sc) == EAGAIN);
     assert(g.sem_get_calls == 1);
     assert(g.delay_calls == 0);
+
+    // 6. MT7920 selects 1a firmware blobs while reusing MT7921 path
+    sc = mwx_softc{};
+    sc.sc_is_mt7920 = true;
+    g = State{};
+    g.sem_wait_rvs = {0, 0};
+    g.sem_vals     = {2, 3}; // SUCCESS, REL_SUCCESS
+    assert(mwx_load_firmware(&sc) == 0);
+    assert(g.last_patch == MT7920_ROM_PATCH);
+    assert(g.last_wm == MT7920_FIRMWARE_WM);
+    assert(g.alloc_count == g.free_count);
 
     std::puts("OK: firmware semaphore retry & PATCH_IS_DL tests passed");
     return 0;

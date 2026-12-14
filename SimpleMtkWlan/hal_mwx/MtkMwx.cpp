@@ -7116,6 +7116,29 @@ mwx_wfsys_reset(struct mwx_softc *sc)
 	    WFSYS_SW_INIT_DONE, 500);
 }
 
+static void
+mwx_pci_d3_cycle(struct mwx_softc *sc, IOPCIDevice *dev)
+{
+	UInt8 pm_cap = 0;
+
+	if (dev == NULL ||
+	    !dev->findPCICapability(kIOPCIPowerManagementCapability, &pm_cap) ||
+	    pm_cap == 0)
+		return;
+	UInt16 pmcsr = dev->configRead16((UInt8)(pm_cap + 0x04));
+	dev->saveDeviceState();
+	dev->configWrite16((UInt8)(pm_cap + 0x04), (UInt16)((pmcsr & ~0x0003U) | 0x0003U));
+	IOSleep(50);
+	dev->configWrite16((UInt8)(pm_cap + 0x04), (UInt16)((pmcsr & ~0x0003U) | 0x8000U));
+	IOSleep(20);
+	dev->restoreDeviceState();
+	mwx_pci_ensure_d0(dev);
+	dev->setMemoryEnable(true);
+	dev->setBusMasterEnable(true);
+	mwx_pci_disable_aspm(sc, dev);
+	MWX_DEV_LOG(sc, "PCI D3hot->D0 cycle done vendor=0x%04x\n", dev->configRead16(0));
+}
+
 int
 mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 {
@@ -7140,19 +7163,22 @@ mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 
 	/*
 	 * A warm reboot, sleep/wake, or firmware coredump can leave LPCTL
-	 * wedged; escalate from WFSYS reset to PCIe FLR before giving up.
+	 * wedged; escalate from WFSYS reset to PCIe FLR and D3hot->D0 before
+	 * giving up.
 	 */
-	MWX_DEV_LOG(sc, "%s MCU power control failed lpctl=0x%08x, "
-	    "trying WFSYS reset\n", ctx, mwx_read(sc, MT_CONN_ON_LPCTL));
-	mwx_wfsys_reset(sc);
+	MWX_DEV_LOG(sc, "%s MCU power control failed lpctl=0x%08x misc=0x%08x, "
+	    "trying WFSYS reset\n", ctx, mwx_read(sc, MT_CONN_ON_LPCTL),
+	    mwx_read(sc, MT_CONN_ON_MISC));
+	int wfsys_rv = mwx_wfsys_reset(sc);
 	if (mwx_mcu_drv_pmctrl(sc) == 0) {
-		MWX_DEV_LOG(sc, "%s MCU power control recovered\n", ctx);
+		MWX_DEV_LOG(sc, "%s MCU power control recovered wfsys_rv=%d\n",
+		    ctx, wfsys_rv);
 		return 0;
 	}
 
 	if (sc->sc_tag != NULL) {
-		MWX_DEV_LOG(sc, "%s still failing lpctl=0x%08x, trying PCIe FLR\n",
-		    ctx, mwx_read(sc, MT_CONN_ON_LPCTL));
+		MWX_DEV_LOG(sc, "%s still failing lpctl=0x%08x wfsys_rv=%d, trying PCIe FLR\n",
+		    ctx, mwx_read(sc, MT_CONN_ON_LPCTL), wfsys_rv);
 		if (mwx_pci_flr(sc, sc->sc_tag) == 0) {
 			if (mwx_mcu_drv_pmctrl(sc) == 0) {
 				MWX_DEV_LOG(sc, "%s MCU power control recovered via FLR\n",
@@ -7162,18 +7188,29 @@ mwx_ensure_drv_own(struct mwx_softc *sc, const char *ctx)
 			MWX_DEV_LOG(sc,
 			    "%s post-FLR driver own failed lpctl=0x%08x, trying WFSYS reset\n",
 			    ctx, mwx_read(sc, MT_CONN_ON_LPCTL));
-			(void)mwx_wfsys_reset(sc);
+			wfsys_rv = mwx_wfsys_reset(sc);
 			if (mwx_mcu_drv_pmctrl(sc) == 0) {
 				MWX_DEV_LOG(sc,
-				    "%s MCU power control recovered via FLR+WFSYS\n",
-				    ctx);
+				    "%s MCU power control recovered via FLR+WFSYS wfsys_rv=%d\n",
+				    ctx, wfsys_rv);
 				return 0;
 			}
 		}
+		MWX_DEV_LOG(sc,
+		    "%s still failing lpctl=0x%08x wfsys_rv=%d, trying D3hot->D0 cycle\n",
+		    ctx, mwx_read(sc, MT_CONN_ON_LPCTL), wfsys_rv);
+		mwx_pci_d3_cycle(sc, sc->sc_tag);
+		wfsys_rv = mwx_wfsys_reset(sc);
+		if (mwx_mcu_drv_pmctrl(sc) == 0) {
+			MWX_DEV_LOG(sc,
+			    "%s MCU power control recovered via D3+WFSYS wfsys_rv=%d\n",
+			    ctx, wfsys_rv);
+			return 0;
+		}
 	}
 
-	MWX_DEV_LOG(sc, "%s MCU power control failed after recovery lpctl=0x%08x\n",
-	    ctx, mwx_read(sc, MT_CONN_ON_LPCTL));
+	MWX_DEV_LOG(sc, "%s MCU power control failed after recovery lpctl=0x%08x misc=0x%08x wfsys_rv=%d\n",
+	    ctx, mwx_read(sc, MT_CONN_ON_LPCTL), mwx_read(sc, MT_CONN_ON_MISC), wfsys_rv);
 	return EIO;
 }
 

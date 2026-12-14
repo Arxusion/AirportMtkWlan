@@ -117,6 +117,9 @@ private:
     void *routeSock = nullptr;
     bool initialized = false;
     bool stopping = false;
+    bool workerQueued = false;
+    bool workerRunning = false;
+    bool workDirty = false;
     bool enabled = false;
 
     bool desiredActive = false;

@@ -7,7 +7,7 @@ set -u
 set -o pipefail
 umask 077
 
-TOOL_VERSION="2.4.3"
+TOOL_VERSION="2.4.4"
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
@@ -623,7 +623,7 @@ progress "Collecting kernel Wi-Fi and driver logs..."
     elif [ -n "$FIXTURE_DIR" ]; then
         echo "(no fixture kernel log)"
     else
-        PRED_KERNEL='process == "kernel" AND (eventMessage CONTAINS[c] "mtk" OR eventMessage CONTAINS[c] "mwx" OR eventMessage CONTAINS[c] "AirportMtk" OR eventMessage CONTAINS[c] "SimpleMtk" OR eventMessage CONTAINS[c] "AirportItlwm" OR eventMessage CONTAINS[c] "itlwm" OR eventMessage CONTAINS[c] "80211" OR eventMessage CONTAINS[c] "WCL" OR eventMessage CONTAINS[c] "Skywalk" OR eventMessage CONTAINS[c] "shutdown cause" OR eventMessage CONTAINS[c] "panic" OR sender CONTAINS[c] "Mtk" OR sender CONTAINS[c] "80211" OR sender CONTAINS[c] "Skywalk")'
+        PRED_KERNEL='process == "kernel" AND (eventMessage CONTAINS[c] "mtk" OR eventMessage CONTAINS[c] "mwx" OR eventMessage CONTAINS[c] "smbtp" OR eventMessage CONTAINS[c] "AirportMtk" OR eventMessage CONTAINS[c] "SimpleMtk" OR eventMessage CONTAINS[c] "AirportItlwm" OR eventMessage CONTAINS[c] "itlwm" OR eventMessage CONTAINS[c] "80211" OR eventMessage CONTAINS[c] "WCL" OR eventMessage CONTAINS[c] "Skywalk" OR eventMessage CONTAINS[c] "shutdown cause" OR eventMessage CONTAINS[c] "panic" OR sender CONTAINS[c] "Mtk" OR sender CONTAINS[c] "80211" OR sender CONTAINS[c] "Skywalk")'
         if [ -n "$BOOT_SEC" ]; then
             rc=0
             lshow 25 --start "$(date -r "$BOOT_SEC" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate "$PRED_KERNEL" 2>&1 || rc=$?
@@ -641,9 +641,9 @@ progress "Collecting kernel Wi-Fi and driver logs..."
     echo
     echo "=== Kernel Ring Buffer (dmesg) ==="
     if [ -n "$FIXTURE_DIR" ] && [ -f "$FIXTURE_DIR/dmesg.txt" ]; then
-        grep -iE 'mtk|mwx|airport|itlwm|80211|skywalk|wcl|vtd|iommu|pcie|pci14c3' "$FIXTURE_DIR/dmesg.txt" || tail -n 200 "$FIXTURE_DIR/dmesg.txt"
+        grep -iE 'mtk|mwx|smbtp|airport|itlwm|80211|skywalk|wcl|vtd|iommu|pcie|pci14c3' "$FIXTURE_DIR/dmesg.txt" || tail -n 200 "$FIXTURE_DIR/dmesg.txt"
     elif [ "$(id -u)" -eq 0 ]; then
-        bounded 15 dmesg 2>&1 | grep -iE 'mtk|mwx|airport|itlwm|80211|skywalk|wcl|vtd|iommu|pcie|pci14c3|firmware' | headtail 400 400 || true
+        bounded 15 dmesg 2>&1 | grep -iE 'mtk|mwx|smbtp|airport|itlwm|80211|skywalk|wcl|vtd|iommu|pcie|pci14c3|firmware' | headtail 400 400 || true
     else
         echo "(not readable as non-root user; run Full Logs mode to include dmesg)"
     fi
