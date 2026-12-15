@@ -1,3 +1,26 @@
+## AirportMtkWlan v2.4.5 (Native 802.1X / WPA2-Enterprise Join, WCL Association Struct & Sequoia LQM Fixes)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.5`** fixes native **802.1X / WPA2-Enterprise** association completion, Sequoia `WCLNetManager::joinDone` payload sizing (`0x10` bytes), Sequoia LQM SNR/noise reporting, and Data Path Stall (DPS) TX packet accounting (`PR #57`), while keeping all `v2.4.4` Strategy B AWDL / AirDrop, MT7920, and Bluetooth S3 wake / USB panic fixes intact.
+
+### What's Fixed & New Since v2.4.4
+1. **Native 802.1X / WPA2-Enterprise & WCL Join Completion (`PR #57` by `@seaurching`, Issues #58, #19)**:
+   - **`AssociationEvent` Exact `0x10`-Byte Layout (`AirportMtkWlan/WCL/WCL.hpp`, `WCL.cpp`)**: Fixes `IO80211SkywalkInterface::AssociationEvent` struct size (`0x10` bytes instead of `0x08`) required by `WCLNetManager::joinDone` on both macOS Sequoia and macOS Tahoe, preventing silent event drops during enterprise association.
+   - **Sequoia `LqmUpdate` SNR/Noise Layout & `apple80211_wme_ac` Header Fix (`WCL.hpp`, `include/Airport/macOS15 & macOS26/IO80211SkywalkInterface.h`)**: Populates `snrValid` (`0x0b`), `snr` (`0x0c`), and `noise` (`0x10`) for accurate Sequoia signal-quality metrics and fixes the WME access-category typedef in both SDK headers.
+   - **Reassoc & 802.1X Key Handling (`WCL.cpp`, `ieee80211_pae_input.c`)**: Handles `setWCL_REASSOC()` cleanly without corrupting EAPOL state, clears TX/pairwise keys via `installWCLKey()` when `len == 0`, completes `FirstBeacon` join notifications for authorized/enterprise links (`portAuthorized || ic->ic_wcl_enterprise`), and adds `EAPOL_KEY_DROP` diagnostics.
+2. **Skywalk Link State, DPS TX Accounting & Clean Console Logs (`AirportItlwmV2.cpp`, `WCL.cpp`)**:
+   - **Link & TX Progress Reporting**: Emits `APPLE80211_M_LINK_CHANGED` / `BSSID_CHANGED` / `SSID_CHANGED` in `setLinkStateGated()` and calls `recordOutputPacket()` in `outputStartGated()` to prevent false macOS Data Path Stall (DPS) detections.
+   - **Gated WCL Debug Tracing (`-mtkwcldbg`)**: Silences high-volume WCL/802.1X debug logs in normal builds while allowing full trace output on demand via the `-mtkwcldbg` boot-arg.
+   - **Regression Test Coverage (`tests/association/reassoc-rsn-test.py`)**: Covers RSN/reassociation and WCL join state invariants (53/53 test suite checks passing).
+3. **Documentation Updates (`README.md`, Issue #58)**:
+   - Documents `-mtkwcldbg` and standard Dortania Bluetooth NVRAM keys (`bluetoothInternalControllerInfo`, `bluetoothExternalDongleFailed`) under `7C436110-AB2A-4BBB-A880-FE41995C9F82`.
+
+---
+
 ## AirportMtkWlan v2.4.4 (Multi-Channel AWDL Strategy B, MT7920 Support, BT S3 Wake & Async USB Panic Fix)
 
 > [!CAUTION]
