@@ -6,14 +6,14 @@ base = Path(__file__).resolve().parents[2]
 input_c = (base / "mtk80211/openbsd/net80211/ieee80211_input.c").read_text()
 wcl_cpp = (base / "AirportMtkWlan/WCL/WCL.cpp").read_text()
 
-# Verify setWCL_REASSOC returns kIOReturnUnsupported instead of issuing same-BSSID REASSOC_REQ.
+# Verify setWCL_REASSOC returns kIOReturnSuccess cleanly without issuing same-BSSID REASSOC_REQ.
 m_wcl = re.search(
     r"IOReturn AirportItlwmSkywalkInterface::setWCL_REASSOC\([^)]*\)\s*\{(.*?)\n\}",
     wcl_cpp,
     re.S,
 )
 assert m_wcl, "setWCL_REASSOC not found"
-assert "kIOReturnUnsupported" in m_wcl.group(1)
+assert "kIOReturnSuccess" in m_wcl.group(1)
 assert "IEEE80211_SEND_MGMT" not in m_wcl.group(1)
 
 # Extract the RSN/WEP state block from ieee80211_recv_assoc_resp and test under ASan/UBSan.

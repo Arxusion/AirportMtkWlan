@@ -69,13 +69,24 @@ enum Message : uint32_t {
 };
 
 struct SequoiaLqmUpdate {
-    uint8_t rssiValid;
+    uint8_t rssiValid;          /* 0x00 */
     uint8_t reserved0[3];
-    int32_t rssi;
-    uint8_t reserved1[0x150 - 8];
+    int32_t rssi;               /* 0x04 */
+    uint8_t pad1;               /* 0x08 */
+    uint8_t core0Rssi;          /* 0x09 */
+    uint8_t core1Rssi;          /* 0x0a */
+    uint8_t snrValid;           /* 0x0b */
+    int16_t snr;                /* 0x0c */
+    uint8_t noiseValid;         /* 0x0e */
+    uint8_t pad2;               /* 0x0f */
+    int16_t noise;              /* 0x10 */
+    uint8_t reserved1[0x150 - 0x12];
 };
 static_assert(sizeof(SequoiaLqmUpdate) == 0x150, "Sequoia LQM size");
 static_assert(offsetof(SequoiaLqmUpdate, rssi) == 4, "Sequoia LQM RSSI offset");
+static_assert(offsetof(SequoiaLqmUpdate, snrValid) == 0x0b, "Sequoia LQM SNR valid offset");
+static_assert(offsetof(SequoiaLqmUpdate, snr) == 0x0c, "Sequoia LQM SNR offset");
+static_assert(offsetof(SequoiaLqmUpdate, noise) == 0x10, "Sequoia LQM noise offset");
 
 // WCLNetManager::handleLqmUpdate & reportDataPathEvents consume this 0x1dc snapshot.
 // Keeping snapshotValid + countersValid + beacon/RSSI/SNR/noise populated avoids
@@ -183,15 +194,16 @@ struct BeaconMetadata {
 };
 
 struct AssociationEvent {
+    /*
+     * WCLNetManager::joinDone() on both Sequoia and Tahoe enforces a 0x10-byte
+     * AssocComplete message; larger payloads are rejected as unexpected length.
+     */
     uint16_t status;
     uint16_t reason;
-    uint8_t mlo;
     uint8_t bssid[6];
-    uint8_t reserved;
-    uint32_t mloData[2];
-    int32_t driverStatus;
-    int32_t driverReason;
+    uint8_t reserved[6];
 };
+static_assert(sizeof(AssociationEvent) == 0x10, "AssocComplete wire size");
 
 struct ConnectionPeer {
     uint8_t bssid[6];
@@ -254,7 +266,7 @@ static_assert(offsetof(BeaconMetadata, flags) == 0x40, "BeaconMetadata flags");
 #endif
 static_assert(offsetof(BeaconMetadata, bssid) == 0x29, "BeaconMetadata BSSID");
 static_assert(offsetof(BeaconMetadata, rssi) == 0x30, "BeaconMetadata RSSI");
-static_assert(sizeof(AssociationEvent) == 0x1c, "AssociationEvent size");
+static_assert(sizeof(AssociationEvent) == 0x10, "AssociationEvent size");
 static_assert(sizeof(FirstBeaconEvent) == 0x14, "FirstBeaconEvent size");
 static_assert(sizeof(ConnectionEvent) == 0xa4, "ConnectionEvent size");
 static_assert(sizeof(DeauthEvent) == 0x14, "DeauthEvent size");

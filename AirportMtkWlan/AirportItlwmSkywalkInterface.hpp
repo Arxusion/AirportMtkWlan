@@ -269,7 +269,16 @@ public:
 #else
     virtual IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
 #endif
-    virtual IOReturn getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+    virtual IOReturn getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats *data) AIRPORT_SKYWALK_OVERRIDE {
+        /*
+         * IO80211PeerMonitor polls this every 5 s; repeated failures trigger
+         * resetStuckDataPathCheck -> WCL_LEAVE_NETWORK (~10 s drops on 802.1X).
+         */
+        if (!data)
+            return kIOReturnBadArgument;
+        bzero(data, 8);
+        return kIOReturnSuccess;
+    }
     virtual IOReturn getWCL_BGSCAN_CACHE_RESULT(apple80211_bgscan_cached_network_data_list *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getWIFI_NOISE_PER_ANT(apple80211_noise_per_ant_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getBLOCKED_BANDS(apple80211_blocked_bands *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
@@ -428,6 +437,7 @@ public:
     void completeWCLScan();
 private:
     static IOReturn wclCommand(OSObject *, void *, void *, void *, void *);
+    IOReturn wclCommandImpl(OSObject *, void *, void *, void *, void *);
     struct CountryUpdate;
     static void wclCountryUpdateThread(void *, void *);
     static IOReturn wclCountryUpdateGated(OSObject *, void *, void *, void *, void *);
@@ -444,7 +454,7 @@ private:
     IOReturn startWCLJoin(AirportWCL::JoinRequest &);
     void resumeWCLJoin();
     IOReturn abortWCLJoin();
-    IOReturn leaveWCLNetwork();
+    IOReturn leaveWCLNetwork(const char *reason = "wcl");
     void finishWCLScan(IOReturn);
     void finishWCLJoin(uint16_t, uint16_t, IOReturn);
     void replayWCLCachedScan(const AirportWCL::ScanRequest &);

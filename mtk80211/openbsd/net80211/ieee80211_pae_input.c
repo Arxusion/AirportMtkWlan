@@ -101,72 +101,84 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     XYLog("%s\n", __FUNCTION__);
     struct _ifnet *ifp = &ic->ic_if;
     struct ether_header *eh;
-    struct ieee80211_eapol_key *key;
-    u_int16_t info, desc;
-    int totlen, bodylen, paylen;
-    
+    struct ieee80211_eapol_key *key = NULL;
+    u_int16_t info = 0, desc = 0;
+    int totlen = 0, bodylen = 0, paylen = 0;
+
+#define EAPOL_KEY_DROP(reason)                                                  \
+    do {                                                                        \
+        XYLog("eapol_key_input: DROP %s (plen=%zu type=%u desc=%u info=0x%04x " \
+              "bodylen=%d totlen=%d paylen=%d rsnprotos=0x%x akms=0x%x "        \
+              "cipher=0x%x groupcipher=0x%x)\n",                                \
+              (reason), mbuf_pkthdr_len(m),                                     \
+              key ? key->type : 0xff, key ? key->desc : 0xff, info,             \
+              bodylen, totlen, paylen, ni->ni_rsnprotos, ni->ni_rsnakms,        \
+              ni->ni_rsncipher, ni->ni_rsngroupcipher);                         \
+        goto done;                                                              \
+    } while (0)
+
     ifp->if_ibytes += mbuf_pkthdr_len(m);
-    
+
     eh = mtod(m, struct ether_header *);
     if (IEEE80211_IS_MULTICAST(eh->ether_dhost)) {
         ifp->if_imcasts++;
-        goto done;
+        EAPOL_KEY_DROP("multicast dhost");
     }
     mbuf_adj(m, sizeof(*eh));
-    
+
     if (mbuf_pkthdr_len(m) < sizeof(*key))
-        goto done;
+        EAPOL_KEY_DROP("short packet");
     if (mbuf_len(m) < sizeof(*key) &&
         (mbuf_pullup(&m, sizeof(*key)))) {
         ic->ic_stats.is_rx_nombuf++;
-        goto done;
+        EAPOL_KEY_DROP("nombuf header pullup");
     }
     key = mtod(m, struct ieee80211_eapol_key *);
-    
+
     if (key->type != EAPOL_KEY)
-        goto done;
+        EAPOL_KEY_DROP("not EAPOL_KEY");
     ic->ic_stats.is_rx_eapol_key++;
-    
+
     if ((ni->ni_rsnprotos == IEEE80211_PROTO_RSN &&
          key->desc != EAPOL_KEY_DESC_IEEE80211) ||
         (ni->ni_rsnprotos == IEEE80211_PROTO_WPA &&
          key->desc != EAPOL_KEY_DESC_WPA))
-        goto done;
-    
+        EAPOL_KEY_DROP("descriptor/rsnprotos mismatch");
+
     /* check packet body length */
     bodylen = BE_READ_2(key->len);
     totlen = 4 + bodylen;
     if (mbuf_pkthdr_len(m) < totlen || totlen > MCLBYTES)
-        goto done;
-    
+        EAPOL_KEY_DROP("body length");
+
     /* check key data length */
     paylen = BE_READ_2(key->paylen);
     if (paylen > totlen - sizeof(*key))
-        goto done;
-    
+        EAPOL_KEY_DROP("key data length");
+
     info = BE_READ_2(key->info);
-    
+
     /* discard EAPOL-Key frames with an unknown descriptor version */
     desc = info & EAPOL_KEY_VERSION_MASK;
     if (desc < EAPOL_KEY_DESC_V1 || desc > EAPOL_KEY_DESC_V3)
-        goto done;
-    
+        EAPOL_KEY_DROP("unknown key version");
+
     if (ieee80211_is_sha256_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
         if (desc != EAPOL_KEY_DESC_V3)
-            goto done;
+            EAPOL_KEY_DROP("sha256 akm needs v3");
     } else if (ni->ni_rsncipher == IEEE80211_CIPHER_CCMP ||
                ni->ni_rsngroupcipher == IEEE80211_CIPHER_CCMP) {
         if (desc != EAPOL_KEY_DESC_V2)
-            goto done;
+            EAPOL_KEY_DROP("ccmp needs v2");
     }
-    
+
     /* make sure the key data field is contiguous */
     if (mbuf_len(m) < totlen && mbuf_pullup(&m, totlen)) {
         ic->ic_stats.is_rx_nombuf++;
-        goto done;
+        EAPOL_KEY_DROP("nombuf body pullup");
     }
     key = mtod(m, struct ieee80211_eapol_key *);
-    
+
     /* determine message type (see 8.5.3.7) */
     if (info & EAPOL_KEY_REQUEST) {
 #ifndef IEEE80211_STA_ONLY
@@ -184,10 +196,12 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
 #endif
         } else if (info & EAPOL_KEY_KEYACK)
             ieee80211_recv_4way_msg1(ic, key, ni);
+        else
+            XYLog("eapol_key_input: DROP pairwise without MIC/ACK\n");
     } else {
         /* Group Key Handshake */
         if (!(info & EAPOL_KEY_KEYMIC))
-            goto done;
+            EAPOL_KEY_DROP("group key without MIC");
         if (info & EAPOL_KEY_KEYACK) {
             if (key->desc == EAPOL_KEY_DESC_WPA)
                 ieee80211_recv_wpa_group_msg1(ic, key, ni);
@@ -201,6 +215,7 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     }
 done:
     mbuf_freem(m);
+#undef EAPOL_KEY_DROP
 }
 
 /*
@@ -260,16 +275,19 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
         frm += 2 + frm[1];
     }
     /* check that the PMKID KDE is valid (if present) */
-    if (pmkid != NULL && pmkid[1] != 4 + 16)
+    if (pmkid != NULL && pmkid[1] != 4 + 16) {
+        XYLog("4way msg1: DROP bad PMKID KDE len=%u\n", pmkid[1]);
         return;
+    }
     
     if (ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
         /* retrieve the PMK for this (AP,PMKID) */
         pmk = ieee80211_pmksa_find(ic, ni,
                                    (pmkid != NULL) ? &pmkid[6] : NULL);
         if (pmk == NULL) {
-            DPRINTF(("no PMK available for %s\n",
-                     ether_sprintf(ni->ni_macaddr)));
+            XYLog("4way msg1: DROP no PMK for %s (pmkid=%d akm=0x%x)\n",
+                  ether_sprintf(ni->ni_macaddr), pmkid != NULL,
+                  ni->ni_rsnakms);
             return;
         }
         memcpy(ni->ni_pmk, pmk->pmk_key, IEEE80211_PMK_LEN);
@@ -444,7 +462,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
     
     /* check Key MIC field using KCK */
     if (ieee80211_eapol_key_check_mic(key, tptk.kck) != 0) {
-        DPRINTF(("key MIC failed\n"));
+        XYLog("4way msg3: DROP key MIC failed (wrong PMK/password?)\n");
         ic->ic_stats.is_rx_eapol_badmic++;
         return;
     }
@@ -454,7 +472,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
     /* if encrypted, decrypt Key Data field using KEK */
     if ((info & EAPOL_KEY_ENCRYPTED) &&
         ieee80211_eapol_key_decrypt(key, ni->ni_ptk.kek) != 0) {
-        DPRINTF(("decryption failed\n"));
+        XYLog("4way msg3: DROP key data decrypt failed\n");
         return;
     }
     
@@ -510,23 +528,25 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
     }
     /* first WPA/RSN IE is mandatory */
     if (rsnie1 == NULL) {
-        DPRINTF(("missing RSN IE\n"));
+        XYLog("4way msg3: DROP missing RSN IE (paylen=%d)\n",
+              BE_READ_2(key->paylen));
         return;
     }
     /* key data must be encrypted if GTK is included */
     if (gtk != NULL && !(info & EAPOL_KEY_ENCRYPTED)) {
-        DPRINTF(("GTK not encrypted\n"));
+        XYLog("4way msg3: DROP GTK not encrypted\n");
         return;
     }
     /* GTK KDE must be included if IGTK KDE is present */
     if (igtk != NULL && gtk == NULL) {
-        DPRINTF(("IGTK KDE found but GTK KDE missing\n"));
+        XYLog("4way msg3: DROP IGTK without GTK\n");
         return;
     }
     /* check that the Install bit is set if using pairwise keys */
     if (ni->ni_rsncipher != IEEE80211_CIPHER_USEGROUP &&
         !(info & EAPOL_KEY_INSTALL)) {
-        DPRINTF(("pairwise cipher but !Install\n"));
+        XYLog("4way msg3: DROP pairwise but Install bit clear (cipher=0x%x)\n",
+              ni->ni_rsncipher);
         return;
     }
     
