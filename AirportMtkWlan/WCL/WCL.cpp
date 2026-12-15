@@ -990,11 +990,13 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
         return;
     }
     ieee80211com *ic = fHalService->get80211Controller();
-    XYLog("handleWCLEvent: code=%d state=%d joinPending=%d joinDeferred=%d assocNotified=%d "
-          "firstBeacon=%d portAuthorized=%d bssValid=%d\n",
-          code, ic ? int(ic->ic_state) : -1, joinPending ? 1 : 0, joinDeferred ? 1 : 0,
-          assocNotified ? 1 : 0, firstBeaconNotified ? 1 : 0,
-          portAuthorized ? 1 : 0, wclBssValid ? 1 : 0);
+    /* Beacons arrive every ~100 ms; keep the ring buffer for join/link events. */
+    if (code != IEEE80211_EVT_BEACON || (wclLqmBeacons % 64) == 0)
+        XYLog("handleWCLEvent: code=%d state=%d joinPending=%d joinDeferred=%d assocNotified=%d "
+              "firstBeacon=%d portAuthorized=%d bssValid=%d\n",
+              code, ic ? int(ic->ic_state) : -1, joinPending ? 1 : 0, joinDeferred ? 1 : 0,
+              assocNotified ? 1 : 0, firstBeaconNotified ? 1 : 0,
+              portAuthorized ? 1 : 0, wclBssValid ? 1 : 0);
     switch (code) {
         case IEEE80211_EVT_STATE_CHANGED:
             instance->setEAPOLTransport(!wclStopping && ic->ic_wcl_enterprise &&
@@ -1099,9 +1101,10 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                         update.noise = noiseDbm;
                         update.core0Rssi = int8_t(rssi.aggregate_rssi);
                         update.core1Rssi = int8_t(rssi.aggregate_rssi);
-                        XYLog("handleWCLEvent: BEACON -> post LqmUpdate rssi=%d snr=%d noise=%d beacons=%u\n",
-                              int(update.rssi), int(update.snr), int(update.noise),
-                              (unsigned)wclLqmBeacons);
+                        if ((wclLqmBeacons % 64) == 0)
+                            XYLog("handleWCLEvent: BEACON -> post LqmUpdate rssi=%d snr=%d noise=%d beacons=%u\n",
+                                  int(update.rssi), int(update.snr), int(update.noise),
+                                  (unsigned)wclLqmBeacons);
                         postMessage(AirportWCL::LqmUpdate,
                             &update, sizeof(update), true);
                     }
@@ -1116,8 +1119,9 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                     AirportWCL::LqmBeaconUpdate update;
                     if (AirportWCL::makeBeaconUpdate(
                             wclLqmBeacons - wclLqmReportedBeacons, rssiDbm, noiseDbm, update)) {
-                        XYLog("handleWCLEvent: BEACON -> post LqmUpdate rssi=%d noise=%d beacons=%u\n",
-                              rssiDbm, noiseDbm, (unsigned)wclLqmBeacons);
+                        if ((wclLqmBeacons % 64) == 0)
+                            XYLog("handleWCLEvent: BEACON -> post LqmUpdate rssi=%d noise=%d beacons=%u\n",
+                                  rssiDbm, noiseDbm, (unsigned)wclLqmBeacons);
                         postMessage(AirportWCL::LqmUpdate,
                             &update, sizeof(update), true);
                         wclLqmReportedBeacons = wclLqmBeacons;

@@ -727,7 +727,13 @@ void AirportItlwm::btPortResetThread(void *arg, void *)
     auto self = static_cast<AirportItlwm *>(arg);
     if (!self)
         return;
-    self->btPortResetAction();
+    const bool done = self->btPortResetAction();
+    if (!done && self->btPortResetAttempts < 4 && self->fBtPortResetCall) {
+        /* BT is still absent: the port may still be settling, try again. */
+        thread_call_enter_delayed(self->fBtPortResetCall,
+            mach_absolute_time() + 15ULL * 1000 * 1000 * 1000);
+        return;
+    }
     thread_call_t call = self->fBtPortResetCall;
     self->fBtPortResetCall = nullptr;
     if (call)
@@ -735,8 +741,13 @@ void AirportItlwm::btPortResetThread(void *arg, void *)
     self->release();
 }
 
-void AirportItlwm::btPortResetAction()
+bool AirportItlwm::btPortResetAction()
 {
+    ++btPortResetAttempts;
+    setProperty("MtkBtPortResetAttempts",
+                static_cast<unsigned long long>(btPortResetAttempts), 32);
+    auto setStatus = [this](const char *s) { setProperty("MtkBtPortResetStatus", s); };
+
     /* Skip when the BT USB device (MT7921/MT7922, remapped or not) is present. */
     bool btPresent = false;
     OSDictionary *devMatch = IOService::serviceMatching("IOUSBHostDevice");
@@ -756,8 +767,9 @@ void AirportItlwm::btPortResetAction()
         devMatch->release();
     }
     if (btPresent) {
+        setStatus("bt-present");
         XYLog("btPortReset: BT USB device already present, skip\n");
-        return;
+        return true;
     }
 
     OSDictionary *xhcMatch = IOService::serviceMatching("AppleUSBXHCIPCI");
@@ -765,27 +777,31 @@ void AirportItlwm::btPortResetAction()
     if (xhcMatch)
         xhcMatch->release();
     if (!xhc) {
+        setStatus("no-xhci");
         XYLog("btPortReset: AppleUSBXHCIPCI not found\n");
-        return;
+        return false;
     }
     OSNumber *loc = OSDynamicCast(OSNumber, xhc->getProperty("locationID"));
     if (!loc || loc->unsigned32BitValue() != 0x14000000U) {
+        setStatus("bad-xhci-location");
         XYLog("btPortReset: unexpected XHCI locationID=%u, skip\n",
               loc ? loc->unsigned32BitValue() : 0U);
         xhc->release();
-        return;
+        return false;
     }
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, xhc->getProvider());
     if (!pci) {
+        setStatus("no-pci-provider");
         XYLog("btPortReset: XHCI provider is not IOPCIDevice\n");
         xhc->release();
-        return;
+        return false;
     }
     IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, 0);
     if (!map) {
+        setStatus("map-bar0-failed");
         XYLog("btPortReset: map BAR0 failed\n");
         xhc->release();
-        return;
+        return false;
     }
     volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
     /* USB2 port 10 (HS10, locationID 0x14a00000): PORTSC = 0x400 + 9*0x10. */
@@ -801,10 +817,17 @@ void AirportItlwm::btPortResetAction()
         }
         IOSleep(1);
     }
+    const uint32_t after = *portsc;
+    setProperty("MtkBtPortResetPortSCBefore",
+                static_cast<unsigned long long>(before), 32);
+    setProperty("MtkBtPortResetPortSCAfter",
+                static_cast<unsigned long long>(after), 32);
+    setStatus(cleared ? "reset-done" : "reset-timeout");
     XYLog("btPortReset: port 0x14a00000 PORTSC before=0x%08x after=0x%08x cleared=%d\n",
-          before, *portsc, cleared ? 1 : 0);
+          before, after, cleared ? 1 : 0);
     map->release();
     xhc->release();
+    return cleared;
 }
 
 bool AirportItlwm::start(IOService *provider)

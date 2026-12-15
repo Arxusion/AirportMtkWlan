@@ -193,8 +193,9 @@ public:
      * it. Disable with -mtkbtportresetoff.
      */
     static void btPortResetThread(void *arg, void *);
-    void btPortResetAction();
+    bool btPortResetAction();
     thread_call_t fBtPortResetCall = nullptr;
+    uint32_t btPortResetAttempts = 0;
     static IOReturn halDebugPollGated(OSObject *, void *, void *, void *, void *);
     uint32_t watchdogBusyCount = 0;
     
