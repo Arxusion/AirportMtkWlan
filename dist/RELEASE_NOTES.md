@@ -1,3 +1,26 @@
+## AirportMtkWlan v2.4.6 (Automatic Bluetooth NVRAM Setup, AWDL RX BA Session Reset & Diagnostic Grabber Updates)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.6`** automates the required OpenCore Bluetooth NVRAM configuration (`bluetoothInternalControllerInfo` and `bluetoothExternalDongleFailed` under both `NVRAM -> Add` and `NVRAM -> Delete`) inside the Graphical Installer to resolve macOS Sequoia/Tahoe `bluetoothd` initialization loops (`#51`, `#58`, `#59`), cleans up `USBDeviceController::bulkWrite()` buffer ownership, resets AWDL RX Block Ack reorder session state cleanly across `ADDBA` setup/reconfiguration (`#55`), and expands `mtk-grab-logs.sh` with Bluetooth/`sharingd` diagnostics and `SIGPIPE`-safe USB detection.
+
+### What's Fixed & New Since v2.4.5
+1. **Installer Automated Bluetooth NVRAM Provisioning (`installer/Sources/EFIManager.swift`, Issues #51, #58, #59)**:
+   - Automatically writes `bluetoothInternalControllerInfo` (`14` zero bytes, preserving any non-empty user value) and `bluetoothExternalDongleFailed` (`00`) under both `NVRAM -> Add` and `NVRAM -> Delete` for `7C436110-AB2A-4BBB-A880-FE41995C9F82` whenever deploying Full Suite Bluetooth kexts on macOS Sequoia or Tahoe.
+   - Keeps Tahoe-specific `bt_pcie_srs=1 bt-transport-override=0` injection scoped to the macOS 26 Tahoe target while still stripping legacy `-ibtcompatbeta`.
+   - Verified in `tests/bluetooth/test-installer-conflicts.py`.
+2. **AWDL RX Block Ack Reorder Clean Session Reset (`include/HAL/MtkAwdlBa.hpp`, `SimpleMtkWlan/hal_mwx/MtkMwx.cpp`, Issue #55)**:
+   - Adds `RxReorder::resetSession()` and invokes it whenever a new or reconfigured AWDL `ADDBA` agreement is installed (`mwx_awdl_rx_ba_service`), draining buffered entries and clearing stale `consecutiveDropOld`, `hasLastDropOldSn`, and `gapSince` timer state.
+   - Verified in `tests/awdl/test-peer-wcid.py`.
+3. **Bluetooth USB Memory Hygiene & Diagnostic Grabber Updates (`bluetooth/AirportMtkBtFw/USBDeviceController.cpp`, `tools/mtk-grab-logs.sh`, Issues #51, #55, #58, #59)**:
+   - Fixes missing `buffer->release()` on the success path of `USBDeviceController::bulkWrite()`.
+   - Eliminates `printf: write error: Broken pipe` in the `mtk-grab-logs.sh` USB IORegistry check (`case` pattern instead of `grep -q`), expands Foxconn/Lite-On/AMD USB BT IDs (`0489`/`04ca`/`13d3`/`35f5`) plus `FirmwareLoaded`/`fw_name` capture, logs Bluetooth NVRAM variable presence in `01-system-boot.txt`, and captures filtered `bluetoothd` / `sharingd` diagnostics in `06-wifi-userspace-logs.txt`.
+
+---
+
 ## AirportMtkWlan v2.4.5 (Native 802.1X / WPA2-Enterprise Join, WCL Association Struct & Sequoia LQM Fixes)
 
 > [!CAUTION]

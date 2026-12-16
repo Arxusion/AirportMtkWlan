@@ -428,6 +428,7 @@ bulkWrite(const void *data, uint32_t length, uint32_t timeout)
         buffer->release();
         return ret;
     }
+    buffer->release();
     return ret;
 }
 

@@ -13,19 +13,19 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ## Which Download Should You Pick?
 
-`v2.4.5` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
+`v2.4.6` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
 
-| Track | Release Asset (`v2.4.5`) | What's Included | Best For |
+| Track | Release Asset (`v2.4.6`) | What's Included | Best For |
 |---|---|---|---|
-| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.5.zip`** | `AirportMtkWlan.kext` (Tahoe with `awdl0` / Sequoia Wi-Fi 6), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay (macOS 26 Tahoe) |
-| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.5.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
+| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.6.zip`** | `AirportMtkWlan.kext` (Tahoe with `awdl0` / Sequoia Wi-Fi 6), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay (macOS 26 Tahoe) |
+| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.6.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
 
 > [!CAUTION]
 > **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
 > Before booting `AirportMtkWlan.kext`, **completely remove `SimpleMtkWlan.kext`** (and legacy `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`) from `EFI/OC/Kexts/`, disable or remove it in `EFI/OC/config.plist`, and remove any copy from `/Library/Extensions/` (then run `sudo kmutil clear-staging` if `/Library/Extensions/` had it). Running or leaving both kexts active breaks Wi-Fi attach and kext loading.
 
 > [!TIP]
-> **Verified AirDrop & AWDL status (`v2.4.5`)**:
+> **Verified AirDrop & AWDL status (`v2.4.6`)**:
 > - **Strategy B Multi-Channel Off-Channel AWDL (`PR #54`)**: Supports cross-channel AirDrop and non-social 5 GHz AP channels (`149`/`157`/`161` etc.) via probe-then-commit `AwayProbeTracker`, 4096-entry Skywalk TX pool, DataMode home/away airtime scheduling, and bidirectional off-channel Block Ack.
 > - **MT7922 / RZ616 (`14c3:7922`, `14c3:0616`)**: HE80 + HW TX A-MSDU enabled by default — **693 Mbps TX / 579 Mbps RX** peak in iOS 27 testing (`PR #44`), **62.44 MB/s** (`PR #54`) and **500 MB `Mac ↔ iPhone` AirDrop transfers in under 1 minute both ways** with working sleep/wake (`#43`, `#54`).
 > - **MT7921 / RZ608 (`14c3:7961`, `14c3:0608`) & MT7920 (`14c3:7920`)**: MT7921 automatically defaults AWDL to VHT80 2SS (`amtk_awdl_he=0`, `amtk_awdl_amsdu=0`) with zero boot-args needed (`#39`) — bidirectional AirDrop verified (`Mac ↔ iPhone` and `Mac ↔ iPad`). MT7920 (`14c3:7920`) + Foxconn BT (`0489:e134/e135/e158`) supported with `1a` firmware (`PR #50`).
@@ -60,17 +60,17 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ### Option A — Graphical OpenCore Installer (Recommended)
 
-Download either **`AirportMtkWlan-Installer-v2.4.5.zip`** (Full Suite: Wi-Fi + Bluetooth + Tahoe AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.5.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
+Download either **`AirportMtkWlan-Installer-v2.4.6.zip`** (Full Suite: Wi-Fi + Bluetooth + Tahoe AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.6.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
 
 1. Launch **`AirportMtkWlan Installer.app`**.
 2. Pick your EFI partition (or click **Mount System EFI** / **Browse...** to point at `EFI/OC`).
 3. Choose your macOS target (`macOS 26 Tahoe`, `macOS 15 Sequoia`, or `SimpleMtkWlan`).
-4. Click **Deploy**, let it back up `config.plist`, verify `DisableIoMapper`, configure `bt_pcie_srs=1 bt-transport-override=0` (in Full Suite), and reboot.
+4. Click **Deploy**, let it back up `config.plist`, verify `DisableIoMapper`, configure Bluetooth NVRAM keys (`bluetoothInternalControllerInfo` + `bluetoothExternalDongleFailed` in `Add`/`Delete`, plus `bt_pcie_srs=1 bt-transport-override=0` on Tahoe) in Full Suite, and reboot.
 
 ### Option B — Manual OpenCore Setup
 
 1. Grab the matching zip for your macOS version from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases) and copy the `.kext` bundles into `EFI/OC/Kexts/`.
-   * If installing **Full Suite (`AirportMtkBt`)**, make sure **`Lilu.kext`** loads *before* `AirportMtkBtPatcher.kext`, **disable/remove `BlueToolFixup.kext` and any existing `MtkWirelessBT.kext` / third-party BT patcher**, and add **`bt_pcie_srs=1 bt-transport-override=0`** to OpenCore NVRAM `boot-args`.
+   * If installing **Full Suite (`AirportMtkBt`)**, make sure **`Lilu.kext`** loads *before* `AirportMtkBtPatcher.kext`, **disable/remove `BlueToolFixup.kext` and any existing `MtkWirelessBT.kext` / third-party BT patcher**, add `bluetoothInternalControllerInfo` (14 zero bytes) + `bluetoothExternalDongleFailed` (`00`) to `NVRAM -> Add` and `NVRAM -> Delete` (`7C436110-AB2A-4BBB-A880-FE41995C9F82`), and on **macOS 26 Tahoe** add **`bt_pcie_srs=1 bt-transport-override=0`** to OpenCore NVRAM `boot-args`.
 2. Add the matching `Kernel -> Add` entry to `config.plist`:
 
 <details>

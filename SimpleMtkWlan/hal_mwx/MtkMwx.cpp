@@ -13356,8 +13356,7 @@ mwx_awdl_rx_ba_service(struct mwx_softc *sc, const MwxAwdlPeerFirmware &firmware
 			    firmware.canInstall(curChan)) {
 				status = 0;
 				ba.setupUS = mwx_now_us();
-				reorder.head = ba.ssn;
-				reorder.window = ba.window;
+				reorder.resetSession(ba.ssn, ba.window, deliver);
 			} else {
 				if (error && error != ECANCELED) {
 					sc->sc_awdl_completions.baTrace.log(mwx_now_us(), "RERR", ba.tid, error);

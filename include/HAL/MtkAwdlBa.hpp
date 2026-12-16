@@ -256,6 +256,13 @@ struct RxReorder {
     }
 
     template <typename Deliver>
+    void resetSession(uint16_t ssn, uint16_t newWindow, Deliver deliver) {
+        finish(deliver);
+        head = ssn;
+        window = newWindow;
+    }
+
+    template <typename Deliver>
     bool expire(uint64_t now, Deliver deliver) {
         if (!gapSince || now < gapSince || now - gapSince < gapTimeoutUS)
             return false;
