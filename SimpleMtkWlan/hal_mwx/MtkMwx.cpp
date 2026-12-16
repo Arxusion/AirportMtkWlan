@@ -1301,6 +1301,30 @@ mwx_init(struct ifnet *ifp)
 #endif
 }
 
+/*
+ * MT7921 WiFi/BT shared RF front-end pin control (antenna switch).
+ *
+ * Linux mt7921_mcu_wf_rf_pin_ctrl() (mt7921/mcu.c): MCU_EXT_CMD 0xbd with
+ * payload {action, value}. WF_RF_PIN_INIT (0) programs the pin mux that routes
+ * the shared 2.4GHz antenna between WiFi and BT. Without it the BT LNA/antenna
+ * path stays disconnected and the BT radio is receive-deaf: it can advertise
+ * (TX) but never hears nearby devices (RX), so pairing fails. Linux gates the
+ * call on MT792x_CHIP_CAP_WF_RF_PIN_CTRL_EVT_EN; we send it best-effort and
+ * log the result.
+ */
+static int
+mwx_mcu_wf_rf_pin_ctrl(struct mwx_softc *sc, uint8_t action)
+{
+	struct {
+		uint8_t action;
+		uint8_t value;
+	} req = { .action = action, .value = 0 };
+	int seq = 0;
+
+	return mwx_mcu_send_msg(sc, MCU_EXT_CMD_WF_RF_PIN_CTRL, &req,
+	    sizeof(req), &seq);
+}
+
 int
 mwx_init_hw(struct ifnet *ifp)
 {
@@ -1372,6 +1396,13 @@ mwx_init_hw(struct ifnet *ifp)
 		goto warm_fail;
 	}
 	MWX_DEV_LOG(sc, "init rate txpower ok\n");
+
+	/*
+	 * Route the shared 2.4GHz antenna to BT (WF_RF_PIN_INIT) so its radio
+	 * can receive. Best-effort: a failure only degrades BT RX, never WiFi.
+	 */
+	rv = mwx_mcu_wf_rf_pin_ctrl(sc, 0 /* WF_RF_PIN_INIT */);
+	MWX_DEV_LOG(sc, "init wf_rf_pin_ctrl(INIT) rv=%d\n", rv);
 
 	mt7921_mac_reset_counters(sc);
 	MWX_DEV_LOG(sc, "init counters reset\n");
