@@ -553,7 +553,10 @@ public class EFIManager {
                     ])
                     logger("Configured AirportMtkBtPatcher and AirportMtkBtFw in config.plist")
 
-                    // Ensure required Tahoe SRS_7922 Bluetooth flags and strip legacy Intel BT compat flag
+                    // Ensure NVRAM Bluetooth configuration under Apple's Bluetooth GUID:
+                    // - Tahoe SRS_7922 uses bt_pcie_srs=1 bt-transport-override=0
+                    // - Sequoia & Tahoe benefit from standard bluetoothInternalControllerInfo +
+                    //   bluetoothExternalDongleFailed in Add and Delete (#51, #58, #59).
                     let bootUUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
                     var nvram = (plist["NVRAM"] as? [String: Any]) ?? [:]
                     var nvAdd = (nvram["Add"] as? [String: Any]) ?? [:]
@@ -562,19 +565,45 @@ public class EFIManager {
                     var argTokens = origArgs.split(whereSeparator: { $0.isWhitespace })
                         .map(String.init)
                         .filter { $0 != "-ibtcompatbeta" }
-                    if !argTokens.contains(where: { $0.hasPrefix("bt_pcie_srs=") }) {
-                        argTokens.append("bt_pcie_srs=1")
-                    }
-                    if !argTokens.contains(where: { $0.hasPrefix("bt-transport-override=") }) {
-                        argTokens.append("bt-transport-override=0")
+                    if flavor == .tahoe {
+                        if !argTokens.contains(where: { $0.hasPrefix("bt_pcie_srs=") }) {
+                            argTokens.append("bt_pcie_srs=1")
+                        }
+                        if !argTokens.contains(where: { $0.hasPrefix("bt-transport-override=") }) {
+                            argTokens.append("bt-transport-override=0")
+                        }
                     }
                     let updatedArgs = argTokens.joined(separator: " ")
+                    var nvramChanged = false
                     if updatedArgs != origArgs {
                         bootDict["boot-args"] = updatedArgs
+                        nvramChanged = true
+                        logger("Configured NVRAM boot-args for Bluetooth (\(flavor == .tahoe ? "bt_pcie_srs=1 bt-transport-override=0" : "stripped legacy -ibtcompatbeta"))")
+                    }
+                    if let existingCtrl = bootDict["bluetoothInternalControllerInfo"] as? Data, !existingCtrl.isEmpty {
+                        // Keep non-empty user-supplied bluetoothInternalControllerInfo
+                    } else {
+                        bootDict["bluetoothInternalControllerInfo"] = Data(count: 14)
+                        nvramChanged = true
+                    }
+                    if bootDict["bluetoothExternalDongleFailed"] as? Data != Data([0x00]) {
+                        bootDict["bluetoothExternalDongleFailed"] = Data([0x00])
+                        nvramChanged = true
+                    }
+
+                    var nvDelete = (nvram["Delete"] as? [String: Any]) ?? [:]
+                    var delList = (nvDelete[bootUUID] as? [String]) ?? []
+                    for key in ["bluetoothInternalControllerInfo", "bluetoothExternalDongleFailed"] where !delList.contains(key) {
+                        delList.append(key)
+                        nvramChanged = true
+                    }
+                    if nvramChanged {
                         nvAdd[bootUUID] = bootDict
                         nvram["Add"] = nvAdd
+                        nvDelete[bootUUID] = delList
+                        nvram["Delete"] = nvDelete
                         plist["NVRAM"] = nvram
-                        logger("Configured NVRAM boot-args for SRS_7922 Bluetooth (bt_pcie_srs=1 bt-transport-override=0)")
+                        logger("Configured NVRAM bluetoothInternalControllerInfo and bluetoothExternalDongleFailed (Add + Delete)")
                     }
                 }
                 

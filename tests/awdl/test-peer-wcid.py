@@ -608,8 +608,13 @@ static void testRxReordering()
     reorder.receive(7, 14, 304000, deliver, discard);
     reorder.receive(8, 90, 305000, deliver, discard);
     assert(delivered.back() == 7 && reorder.head == 83 && reorder.queued == 1);
+    reorder.receive(9, 1, 305500, deliver, discard); // stale DropOld state before ADDBA reset
+    reorder.resetSession(100, 16, deliver);
+    assert(delivered.back() == 8 && reorder.head == 100 && reorder.window == 16 &&
+           reorder.queued == 0 && reorder.consecutiveDropOld == 0 &&
+           !reorder.hasLastDropOldSn && reorder.gapSince == 0);
     reorder.clear(discard);
-    assert(discarded.back() == 8 && reorder.window == 0 && reorder.queued == 0);
+    assert(reorder.window == 0 && reorder.queued == 0);
 }
 
 static void testBandwidthAndSequence()
