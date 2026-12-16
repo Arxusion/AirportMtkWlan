@@ -1398,11 +1398,12 @@ mwx_init_hw(struct ifnet *ifp)
 	MWX_DEV_LOG(sc, "init rate txpower ok\n");
 
 	/*
-	 * Route the shared 2.4GHz antenna to BT (WF_RF_PIN_INIT) so its radio
-	 * can receive. Best-effort: a failure only degrades BT RX, never WiFi.
+	 * NOTE: mt7921_mcu_wf_rf_pin_ctrl(WF_RF_PIN_INIT) was tried here to route
+	 * the shared 2.4GHz antenna to BT, but on this MT7921 combo it wedged the
+	 * BT controller (State Off, HCI Revision 0000, firmware never loaded) and
+	 * changed the reported Chipset to SRS_7923, so it was reverted. BT RX
+	 * range must be addressed a different way.
 	 */
-	rv = mwx_mcu_wf_rf_pin_ctrl(sc, 0 /* WF_RF_PIN_INIT */);
-	MWX_DEV_LOG(sc, "init wf_rf_pin_ctrl(INIT) rv=%d\n", rv);
 
 	mt7921_mac_reset_counters(sc);
 	MWX_DEV_LOG(sc, "init counters reset\n");
