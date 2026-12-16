@@ -735,14 +735,21 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
                 IOByteCount descLen = descriptor->getLength();
                 if (descLen > 0) {
                     const void *bytes = nullptr;
+                    /*
+                     * Only peek when the descriptor is an IOBufferMemoryDescriptor
+                     * (getBytesNoCopy() is safe and does not touch prepare state).
+                     * bluetoothd's async control-request buffer is a general
+                     * IOGeneralMemoryDescriptor; calling readBytes() on it while it
+                     * is unprepared panics in
+                     * IOGeneralMemoryDescriptor::getPhysicalSegment() /
+                     * dmaCommandOperation(). Skipping the header for such
+                     * descriptors only loses HCI tracking, never the transfer.
+                     */
                     if (auto *memDesc = OSDynamicCast(IOBufferMemoryDescriptor, descriptor))
                         bytes = memDesc->getBytesNoCopy();
                     if (bytes != nullptr) {
                         hdrLen = (uint32_t)min(descLen, (IOByteCount)MAX_HCI_BUF_LEN);
                         memcpy(hciBuf, bytes, hdrLen);
-                    } else {
-                        hdrLen = (uint32_t)descriptor->readBytes(
-                            0, hciBuf, min(descLen, (IOByteCount)MAX_HCI_BUF_LEN));
                     }
                 }
             }
