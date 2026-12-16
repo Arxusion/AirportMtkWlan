@@ -14,6 +14,7 @@
 #include <libkern/version.h>
 #include <libkern/OSTypes.h>
 #include <IOKit/usb/StandardUSB.h>
+#include <IOKit/IOMessage.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include "Hci.h"
@@ -276,42 +277,52 @@ IOReturn AirportMtkBtFw::setPowerState(unsigned long powerStateOrdinal, IOServic
 void AirportMtkBtFw::stop(IOService *provider)
 {
     XYLog("Driver Stop()\n");
-    btFwLogBind(nullptr);
-    /*
-     * Clean BT shutdown (Linux btusb_mtk_shutdown() / Windows shutdown): send
-     * WMT FUNC_CTRL=0 to disable the BT protocol so the core is left in a clean
-     * "disabled" state. Otherwise the previous session leaves it "running" with
-     * stale USB EP0 descriptor state, and a warm reboot fails SET_ADDRESS (the
-     * 8x connect/dead loop). bluetoothd owns the device during operation, but
-     * stop() runs during teardown when it may already have been released, so
-     * this is best-effort: a failed open just logs and never panics.
-     */
-    IOUSBHostDevice *dev = OSDynamicCast(IOUSBHostDevice, provider);
-    if (dev) {
-        bool opened = dev->isOpen(this);
-        if (!opened)
-            opened = (dev->open(this) == kIOReturnSuccess);
-        if (opened) {
-            /* HCI WMT command: opcode 0xFC6F, dir=1, op=FUNC_CTRL(6), flag=0,
-               dlen=2, param=0 (disable BT protocol). */
-            uint8_t cmd[9] = { 0x6F, 0xFC, 0x06, 0x01, 0x06, 0x02, 0x00, 0x00, 0x00 };
-            StandardUSB::DeviceRequest req;
-            req.bmRequestType = makeDeviceRequestbmRequestType(
-                kRequestDirectionOut, kRequestTypeClass, kRequestRecipientDevice);
-            req.bRequest = 0;
-            req.wValue = 0;
-            req.wIndex = 0;
-            req.wLength = sizeof(cmd);
-            uint32_t actual = 0;
-            IOReturn rv = dev->deviceRequest(this, req, cmd, actual, 2000);
-            XYLog("BT shutdown disable: rv=0x%x actual=%u\n", rv, actual);
-            dev->close(this);
-        } else {
-            XYLog("BT shutdown: device not openable (owned by bluetoothd), skip disable\n");
-        }
-    }
+    btFwLogBind(nullptr);   /* the device is going away; never touch it again */
     PMstop();
     super::stop(provider);
+}
+
+/*
+ * XNU calls systemWillShutdown() for every power-plane driver on system
+ * shutdown/restart (leaf-to-root) with kIOMessageSystemWillPowerOff (0x250) or
+ * kIOMessageSystemWillRestart (0x310). This is the correct place to send the
+ * MediaTek "disable BT protocol" WMT command (Linux btusb_mtk_shutdown()):
+ * bluetoothd has stopped by now, so the device is free to open, and leaving
+ * the core in the "disabled" state makes the next warm boot re-present usable
+ * USB EP0 descriptors instead of stale "running" ones. We then ack via
+ * super::systemWillShutdown() so the shutdown does not time out.
+ */
+void AirportMtkBtFw::systemWillShutdown(IOOptionBits specifier)
+{
+    XYLog("Driver systemWillShutdown(0x%x)\n", (unsigned int)specifier);
+    if (specifier == kIOMessageSystemWillPowerOff ||
+        specifier == kIOMessageSystemWillRestart) {
+        IOUSBHostDevice *dev = OSDynamicCast(IOUSBHostDevice, getProvider());
+        if (dev) {
+            bool opened = dev->isOpen(this);
+            if (!opened)
+                opened = (dev->open(this) == kIOReturnSuccess);
+            if (opened) {
+                /* HCI WMT: opcode 0xFC6F, dir=1, op=FUNC_CTRL(6), flag=0,
+                   dlen=2, param=0 (disable BT protocol). */
+                uint8_t cmd[9] = { 0x6F, 0xFC, 0x06, 0x01, 0x06, 0x02, 0x00, 0x00, 0x00 };
+                StandardUSB::DeviceRequest req;
+                req.bmRequestType = makeDeviceRequestbmRequestType(
+                    kRequestDirectionOut, kRequestTypeClass, kRequestRecipientDevice);
+                req.bRequest = 0;
+                req.wValue = 0;
+                req.wIndex = 0;
+                req.wLength = sizeof(cmd);
+                uint32_t actual = 0;
+                IOReturn rv = dev->deviceRequest(this, req, cmd, actual, 2000);
+                XYLog("BT shutdown disable: rv=0x%x actual=%u\n", rv, actual);
+                dev->close(this);
+            } else {
+                XYLog("BT shutdown: device not openable (owned by bluetoothd)\n");
+            }
+        }
+    }
+    super::systemWillShutdown(specifier);
 }
 
 IOService *AirportMtkBtFw::probe(IOService *provider, SInt32 *score)

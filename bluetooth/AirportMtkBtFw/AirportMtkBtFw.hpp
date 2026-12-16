@@ -43,6 +43,10 @@ public:
     void stop(IOService *provider) override;
     IOService *probe(IOService *provider, SInt32 *score) override;
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+    /* XNU calls this for every power-plane driver on shutdown/restart; we use
+     * it to cleanly disable the MediaTek BT protocol (Linux btusb_mtk_shutdown)
+     * so a warm reboot re-presents usable USB EP0 descriptors. */
+    void systemWillShutdown(IOOptionBits specifier) override;
 
     void cleanUp();
     void publishReg(bool isSucceed, const char *fwName);
