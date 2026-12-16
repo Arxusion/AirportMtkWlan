@@ -7,6 +7,8 @@
 #include "MtkAwdlNeighbors.hpp"
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkLLWTxAudit.hpp>
+#include <HAL/MtkAwdlPeerCache.hpp>
+#include <HAL/MtkAwdlUnicastMI.hpp>
 #include <HAL/MtkLLWSetup.hpp>
 #include <HAL/MtkAwdlPeerIdentity.hpp>
 #include <HAL/MtkAwdlData.hpp>
@@ -79,7 +81,7 @@ public:
     IOReturn setAWDL_ELECTION_RSSI_THRESHOLDS(apple80211_awdl_election_rssi_thresholds *) override;
     IOReturn setAWDL_PRESENCE_MODE(apple80211_awdl_presence_mode *) override;
     IOReturn setPEER_CACHE_CONTROL(apple80211_peer_cache_control *) override;
-    MTK_AWDL_DIAGNOSTIC(setAWDL_OOB_REQUEST, apple80211_awdl_oob_request)
+    IOReturn setAWDL_OOB_REQUEST(apple80211_awdl_oob_request *) override;
     IOReturn setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_frame_template *) override;
     IOReturn setAWDL_ELECTION_PARAMS(apple80211_awdl_election_params *) override;
     IOReturn setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_peer_traffic_registration *) override;
@@ -187,6 +189,12 @@ private:
     MtkLLWInterface *llw = nullptr; // shared workloop only
     MtkAwdl::LLWSetup llwSetup;
     bool llwParamsABI = false;
+    bool peerControlEnabled = false;
+    MtkAwdl::PeerCache peerCache;
+    MtkAwdl::UnicastMI unicastMI;
+    uint8_t llwBinding[6]{};
+    void resetPeerControl();
+    void servicePeerControl(AirportItlwm *, const MtkAwdl::AnnouncementCompletions &);
     uint32_t llwSetupPublished = 0;
     uint64_t llwSetupPollUS = 0;
     uint8_t llwBaPublished = 0;

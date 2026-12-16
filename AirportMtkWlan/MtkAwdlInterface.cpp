@@ -159,7 +159,7 @@ IOReturn MtkAWDLInterface::getPEER_CACHE_MAXIMUM_SIZE(apple80211_peer_cache_maxi
         return kIOReturnBadArgument;
     memset(data, 0, sizeof(*data));
     data->version = APPLE80211_VERSION;
-    data->max_peers = 32;
+    data->max_peers = MtkAwdl::PeerCache::capacity;
     return record(__func__, kIOReturnSuccess);
 }
 
@@ -235,6 +235,18 @@ IOReturn MtkAWDLInterface::setLLW_PARAMS(apple80211_llw_params *data)
     if (!llwParamsABI) return record(__func__, kIOReturnSuccess);
     return configure(__func__, [&] {
         llwSetup.set(data);
+        // Retire only the old binding's flow matches. IO80211 may keep
+        // the peer cached while another service still uses it.
+        if (peerControlEnabled && workLoop && workLoop->inGate()) {
+            const bool enabled = llwSetup.enabled && MtkAwdl::electionAddress(llwSetup.paramPeer);
+            if (!enabled || memcmp(llwBinding, llwSetup.paramPeer, 6)) {
+                if (MtkAwdl::electionAddress(llwBinding)) {
+                    llwFlows.forgetPeer(llwBinding);
+                }
+                if (enabled) memcpy(llwBinding, llwSetup.paramPeer, 6);
+                else memset(llwBinding, 0, sizeof(llwBinding));
+            }
+        }
         return kIOReturnSuccess;
     });
 }
@@ -251,7 +263,16 @@ IOReturn MtkAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
 
 IOReturn MtkAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *data)
 {
-    return configure(__func__, [&] { return configuration.peerCache.set(data); });
+    return configure(__func__, [&] {
+        if (!peerControlEnabled) return configuration.peerCache.set(data);
+        if (!workLoop || !workLoop->inGate()) return kIOReturnNotReady;
+        if (!data || data->version > APPLE80211_VERSION) return kIOReturnBadArgument;
+        if (!MtkAwdl::PeerCache::supported(data->operation))
+            return configuration.peerCache.set(data);
+        if (!MtkAwdl::electionAddress(data->peer)) return kIOReturnBadArgument;
+        return peerCache.enqueue(data->operation, data->peer) ?
+            kIOReturnSuccess : kIOReturnNoResources;
+    });
 }
 
 IOReturn MtkAWDLInterface::getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES(apple80211_awdl_cap *data)
@@ -385,6 +406,7 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
             if (!data->enabled) {
                 llwSetup.reset();
                 ++syncDisableGeneration;
+                if (peerControlEnabled && workLoop && workLoop->inGate()) resetPeerControl();
                 masterIndicationLength = 0;
                 masterIndicationHasAirDropPtr = false;
                 masterIndicationHasAirDrop = false;
@@ -478,6 +500,26 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_fram
                 setProperty("MtkAwdlTemplateTlv17", tlv17);
         }
         return result;
+    });
+}
+
+IOReturn MtkAWDLInterface::setAWDL_OOB_REQUEST(apple80211_awdl_oob_request *request)
+{
+    if (!peerControlEnabled || !request || !MtkAwdl::electionAddress(request->peer))
+        return record(__func__);
+    if (!workLoop || !workLoop->inGate()) return record(__func__, kIOReturnNotReady);
+    return configure(__func__, [&] {
+        // Copy the peer manager's template under the gate. IO80211 may
+        // reuse the request buffer as soon as this callback returns.
+        const auto *state = peerManagerState(this);
+        if (!state) return kIOReturnNotReady;
+        uint32_t length = 0;
+        memcpy(&length, state + 0x2808, sizeof(length));
+        const auto result = unicastMI.capture(request->peer, request->payload, request->data_len,
+                                              state + 0x2358, length, clockUS());
+        if (result == MtkAwdl::UnicastMI::Result::Busy) return kIOReturnBusy;
+        return result == MtkAwdl::UnicastMI::Result::Accepted ?
+            kIOReturnSuccess : kIOReturnBadArgument;
     });
 }
 
@@ -1778,11 +1820,88 @@ void MtkAWDLInterface::publishLLWSetup(const MtkAwdl::AnnouncementCompletions &c
     setProperty("MtkLLWBa7",text);
 }
 
+void MtkAWDLInterface::resetPeerControl()
+{
+    peerCache.reset();
+    unicastMI.reset();
+    memset(llwBinding, 0, sizeof(llwBinding));
+}
+
+// The workloop serializes completions. Report them outside the configuration
+// lock because IO80211 can issue another request synchronously.
+void MtkAWDLInterface::servicePeerControl(AirportItlwm *controller,
+                                          const MtkAwdl::AnnouncementCompletions &counts)
+{
+    auto &tx = unicastMI;
+    if (windowStopping || (!peerCache.depth && !tx.pending && !tx.dirty && !peerCache.dirty))
+        return;
+    const auto now = clockUS();
+    uint8_t status[7], event[0x1d0];
+    if (tx.pending && tx.completion(now, counts, status)) {
+        IO80211SkywalkInterface::reportDataPathEvents(0x45, status, sizeof(status), false);
+    } else if (tx.pending && ipv6Enabled && hardwareMacActive && !visiting &&
+               activeChannel >= 36 && activeChannel == infraChannel &&
+               appliedHardwareMac == __atomic_load_n(&requestedMac, __ATOMIC_RELAXED) &&
+               (currentSessionPlan.policy.mode != MtkAwdl::SessionMode::OffChannelSession ||
+                currentSessionPlan.allowHomeData)) {
+        auto *frame = tx.ready([&](const uint8_t *mac) {
+            return !currentSessionPlan.hasOwner || currentSessionPlan.matchesOwner(mac);
+        });
+        if (frame) {
+            const auto n = frame->build(reinterpret_cast<const uint8_t *>(&appliedHardwareMac),
+                                        now, announcementFrame, sizeof(announcementFrame));
+            const auto result = n ? controller->transmitAwdlAnnouncement(announcementFrame, n,
+                MtkAwdl::TxKind::UnicastMI, activeChannel) : kIOReturnBadArgument;
+            if (result == kIOReturnSuccess) tx.sent(*frame, counts.umiIssued + 1);
+            else if (result != kIOReturnBusy && result != kIOReturnNotReady) {
+                tx.lastError = uint32_t(result);
+                ++tx.failed;
+                tx.finish(*frame, false, status);
+                IO80211SkywalkInterface::reportDataPathEvents(0x45, status, sizeof(status), false);
+            }
+        }
+    }
+
+    // getEnsembleUMIStatus can enter WAIT (1) before the unicast MI request
+    // reaches the driver. This state belongs to the manager, so use it to
+    // defer deletion only for the peer bound to LLW.
+    if (peerCache.depth && peerCache.pop(event, [&](const uint8_t *mac) {
+        if (tx.references(mac)) return true;
+        if (memcmp(mac, llwBinding, 6)) return false;
+        const auto *state = peerManagerState(this);
+        uint32_t transaction = 0;
+        if (state) memcpy(&transaction, state + 0x102ac, sizeof(transaction));
+        return transaction == 1;
+    })) {
+        IO80211SkywalkInterface::reportDataPathEvents(0x33, event, sizeof(event), false);
+    }
+
+    char text[256];
+    if (peerCache.dirty) {
+        peerCache.dirty = false;
+        snprintf(text, sizeof(text),
+            "live=%u pending=%u add=%u del=%u refused=%u cancelled=%u",
+            peerCache.live, peerCache.depth, peerCache.adds, peerCache.removes,
+            peerCache.refused, peerCache.cancelled);
+        setProperty("MtkAwdlPeerCache", text);
+    }
+    if (tx.dirty) {
+        tx.dirty = false;
+        snprintf(text, sizeof(text),
+            "pending=%u submitted=%u ok=%u noAck=%u timeout=%u cancelled=%u "
+            "invalid=%u refused=%u failed=%u lastError=0x%x",
+            tx.pending, tx.submitted, tx.ok, tx.noAck, tx.expired, tx.cancelled,
+            tx.invalid, tx.refused, tx.failed, tx.lastError);
+        setProperty("MtkAwdlUnicastMI", text);
+    }
+}
+
 void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
 {
     MtkAwdl::AnnouncementCompletions counts;
     if (!controller->readAwdlAnnouncementCompletions(counts))
         return;
+    if (peerControlEnabled) servicePeerControl(controller, counts);
     if (llwLock) publishLLWSetup(counts);
     if (llw) {
         const uint32_t events = llw->tx + llw->dropped + llw->rx + llwRadio + llwSkipped +
@@ -3467,6 +3586,8 @@ void MtkAWDLInterface::releaseNetwork()
     if (workLoop) {
         workLoop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<MtkAWDLInterface *>(owner);
+            self->peerControlEnabled = false;
+            self->resetPeerControl();
             self->flushRxBatch();
             if (auto *controller = OSDynamicCast(AirportItlwm, self->getProvider()))
                 controller->setAwdlMacAddress(nullptr, false);
@@ -3741,6 +3862,14 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     } else {
         OSSafeReleaseNULL(announcementTimer);
         setProperty("MtkAwdlTxTimer", false);
+    }
+    // The announcement timer delivers asynchronous peer and MI completions.
+    if (llwLock) {
+        auto *airport = OSDynamicCast(AirportItlwm, controller);
+        int disable = 0;
+        peerControlEnabled = llwParamsABI && llwCall && announcementTimer && airport &&
+            airport->isMT7922() && !PE_parse_boot_argn("-mtknoumi", &disable, sizeof(disable));
+        setProperty("MtkAwdlPeerControlEnabled", peerControlEnabled);
     }
     dataPump = IOTimerEventSource::timerEventSource(this, dataPumpFired);
     if (dataPump && workLoop->addEventSource(dataPump) != kIOReturnSuccess)
