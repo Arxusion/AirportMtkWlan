@@ -452,6 +452,66 @@ struct TxBa {
     }
 };
 
+// One state per installed peer. TID 7 never borrows the TID 0 SSN,
+// in-flight count or retry budget. No agreement survives WCID replacement.
+struct LlwBa {
+    TxBa tx;
+    uint64_t lastUS, confirmedUS, serviceUS;
+    uint8_t channel;
+    uint16_t submittedSN;
+    uint8_t run;
+    bool awaiting;
+
+    void submitted(uint16_t sn, uint64_t now, bool probe) {
+        if (awaiting) run = 0; // the preceding sample never had a clean TXS
+        awaiting = probe;
+        confirmedUS = 0;
+        if (!lastUS || now-lastUS >= 3000000 || sn != ((submittedSN+1)&4095)) run = 0;
+        if (!probe) run = 0;
+        submittedSN = sn;
+        lastUS = now;
+    }
+
+    void confirmed(uint16_t sn, uint64_t now) {
+        if (!awaiting || sn!=submittedSN || now-lastUS>=500000) return;
+        awaiting = false;
+        confirmedUS = now;
+        if (run<4) ++run;
+    }
+
+    bool ready(uint64_t now) const {
+        return run>=4 && confirmedUS && now-confirmedUS<400000 && !tx.inFlight &&
+            !tx.sendDelba && tx.canRequest(now);
+    }
+
+    void begin(uint8_t token, uint64_t now) {
+        tx.nextSequence = (submittedSN+1)&4095;
+        tx.request(token,now);
+        tx.nextRequestUS = now+2000000;
+        confirmedUS = 0;
+    }
+
+    void fail(bool notify, bool retry) {
+        tx.stop(PeerBaState::Failed,notify);
+        tx.retryAllowed = retry;
+        confirmedUS = 0;
+    }
+
+    bool response(const MtkAwdl::BaResponse &r, uint64_t now) {
+        if (!tx.requested() || tx.accepted() || tx.expired(now) || r.token!=tx.token ||
+            (r.parameters & MtkAwdl::baTidMask)!=(7u<<2)) return false;
+        if (r.status || !(r.parameters & MtkAwdl::baImmediate) || !r.window()) {
+            fail(!r.status,false);
+            return true;
+        }
+        tx.window = r.window()>MtkAwdl::baWindow ? MtkAwdl::baWindow : r.window();
+        tx.deadlineUS = now+TxBa::commitUS;
+        return true;
+    }
+
+    bool cleanup() const { return tx.firmwareMayExist && !tx.active() && !tx.requested(); }
+};
+
 constexpr uint8_t rxBaTids = 8;
 
 struct RxBa {
@@ -652,6 +712,7 @@ struct Slot {
     bool active;
     uint32_t inFlight;
     TxBa ba;
+    LlwBa llw;
     RxBa rxBa[rxBaTids];
     uint64_t lastDataAckUS, lastDataRxUS;
     // The same WCID may carry data on both the associated and visit channels.
@@ -724,12 +785,17 @@ struct Slot {
     Failure remove(Firmware &firmware) {
         active = false;
         ba.stop(PeerBaState::Idle);
+        llw.tx.stop(PeerBaState::Idle);
         stopRxBa();
         for (uint8_t tid = 0; tid < rxBaTids; ++tid)
             firmware.finishRxBa(tid, channel);
         if (staMayExist) {
             const auto drainError = firmware.drain(inFlight);
             if (drainError) return {FailStep::StaRemove, drainError};
+            if (llw.tx.firmwareMayExist) {
+                const auto error = firmware.clearBa(llw.tx);
+                if (error) return {FailStep::BaRemove,error};
+            }
             if (ba.firmwareMayExist) {
                 const auto error = firmware.clearBa(ba);
                 if (error) return {FailStep::BaRemove, error};
@@ -760,6 +826,7 @@ struct Slot {
             return cleanup;
 
         ba = {};
+        llw = {};
         for (auto &session : rxBa)
             session = {};
         lastDataAckUS = lastDataRxUS = 0;

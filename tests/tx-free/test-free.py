@@ -16,7 +16,7 @@ struct mbuf {unsigned char* raw;size_t len,off;};
 #define __IO80211_TARGET 260000
 #define __MAC_26_0 260000
 #include <HAL/MtkAwdlAnnouncement.hpp>
-enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest };
+enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI };
 struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away; uint32_t mt_awdl_visit;};
 #include "MtkMwxOffchannel.hpp"
 using MwxOffchannel::Phase;
@@ -178,6 +178,32 @@ int main(int argc,char**argv){
  assert(awdlWakes==2);
  assert(counts.lastStatus==lastStatus && counts.dataFailed==2 && counts.failed==1);
  assert(rate_acks==1 && rate_fails==1);
+ auto llwActions=packet(16);
+ auto llwEvents=mtod(llwActions,uint32_t*);
+ llwEvents[0]=2u<<16;
+ llwEvents[2]=7u<<16;
+ llwEvents[3]=(8u<<16)|(2u<<13);
+ sc.sc_txwi.mt_data[7]={1,MwxAwdlTx::LlwAction};
+ sc.sc_txwi.mt_data[8]={1,MwxAwdlTx::LlwAction};
+ mwx_mac_tx_free(&sc,llwActions);
+ assert(counts.llwBa.actionOK==1 && counts.llwBa.actionFail==1);
+ assert(counts.peerBaReqAcked==1 && counts.peerBaReqFailed==1);
+ assert(counts.peerBaRxRespAcked==1 && counts.peerBaRxRespFailed==1);
+ // A late UMI completion cannot confirm the new request or affect data feedback.
+ sc.sc_awdl_completions.umiIssued=2;
+ auto umi = [&](unsigned serial, unsigned status) {
+  auto done=packet(12); auto words=mtod(done,uint32_t*);
+  words[0]=1u<<16; words[2]=(7u<<16)|(status<<13);
+  sc.sc_txwi.mt_data[7]={1,MwxAwdlTx::UnicastMI,serial};
+  mwx_mac_tx_free(&sc,done);
+ };
+ umi(1,0); assert(!counts.umiDone);
+ umi(2,2); assert(counts.umiDone==2 && counts.umiStatus==2);
+ sc.sc_awdl_completions.umiIssued=3;
+ umi(3,0); assert(counts.umiDone==3 && !counts.umiStatus);
+ umi(2,1); assert(counts.umiDone==3 && !counts.umiStatus);
+ assert(counts.llwBa.actionOK==1 && counts.llwBa.actionFail==1);
+ assert(rate_acks==1 && rate_fails==1 && counts.lastStatus==lastStatus);
  auto switched=packet(8+2*4);
  auto events=mtod(switched,uint32_t*);
  events[0]=2u<<16;
@@ -265,6 +291,27 @@ int main(int argc,char**argv){
  assert(slot.homeAck.timeUS == nowUS && slot.awayAck.timeUS == 2000);
  ack(sc,peer,10,149,0,2,true);
  assert(v.lastAwayData == 2000 && slot.homeAck.timeUS == nowUS && slot.awayAck.timeUS == nowUS);
+ // The same TX_FREE outcomes for LLW probes must leave bulk feedback unchanged.
+ {
+ const auto beforeOk = rate_acks, beforeFail = rate_fails;
+ const auto &llwCounts = sc.sc_awdl_completions;
+ const auto sentBefore = llwCounts.llwSent, failedBefore = llwCounts.llwFailed;
+ auto events = packet(16);
+ auto w = mtod(events,uint32_t*);
+ w[0]=2u<<16; w[2]=7u<<16; w[3]=(8u<<16)|(1u<<13);
+ auto unicast=packet(138), failed=packet(1400);
+ const uint8_t llwSnap[] = {0xaa,0xaa,3,0,0,0,0x86,0xdd};
+ mtod(unicast,uint8_t*)[0] = 8;
+ mtod(failed,uint8_t*)[0] = 0x88;
+ mtod(failed,uint8_t*)[24] = 7;
+ memcpy(mtod(unicast,uint8_t*)+24,llwSnap,8);
+ memcpy(mtod(failed,uint8_t*)+26,llwSnap,8);
+ sc.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,10,0,true,false,unicast};
+ sc.sc_txwi.mt_data[8]={1,MwxAwdlTx::Data,10,0,true,false,failed};
+ mwx_mac_tx_free(&sc,events);
+ assert(rate_acks == beforeOk && rate_fails == beforeFail);
+ assert(llwCounts.llwSent == sentBefore+1 && llwCounts.llwFailed == failedBefore+1);
+ }
  puts("PASS: AWDL completion attribution & rate feedback, short headers,64 valid mixed PAIR/MSDU events,63 truncated PAIR lists; extracted firmware TX-free parser ASan/UBSan.");
 }
 '''

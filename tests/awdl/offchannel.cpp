@@ -46,6 +46,7 @@ struct mwx_softc {
     int sc_stopping = 0;
     uint64_t sc_awdl_peer_retry_us = 0, sc_offchan_late_until[16]{};
     bool sc_awdl_want_dev = true;
+    struct { struct { struct { unsigned inFlight; } tx; } llw; } sc_awdl_peer{};
     uint32_t sc_offchan_filter_bits = 0;
     uint16_t sc_offchan_late_mask = 0;
     struct { int mcu_done; } sc_mcu_wait[16]{};
@@ -175,7 +176,7 @@ static void visitAccounting() {
         v.phase = phase;
         v.away = 149;
         for (auto tag : {MwxAwdlTx::Sync, MwxAwdlTx::Service, MwxAwdlTx::VerifiedService,
-                         MwxAwdlTx::BaAction, MwxAwdlTx::BaRequest, MwxAwdlTx::Data,
+                         MwxAwdlTx::BaAction, MwxAwdlTx::BaRequest, MwxAwdlTx::LlwAction, MwxAwdlTx::Data,
                          MwxAwdlTx::GroupData, MwxAwdlTx::None}) {
             assign(&sc, &old, tag);
             assert(old.mt_awdl_visit == (old.mt_awdl_away ? v.managementVisit : 0));
@@ -186,6 +187,11 @@ static void visitAccounting() {
             assert(!old.mt_awdl_visit && !v.awayMgmtInFlight && !sc.sc_awdl_completions.dataInFlight);
         }
     }
+    assign(&sc,&old,MwxAwdlTx::Data);
+    old.mt_llw7=true;
+    sc.sc_awdl_peer.llw.tx.inFlight=1;
+    release(&sc,&old);
+    assert(!old.mt_llw7 && !sc.sc_awdl_peer.llw.tx.inFlight);
     assign(&sc, &old, MwxAwdlTx::BaAction);
     v.clearManagement();
     Txwi current{};
@@ -837,7 +843,7 @@ int main() {
         const auto inAwake = ItlAWDL::evaluateHomeDataPause(
             sched, false, true, false, slot0, 6000, 1000);
         assert(!inAwake.pause && inAwake.sparse);
-        // Non-sparse peer (e.g. iPhone 17 44/80x5): never triggers sparse gate.
+        // A peer with frequent home-channel slots bypasses the sparse gate.
         sync.channels[1] = sync.channels[3] = sync.channels[4] = sync.channels[5] = 44;
         sched.note(sync, t3 + 16 * eaw, 44, ItlAWDL::kPeerCrossChannelStaleUS);
         assert(!sched.sparseHomeSchedule());
