@@ -73,6 +73,7 @@ harness = r"""
 #include "if_mwxreg.h"
 #include "MtkMwxAwdlPeer.hpp"
 #include "MtkMwxOffchannel.hpp"
+#include <HAL/MtkAwdlAnnouncement.hpp>
 using MwxOffchannel::Phase;
 
 static int g_knob_rate = 1;
@@ -98,11 +99,16 @@ static int PE_parse_boot_argn(const char *arg, void *ptr, int len)
     return 0;
 }
 
+constexpr int MWX_HW_MT7922=22;
+static uint64_t mwx_now_us() {return 1000000;}
+static uint32_t lastTxd5;
 struct mwx_awdl_completions_stub {
+    MtkAwdl::LLWNegotiation llwNegotiation;
     uint8_t txRateIdx = 0;
 };
 
 struct mwx_softc {
+    int sc_hwtype=MWX_HW_MT7922;
     mwx_awdl_completions_stub sc_awdl_completions{};
     MwxOffchannel::State sc_offchan{};
     MwxAwdlPeer::Slot sc_awdl_peer{};
@@ -129,13 +135,24 @@ tx = mwx_src.split("int\nmwx_tx(", 1)[1]
 dedicated = tx[tx.index("const bool onHome"):tx.index("const bool qosTidZero")]
 rate = tx[tx.index("const MwxAwdlPeer::ChannelWidth width"):tx.index("const uint32_t mode")]
 descriptor = """
-static uint32_t dataTxd6(mwx_softc *sc) {
+static unsigned mbuf_len(unsigned n) { return n; }
+static uint32_t dataTxd6(mwx_softc *sc, unsigned m = 24, unsigned fc = 8, unsigned tid = 0) {
     struct { uint8_t mt_awdl_away; } record{sc->sc_offchan.away}, *mt = &record;
     auto &peer = sc->sc_awdl_peer;
     constexpr bool unicast = true, baAction = false;
-    uint8_t header[24]{};
+    struct {uint32_t txwi[8];} desc{}, *txp=&desc;
+    uint8_t header[512]{};
+    if (m==140) {
+        auto ip=header+34;
+        ip[0]=0x60; ip[5]=ip[45]=66; ip[6]=17;
+        ip[8]=ip[24]=0xfd; ip[40]=1; ip[42]=2;
+    }
+    header[0] = fc;
+    header[24] = tid;
+    const uint8_t snap[] = {0xaa,0xaa,3,0,0,0,0x86,0xdd};
+    memcpy(header + (fc == 8 ? 24 : 26), snap, 8);
     memcpy(header + 4, peer.mac, 6);
-""" + dedicated + rate + "return MwxAwdlPeer::fixedDataRate(rateVal, width); }"
+""" + dedicated + rate + "lastTxd5=txp->txwi[5]; return MwxAwdlPeer::fixedDataRate(rateVal, width); }"
 
 tests = r"""
 static inline uint32_t expected_ofdm(uint16_t rix)
@@ -174,6 +191,13 @@ int main()
     visit.sc_awdl_width = {CMD_CBW_80MHZ, 155};
     visit.sc_awdl_peer.width = {CMD_CBW_80MHZ, 155};
     assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_he_2ss_mcs11, {CMD_CBW_80MHZ, 155}));
+    const auto basic = MwxAwdlPeer::fixedDataRate(expected_ofdm(11), narrow);
+    assert(dataTxd6(&visit, 138) == basic && dataTxd6(&visit, 140, 0x88) == dataTxd6(&visit));
+    assert(!lastTxd5 && !visit.sc_awdl_completions.llwNegotiation.requests);
+    assert(dataTxd6(&visit, 140, 0x88, 7) == basic);
+    assert(lastTxd5==(MT_TXD5_TX_STATUS_HOST | MtkAwdl::llwTxStatusPid));
+    assert(dataTxd6(&visit, 140, 0x88, 7)==basic && !lastTxd5);
+    assert(dataTxd6(&visit, 256) == basic && dataTxd6(&visit, 257) == dataTxd6(&visit));
     visit.sc_awdl_width = {};
     visit.sc_offchan.enabled = false;
     visit.sc_offchan.phase = Phase::Away;

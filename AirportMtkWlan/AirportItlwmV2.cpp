@@ -1235,6 +1235,8 @@ void AirportItlwm::stop(IOService *provider)
         fAwdlIf = nullptr;
         IOLockUnlock(awdlRegistrationLock);
         if (interface) {
+            // Drain the off-gate companion worker before virtual detach takes the gate.
+            static_cast<MtkAWDLInterface *>(interface)->stopLLW();
             detachVirtualInterface(interface, true);
             interface->release();
         }

@@ -451,7 +451,7 @@ struct mwx_tx_radiotap_header {
 
 #endif
 
-enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest };
+enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest, LlwAction, UnicastMI };
 
 struct mwx_txwi {
 	struct mt76_txwi		*mt_desc;
@@ -466,7 +466,7 @@ struct mwx_txwi {
 	uint32_t			mt_awdl_epoch;
 	uint32_t			mt_awdl_visit;
 	bool				mt_awdl_peer;
-	bool				mt_awdl_aggregate;
+	bool				mt_awdl_aggregate, mt_llw7;
 	uint8_t				mt_awdl_away;
 	uint64_t			mt_awdl_queue_time;
 #endif
@@ -1481,8 +1481,8 @@ mwx_init_hw(struct ifnet *ifp)
 		int awdlBw = 80;
 		PE_parse_boot_argn("amtk_awdl_bw", &awdlBw, sizeof(awdlBw));
 		sc->sc_awdl_max_bw = MwxAwdlPeer::sanitizeMaxBw(awdlBw);
-		// Default off: Apple N1 (iPhone 17 QUIC) drops small control frames and stalls
-		// bulk TX when MT_TXD7_HW_AMSDU is enabled; opt in via amtk_awdl_amsdu=1.
+		// Keep hardware A-MSDU opt-in. Some peers drop small control frames
+		// in aggregates, which can stall bulk transfers.
 		int awdlAmsdu = 0;
 		PE_parse_boot_argn("amtk_awdl_amsdu", &awdlAmsdu, sizeof(awdlAmsdu));
 		sc->sc_awdl_tx_amsdu = awdlAmsdu != 0;
@@ -2960,6 +2960,8 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 		++sc->sc_offchan.awayMgmtInFlight;
 	if (awdlAnnouncement == MwxAwdlTx::VerifiedService || awdlAnnouncement == MwxAwdlTx::Data)
 		mt->mt_awdl_epoch = sc->sc_awdl_channel_epoch;
+	else if (awdlAnnouncement == MwxAwdlTx::UnicastMI)
+		mt->mt_awdl_epoch = ++sc->sc_awdl_completions.umiIssued;
 	if (awdlAnnouncement != MwxAwdlTx::None) {
 		const auto *header = mtod(m, const uint8_t *);
 		const uint32_t sequence = (header[22] | (uint32_t(header[23]) << 8)) >> 4;
@@ -2968,7 +2970,9 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 		txd3 &= ~(MT_TXD3_REM_TX_COUNT_MASK | MT_TXD3_SEQ | MT_TXD3_PROTECT_FRAME);
 		txp->txwi[7] &= ~htole32(MT_TXD7_HW_AMSDU);
 		const bool unicast = (awdlAnnouncement == MwxAwdlTx::Data) && !(header[4] & 1);
-		const bool baAction = awdlAnnouncement == MwxAwdlTx::BaAction ||
+		// Unicast MI uses the acknowledged, basic-rate management descriptor.
+		const bool baAction = awdlAnnouncement == MwxAwdlTx::UnicastMI ||
+		    awdlAnnouncement == MwxAwdlTx::LlwAction || awdlAnnouncement == MwxAwdlTx::BaAction ||
 		    awdlAnnouncement == MwxAwdlTx::BaRequest;
 		auto &peer = sc->sc_awdl_peer;
 		const bool onHome = sc->sc_offchan.phase == Phase::Home;
@@ -2978,6 +2982,14 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 		        sc->sc_awdl_tx_channel, sc->sc_awdl_width.code);
 		const bool qosTidZero = unicast && header[0] == 0x88 && mbuf_pkthdr_len(m) >= 26 &&
 		    header[24] == 0 && header[25] == 0;
+		const bool llw7 = dedicated && unicast && header[0]==0x88 && mbuf_len(m)>=26 &&
+		    header[24]==7 && !header[25] && MtkAwdl::isLLWData(header,mbuf_len(m));
+		const bool ba7 = llw7 && peer.llw.tx.active() && peer.llw.tx.firmwareMayExist &&
+		    onHome && peerChan==peer.llw.channel;
+		if (llw7) {
+			mt->mt_llw7 = true;
+			++peer.llw.tx.inFlight;
+		}
 		if (unicast) {
 			txd3 &= ~MT_TXD3_NO_ACK;
 			const MwxAwdlPeer::ChannelWidth width = dedicated ? peer.width : MwxAwdlPeer::ChannelWidth{};
@@ -2988,21 +3000,33 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 			const bool onActivePeerChan = dedicated &&
 			    (onHome || (peer.channel == channel && sc->sc_offchan.normalSwitch && channel >= 36));
 			const uint8_t heMcs = onActivePeerChan ? sc->sc_awdl_he.fixedMcs : 0;
-			const uint32_t rateVal = mwx_awdl_rate_val(sc, channel >= 36,
+			// Exclude sparse LLW probes from rate selection for bulk AWDL traffic.
+			const bool llwControl = MtkAwdl::isLLWControl(header, mbuf_len(m));
+			if (dedicated && llwControl && sc->sc_hwtype == MWX_HW_MT7922 &&
+			    sc->sc_awdl_completions.llwNegotiation.request(header,mbuf_len(m),mwx_now_us())) {
+				txp->txwi[5] &= ~htole32(MT_TXD5_PID);
+				txp->txwi[5] |= htole32(MT_TXD5_TX_STATUS_HOST | MtkAwdl::llwTxStatusPid);
+			}
+			constexpr uint32_t basicRate = (MT_PHY_TYPE_OFDM << MT_TX_RATE_MODE_SHIFT) | 11;
+			const uint32_t rateVal = llwControl ? basicRate : mwx_awdl_rate_val(sc, channel >= 36,
 			    width.code == CMD_CBW_80MHZ && sc->sc_capa.num_streams >= 2, heMcs);
 			const uint32_t mode = (rateVal & MT_TX_RATE_MODE_MASK) >> MT_TX_RATE_MODE_SHIFT;
 			// Off-channel CH_SWITCH_SCAN_BYPASS_DPD keeps BSS_0 width in firmware RA,
 			// so drive non-normal off-channel and cross-channel 20 MHz A-MPDUs with fixed BW + rate.
 			const bool useFixedBa = sc->sc_awdl_fixed_ba || !onActivePeerChan;
 			txd3 = MwxAwdlPeer::dataBaFlags(txd3, dedicated, peer.ba, qosTidZero, mode, useFixedBa);
-			if (MwxAwdlPeer::fixedBaRate(txd3, useFixedBa)) {
+			if (ba7) {
+				txd3 &= ~MT_TXD3_BA_DISABLE;
+				++sc->sc_awdl_completions.llwBa.aggregated;
+			}
+			if (!ba7 && MwxAwdlPeer::fixedBaRate(txd3, useFixedBa)) {
 				txp->txwi[2] |= htole32(MT_TXD2_FIX_RATE);
 				txp->txwi[6] = htole32(MwxAwdlPeer::fixedDataRate(rateVal, width));
 			} else {
 				txp->txwi[2] &= ~htole32(MT_TXD2_FIX_RATE);
 				txp->txwi[6] = 0;
 			}
-			if (!(txd3 & MT_TXD3_BA_DISABLE)) {
+			if (!ba7 && !(txd3 & MT_TXD3_BA_DISABLE)) {
 				mt->mt_awdl_aggregate = true;
 				++peer.ba.inFlight;
 				++sc->sc_awdl_completions.peerTxSampleRequests;
@@ -3030,7 +3054,7 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 		// Once BA seeds WTBL, its TID sequence remains authoritative even
 		// when a rate fallback temporarily disables aggregation.
 		txd3 = MwxAwdlPeer::txSequenceFlags(txd3, sequence,
-		    baAction || (dedicated && qosTidZero && peer.ba.hardwareSequence));
+		    baAction || ba7 || (dedicated && qosTidZero && peer.ba.hardwareSequence));
 		txd3 |= (unicast || baAction ? 7u : 1u) << MT_TXD3_REM_TX_COUNT_SHIFT;
 		uint16_t wcid = sc->sc_vif.vif_mn.wcid;
 		if (dedicated) {
@@ -4890,6 +4914,11 @@ mwx_txwi_put(struct mwx_softc *sc, struct mwx_txwi *mt)
 		--sc->sc_offchan.awayMgmtInFlight;
 	}
 	mt->mt_awdl_visit = 0;
+	if (mt->mt_llw7) {
+		mt->mt_llw7 = false;
+		auto &pending = sc->sc_awdl_peer.llw.tx.inFlight;
+		if (pending) --pending;
+	}
 	if (mt->mt_awdl_aggregate) {
 		mt->mt_awdl_aggregate = false;
 		auto &inFlight = sc->sc_awdl_peer.ba.inFlight;
@@ -5885,6 +5914,16 @@ mwx_dma_rx_process(struct mwx_softc *sc, struct mbuf_list *ml)
 				    offset += sizeof(report)) {
 					if (mbuf_copydata(m, offset, sizeof(report), report))
 						break;
+					if ((le32toh(report[3])>>24) == MtkAwdl::llwTxStatusPid) {
+						auto &n = sc->sc_awdl_completions.llwNegotiation;
+						const auto prev = n.matched;
+						const auto now = mwx_now_us();
+						n.report(le32toh(report[0]),le32toh(report[1]),le32toh(report[2]),
+						    le32toh(report[3]),MwxAwdlPeer::wcid,now);
+						if (n.matched!=prev && !(le32toh(report[0]) & (7u<<16)))
+							sc->sc_awdl_peer.llw.confirmed(n.last,now);
+						continue;
+					}
 					sc->sc_awdl_completions.peerTxStatus.record(le32toh(report[0]),
 					    le32toh(report[2]), le32toh(report[3]), MwxAwdlPeer::wcid);
 				}
@@ -6624,6 +6663,7 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 		if (sc->sc_awdl_peer.bssMayExist && !sc->sc_awdl_peer_quarantined) {
 			sc->sc_awdl_peer.active = false;
 			sc->sc_awdl_peer.ba.stop(MtkAwdl::PeerBaState::Failed);
+			sc->sc_awdl_peer.llw.tx.stop(MtkAwdl::PeerBaState::Failed);
 			sc->sc_awdl_peer_quarantined = true;
 			mwx_awdl_peer_error(sc, {MwxAwdlPeer::FailStep::FirmwareCoredump, EIO});
 		}
@@ -9799,7 +9839,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
 	}
 
-	/* 硬件逐个上交 A-MSDU 子帧，长度字段不含帧头后的可选填充。 */
+	/* Hardware delivers one A-MSDU subframe at a time. Its length excludes optional padding after the header. */
 	if ((rxd4 & MT_RXD4_NORMAL_PAYLOAD_FORMAT) != 0) {
 		struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
 		uint8_t *d = mtod(m, uint8_t *);
@@ -10274,7 +10314,17 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 			sc->sc_offchan_pm_index = 0;
 			wakeup(&sc->sc_offchan);
 		}
-		if (mt->mt_awdl == MwxAwdlTx::BaRequest) {
+		if (mt->mt_awdl == MwxAwdlTx::UnicastMI) {
+			auto &counts = sc->sc_awdl_completions;
+			if (mt->mt_awdl_epoch == counts.umiIssued) {
+				counts.umiDone = mt->mt_awdl_epoch;
+				counts.umiStatus = (txval & MT_TX_FREE_STATUS_MASK) >> 13;
+			}
+		} else if (mt->mt_awdl == MwxAwdlTx::LlwAction) {
+			auto &stats = sc->sc_awdl_completions.llwBa;
+			if (txval & MT_TX_FREE_STATUS_MASK) ++stats.actionFail;
+			else ++stats.actionOK;
+		} else if (mt->mt_awdl == MwxAwdlTx::BaRequest) {
 			auto &counts = sc->sc_awdl_completions;
 			const auto status = (txval & MT_TX_FREE_STATUS_MASK) >> 13;
 			counts.peerBaReqAcked += (status == 0);
@@ -10356,7 +10406,12 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 					const bool awayBoundaryFail = mt->mt_awdl_away && status != 0 &&
 					    (sc->sc_offchan.phase != Phase::Away || sc->sc_offchan.away != mt->mt_awdl_away ||
 					     sc->sc_offchan.cancelled || mwx_now_us() >= sc->sc_offchan.txUntil());
-					if (!awayBoundaryFail) {
+					const bool llwData = mt->mt_mbuf && MtkAwdl::isLLWData(
+					    mtod(mt->mt_mbuf, const uint8_t *), mbuf_len(mt->mt_mbuf));
+					if (llwData) {
+						if (status) ++counts.llwFailed;
+						else ++counts.llwSent;
+					} else if (!awayBoundaryFail) {
 						mwx_awdl_rate_feedback(sc, status != 0, widePeer,
 						    activePeerChan ? sc->sc_awdl_he.fixedMcs : 0,
 						    mt->mt_awdl_away && mt->mt_awdl_away < 36);
@@ -12834,8 +12889,9 @@ struct MwxAwdlPeerFirmware {
 	uint32_t programBa(MwxAwdlPeer::TxBa &ba, bool enable, uint8_t activeChannel = 0) const {
 		if (!mwx_awdl_peer_radio_ready(sc))
 			return EIO;
-		auto wtbl = MwxAwdlPeer::makeWtblBa(ba.ssn, ba.window, enable);
-		auto sta = MwxAwdlPeer::makeStaBa(ba.ssn, ba.window, enable, 0, false, ba.amsdu);
+		const uint8_t tid = &ba == &sc->sc_awdl_peer.llw.tx ? 7 : 0;
+		auto wtbl = MwxAwdlPeer::makeWtblBa(ba.ssn, ba.window, enable, tid);
+		auto sta = MwxAwdlPeer::makeStaBa(ba.ssn, ba.window, enable, tid, false, ba.amsdu);
 		const auto wtblError = mwx_awdl_send_command(sc, MCU_UNI_CMD_STA_REC_UPDATE,
 		    &wtbl, sizeof(wtbl),
 		    enable ? "tx-ba-wtbl-add" : "tx-ba-wtbl-remove");
@@ -13127,6 +13183,13 @@ mwx_awdl_send_peer_delba(struct mwx_softc *sc, uint8_t targetChannel = 0)
 			sc->sc_awdl_completions.baTrace.log(now, "RDELTX", tid, slot.channel, targetChannel);
 		}
 	}
+	if (visit.phase==Phase::Home && sc->sc_awdl_tx_channel==slot.llw.channel &&
+	    (slot.llw.tx.active() || slot.llw.tx.requested() || slot.llw.tx.sendDelba)) {
+		uint8_t delba[MtkAwdl::baDelbaLength];
+		MtkAwdl::buildDelba(delba,sc->sc_awdl_mac,slot.mac,7);
+		if (!mwx_awdl_ba_send(sc,node,delba,sizeof(delba),delbaChan))
+			++sc->sc_awdl_completions.llwBa.delTx;
+	}
 	if (slot.ba.active()) {
 		uint8_t delba[MtkAwdl::baDelbaLength];
 		MtkAwdl::buildDelba(delba, sc->sc_awdl_mac, slot.mac);
@@ -13346,6 +13409,7 @@ mwx_awdl_peer_shutdown(struct mwx_softc *sc, bool firmwareReady, bool disableDev
 		}
 		slot.active = false;
 		slot.ba.stop(MtkAwdl::PeerBaState::Idle);
+		slot.llw.tx.stop(MtkAwdl::PeerBaState::Idle);
 		slot.stopRxBa();
 		if (mwx_awdl_retry_pending(sc)) {
 			args.error = EAGAIN;
@@ -13934,6 +13998,8 @@ mwx_awdl_rx_ba_bar(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 	return true;
 }
 
+#include "MtkMwxLLWBa.inc"
+
 static void
 mwx_awdl_ba_task(void *arg)
 {
@@ -13995,6 +14061,7 @@ mwx_awdl_ba_task(void *arg)
 		for (uint8_t tid = 0; tid < MwxAwdlPeer::rxBaTids && peer.active &&
 		    !sc->sc_resetting && !sc->sc_awdl_peer_quarantined && !mwx_awdl_retry_pending(sc); ++tid)
 			mwx_awdl_rx_ba_service(sc, firmware, tid);
+		mwx_llw_ba_service(sc,firmware);
 		mwx_awdl_peer_unlock(sc);
 		return kIOReturnSuccess;
 	}, ih, sc);
@@ -14068,6 +14135,7 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 	if (memcmp(frame + 4, sc->sc_awdl_mac, ETHER_ADDR_LEN))
 		return false;
 
+	counts.llwNegotiation.observe(frame,length,mwx_now_us());
 	const bool isRequest = length >= 26 && frame[25] == MtkAwdl::baRequest;
 	counts.peerBaRxReq += isRequest;
 	auto &visit = sc->sc_offchan;
@@ -14124,7 +14192,7 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 	}
 	MtkAwdl::BaResponse response;
 	const bool hasResponse = MtkAwdl::parseBaResponse(frame, length, response);
-	if (hasResponse)
+	if (hasResponse && (response.parameters & MtkAwdl::baTidMask)!=(7u<<2))
 		counts.peerBaRxLastStatus = response.status;
 
 	if (!peerReady ||
@@ -14139,6 +14207,26 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 
 	auto &ba = peer.ba;
 	const auto now = mwx_now_us();
+	auto &llw = peer.llw;
+	if (hasResponse && (response.parameters & MtkAwdl::baTidMask)==(7u<<2)) {
+		if (onHome && llw.channel==channel && llw.response(response,now)) {
+			counts.llwBa.status=response.status;
+			if (llw.tx.accepted()) {
+				++counts.llwBa.accepted;
+				task_add(sc->sc_nswq,&sc->sc_awdl_ba_task);
+			} else ++counts.llwBa.rejected;
+		}
+		return true;
+	}
+	if (length>=MtkAwdl::baDelbaLength && frame[25]==MtkAwdl::baDelba &&
+	    (ItlAWDL::read16(frame+26)&0xf800)==0x7000) {
+		if (llw.tx.active() || llw.tx.requested()) {
+			llw.tx.onRecipientDelba(now);
+			llw.confirmedUS=0;
+			++counts.llwBa.delRx;
+		}
+		return true;
+	}
 	mwx_awdl_ba_expire(sc, now);
 	MtkAwdl::BaRequest request;
 	uint8_t rxTid = 0;
@@ -14223,7 +14311,10 @@ mwx_awdl_ba_send(struct mwx_softc *sc, struct ieee80211_node *node,
 	memcpy(mbuf_data(packet), frame, length);
 	mbuf_setlen(packet, length);
 	mbuf_pkthdr_setlen(packet, length);
-	const auto tag = frame[25] == MtkAwdl::baRequest ? MwxAwdlTx::BaRequest : MwxAwdlTx::BaAction;
+	const bool llw = (length>=MtkAwdl::baRequestLength && frame[25]==MtkAwdl::baRequest && ((frame[27]>>2)&15)==7) ||
+	    (length>=MtkAwdl::baDelbaLength && frame[25]==MtkAwdl::baDelba && (frame[27]&0xf8)==0x78);
+	const auto tag = llw ? MwxAwdlTx::LlwAction :
+	    frame[25] == MtkAwdl::baRequest ? MwxAwdlTx::BaRequest : MwxAwdlTx::BaAction;
 	return mwx_tx(sc, packet, node, true, tag);
 }
 
@@ -14428,6 +14519,7 @@ uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windo
 		sc->sc_awdl_completions.peerBw = 20;
 		sc->sc_awdl_peer.active = false;
 		sc->sc_awdl_peer.ba.stop(MtkAwdl::PeerBaState::Idle);
+		sc->sc_awdl_peer.llw.tx.stop(MtkAwdl::PeerBaState::Idle);
 		sc->sc_awdl_peer.stopRxBa();
 		MwxAwdlPeerFirmware firmware{sc};
 		for (uint8_t tid = 0; tid < MwxAwdlPeer::rxBaTids; ++tid)
@@ -14469,6 +14561,7 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 	    !sc->sc_offchan.allowHomeData)
 		return kIOReturnNotReady;
 	const bool qos = data && bytes[0] == 0x88;
+	const bool llwData = data && MtkAwdl::isLLWData(bytes, length);
 	const bool allowPeer = sc->sc_offchan.homeDataAllowed(channel, sc->sc_awdl_tx_channel) ||
 	    sc->sc_offchan.awayDataAllowed(channel);
 	if (data && allowPeer) {
@@ -14478,13 +14571,14 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 		        sc->sc_awdl_tx_channel, sc->sc_awdl_width.code);
 		const bool allowBaRequest = eligible && (sc->sc_offchan.phase == Phase::Home ||
 		    mwx_now_us() + 20000ULL <= sc->sc_offchan.visitEnd);
-		if ((qos && !dedicated) || (dedicated && mwx_awdl_ba_hold_data(sc, node, allowBaRequest, qos)))
+		if ((qos && !dedicated) || (dedicated && !llwData && mwx_awdl_ba_hold_data(sc, node, allowBaRequest, qos)))
 			return kIOReturnBusy;
 	} else if (qos) {
 		return kIOReturnBusy;
 	}
 	static constexpr MwxAwdlTx tags[] = {MwxAwdlTx::Sync, MwxAwdlTx::Service,
-	    MwxAwdlTx::VerifiedService, MwxAwdlTx::Data, MwxAwdlTx::GroupData, MwxAwdlTx::Data};
+	    MwxAwdlTx::VerifiedService, MwxAwdlTx::Data, MwxAwdlTx::GroupData, MwxAwdlTx::Data,
+	    MwxAwdlTx::UnicastMI};
 	if (unsigned(kind) >= nitems(tags))
 		return kIOReturnBadArgument;
 	mbuf_t packet = nullptr;
@@ -14497,13 +14591,26 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 	auto *frame = static_cast<uint8_t *>(mbuf_data(packet));
 	memcpy(frame, bytes, length);
 	auto &ba = sc->sc_awdl_peer.ba;
-	if (qos)
+	if (qos && !llwData)
 		ItlAWDL::write16(frame + 22, ba.nextSequence << 4);
 	mbuf_setlen(packet, length);
 	mbuf_pkthdr_setlen(packet, length);
 	if (mwx_tx(sc, packet, node, doorbell, tags[unsigned(kind)]) != 0)
 		return kIOReturnIOError;
-	if (qos && !ba.hardwareSequence)
+	if (llwData && qos && sc->sc_hwtype==MWX_HW_MT7922) {
+		auto &llw = sc->sc_awdl_peer.llw;
+		const auto &n = sc->sc_awdl_completions.llwNegotiation;
+		const auto sn = ItlAWDL::read16(bytes+22)>>4;
+		const auto now = mwx_now_us();
+		const bool sampled = n.pending && n.expected==sn && now-n.requestedUS<500000 &&
+		    sc->sc_offchan.phase==Phase::Home && channel==sc->sc_awdl_assoc_channel;
+		if (!llw.tx.active()) {
+			if (llw.channel!=channel) llw.run=0;
+			llw.channel=channel;
+		}
+		llw.submitted(sn,now,sampled);
+	}
+	if (qos && !llwData && !ba.hardwareSequence)
 		ba.submitted();
 	return kIOReturnSuccess;
 }
@@ -14538,6 +14645,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 		const bool onPeerChan = dataAllowed &&
 		    peer.usableOnChannel(peer.mac, curChan, com->sc_offchan.enabled,
 		        com->sc_awdl_tx_channel, com->sc_awdl_width.code);
+		mwx_llw_ba_poll(com,now,onPeerChan);
 		for (uint8_t tid = 0; tid < MwxAwdlPeer::rxBaTids; ++tid) {
 			const auto &session = peer.rxBa[tid];
 			if (session.active && com->sc_awdl_reorder[tid].expire(now, [this, &peer](const MtkAwdl::ReorderEntry<mbuf_t> &e) {
@@ -14558,6 +14666,11 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 		}
 	}
 	counts = com->sc_awdl_completions;
+	counts.llwBa.state = uint8_t(peer.llw.tx.state);
+	counts.llwBa.run = peer.llw.run;
+	counts.llwBa.cleanup = peer.llw.cleanup();
+	counts.llwBa.fallback = peer.active && (peer.llw.tx.requested() || peer.llw.cleanup() ||
+	    (peer.llw.tx.active() && (com->sc_offchan.phase!=Phase::Home || curChan!=peer.llw.channel)));
 	counts.peerWcid = MwxAwdlPeer::wcid;
 	counts.peerWcidActive = dataAllowed && com->sc_awdl_dev_active &&
 	    peer.usableOnChannel(peer.mac, curChan, com->sc_offchan.enabled,

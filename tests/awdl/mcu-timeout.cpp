@@ -349,6 +349,22 @@ int main() {
         MwxAwdlPeerFirmware fw{&sc};
         auto &peer = sc.sc_awdl_peer;
         peer.ba.request(1,now); peer.ba.window = 64;
+        auto &seven = peer.llw.tx;
+        seven.nextSequence = 4095;
+        seven.request(129,now);
+        seven.window = 32;
+        seven.firmwareMayExist = true;
+        requests.clear();
+        assert(fw.programBa(seven,true,157)==0 && requests.size()==2);
+        assert(fw.clearBa(seven)==0 && requests.size()==4);
+        for (unsigned i=0;i<2;++i) {
+            const auto wt = MwxAwdlPeer::makeWtblBa(4095,32,i==0,7);
+            const auto sta = MwxAwdlPeer::makeStaBa(4095,32,i==0,7);
+            assert(requests[2*i].size()==sizeof(wt) && !memcmp(requests[2*i].data(),&wt,sizeof(wt)));
+            assert(requests[2*i+1].size()==sizeof(sta) && !memcmp(requests[2*i+1].data(),&sta,sizeof(sta)));
+        }
+        assert(peer.ba.accepted() && peer.ba.window==64 && peer.ba.token==1);
+        seven = {};
         failAt = sent+1;
         assert(fw.programBa(peer.ba,true) == ETIMEDOUT && sent == failAt && ctl.step == "tx-ba-wtbl-add");
         now += awdlPeerRetryUS; failAt = sent+2;

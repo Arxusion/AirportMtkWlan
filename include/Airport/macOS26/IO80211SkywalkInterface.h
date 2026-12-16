@@ -201,6 +201,11 @@ private: virtual void _abi_0e60() __asm__("__ZN23IO80211SkywalkInterface12syncDP
 private: uint8_t _layout[0x128 - sizeof(IOSkywalkEthernetInterface)];
 public:
     OSString *setInterfaceRole(unsigned int);
+    uint32_t getInterfaceId();
+    void setCompanionInterfaceId(unsigned int);
+    void setLowLatencyEnabled(bool);
+    void setInitMacAddress(ether_addr &);
+    void setParentInterface(class IO80211VirtualInterface *);
     void *setInterfaceId(unsigned int);
     int getInterfaceRole();
 };

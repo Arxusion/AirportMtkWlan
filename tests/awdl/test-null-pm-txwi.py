@@ -228,6 +228,16 @@ int main() {
         assert((txp.txwi[7] & MT_TXD7_HW_AMSDU) != 0);
     }
 
+    // LLW QoS must use VO without inheriting the TID 0 A-MSDU agreement.
+    {
+        mbuf m = make_frame(IEEE80211_FC0_TYPE_DATA | IEEE80211_FC0_SUBTYPE_QOS, 7, 120);
+        mt76_txwi txp{};
+        mt7921_mac_write_txwi(&sc, &m, &mn.ni, &txp);
+        assert(qidx_of(txp) == 7);
+        assert((txp.txwi[1] & MT_TXD1_TID(7)) == MT_TXD1_TID(7));
+        assert(!(txp.txwi[7] & MT_TXD7_HW_AMSDU));
+    }
+
     // 4. Regular non-QoS Data (0x08): stays on BE queue without FIX_RATE or SW_POWER_MGMT.
     {
         mbuf m = make_frame(IEEE80211_FC0_TYPE_DATA, 0, 120);
