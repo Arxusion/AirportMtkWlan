@@ -31,17 +31,17 @@ inline void buildBaHeader(uint8_t *frame, size_t length, const uint8_t *source,
 
 inline void buildBaRequest(uint8_t (&frame)[baRequestLength], const uint8_t *source,
                            const uint8_t *peer, uint8_t token, uint16_t ssn,
-                           bool amsdu = false) {
+                           bool amsdu = false, uint8_t tid = 0) {
     buildBaHeader(frame, sizeof(frame), source, peer, baRequest);
     frame[26] = token;
-    ItlAWDL::write16(frame + 27, (baWindow << 6) | baImmediate | (amsdu ? baAmsdu : 0));
+    ItlAWDL::write16(frame + 27, (baWindow << 6) | ((tid & 15u) << 2) | baImmediate | (amsdu ? baAmsdu : 0));
     ItlAWDL::write16(frame + 31, (ssn & 0xfff) << 4);
 }
 
 inline void buildDelba(uint8_t (&frame)[baDelbaLength], const uint8_t *source,
-                       const uint8_t *peer) {
+                       const uint8_t *peer, uint8_t tid = 0) {
     buildBaHeader(frame, sizeof(frame), source, peer, baDelba);
-    ItlAWDL::write16(frame + 26, delbaInitiator);
+    ItlAWDL::write16(frame + 26, delbaInitiator | ((tid & 15u) << 12));
     ItlAWDL::write16(frame + 28, 37);  // QSTA leaving the BA agreement.
 }
 
