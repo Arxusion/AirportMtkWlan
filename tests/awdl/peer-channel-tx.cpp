@@ -2,6 +2,7 @@
 #include <cassert>
 #include <vector>
 #include <HAL/MtkAwdlAnnouncement.hpp>
+#include <HAL/MtkLLWTxAudit.hpp>
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
 #include <HAL/Awdl/AWDLVisitPlan.hpp>
 
@@ -15,14 +16,17 @@ struct AirportItlwm {
     MtkAwdl::AnnouncementCompletions counts{};
     uint8_t physical = 157;
     unsigned submitUS = 0, flushes = 0;
+    int result = kIOReturnSuccess;
     bool allowAwayQos = false;
-    std::vector<uint8_t> sent;
+    std::vector<uint8_t> sent, lastFrame;
     std::vector<MtkAwdl::TxKind> kinds;
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &out) { out = counts; return true; }
-    int transmitAwdlAnnouncement(const uint8_t *frame, size_t, MtkAwdl::TxKind kind, uint8_t channel, bool) {
+    int transmitAwdlAnnouncement(const uint8_t *frame, size_t length, MtkAwdl::TxKind kind, uint8_t channel, bool) {
         if (physical == 149 && !allowAwayQos) assert(frame[0] == 0x08 && (kind == MtkAwdl::TxKind::Data || kind == MtkAwdl::TxKind::GroupData));
         if (physical == 149 && allowAwayQos) assert(frame[0] == 0x88);
         assert(channel == physical);
+        if (result != kIOReturnSuccess) return result;
+        lastFrame.assign(frame, frame + length);
         sent.push_back(channel);
         kinds.push_back(kind);
         nowUS += submitUS;
@@ -39,7 +43,7 @@ struct MtkAWDLInterface {
         ItlAWDL::PeerSyncInfo sync;
     };
     Observation observedPeers[8]{};
-    struct Packet { uint16_t length; uint8_t bytes[64], heldForChannel; uint64_t queuedUS; };
+    struct Packet { bool lowLatency; uint16_t length; uint8_t bytes[120], heldForChannel; uint64_t queuedUS; };
     enum { dataCapacity = 32, kDataResumeLateUS = 4000 };
     Packet dataFrames[dataCapacity]{};
     unsigned dataHead{}, dataQueued{}, dataDoneCount{}, dataAckQueued{}, offchanTxHeld{}, offchanTxFlushed{};
@@ -52,6 +56,11 @@ struct MtkAWDLInterface {
     uint64_t urgentUntil{}, nextNdpSyncUS = 1, requestedMac = 4;
     uint32_t offchanMdnsToggle = 0;
     uint16_t announcementSequence{};
+    uint16_t llwSequence{};
+    unsigned llwQueued{}, llwRadio{}, llwApple{}, llwTid7{}, llwSkipped{};
+    bool llwMixed = false;
+    MtkAwdl::LLWTxAudit llwAudit;
+    MtkAwdl::LLWFlows llwFlows{};
     uint8_t announcementFrame[2048]{};
     bool visiting{}, dataPumpPending{}, txQueueBackpressured{}, ipv6Enabled = true;
     ItlAWDL::PeerWindowEvidence windowEvidence{};
@@ -96,6 +105,103 @@ struct MtkAWDLInterface {
 #include "pump.inc"
 
 int main() {
+    for (bool mixed : {false,true}) {
+        AirportItlwm camera;
+        MtkAWDLInterface stream;
+        stream.llwMixed = mixed;
+        camera.counts.peerWcidActive = true;
+        camera.counts.peerChannel = 157;
+        camera.counts.peerBaRxActiveTidMask = 1;
+        memcpy(camera.counts.peerMac,dst,6);
+        for (int i=0;i<12;++i) {
+            camera.counts.peerLastDataAckUS = nowUS;
+            stream.hear(0,157,nowUS);
+            stream.bindTimingPeer(dst,nowUS);
+            stream.enqueue();
+            auto &p = stream.dataFrames[stream.dataHead];
+            p.lowLatency = true;
+            ++stream.llwQueued;
+            p.length = 120;
+            p.bytes[19] = p.bytes[59] = 66;
+            p.bytes[20] = 17;
+            p.bytes[22] = p.bytes[38] = 0xfd;
+            p.bytes[54] = 10; p.bytes[56] = 11;
+            stream.serviceData(&camera,nowUS);
+            const auto &frame = camera.lastFrame;
+            const bool apple = mixed && i >= 3 && i < 6;
+            assert(camera.sent.size() == size_t(i + 1));
+            assert(frame.size() == (apple ? 148u : 140u));
+            assert(frame[0] == 0x88 && frame[24] == 7 && !memcmp(frame.data() + 4, dst, 6));
+            assert(frame[32] == (apple ? 8 : 0x86));
+            nowUS += 1000000;
+        }
+        assert(stream.llwApple==(mixed ? 3u : 0u) && stream.llwTid7==12);
+        nowUS = 20000000;
+    }
+    {
+        AirportItlwm camera;
+        MtkAWDLInterface stream;
+        stream.hear(0, 157, nowUS);
+        stream.bindTimingPeer(dst, nowUS);
+        stream.enqueue();
+        stream.dataFrames[0].lowLatency = true;
+        ++stream.llwQueued;
+        stream.serviceData(&camera, nowUS);
+        assert(camera.kinds.size() == 1 && camera.kinds[0] == MtkAwdl::TxKind::Data);
+        assert(MtkAwdl::isLLWControl(stream.announcementFrame, 76));
+        assert(stream.announcementSequence == 1 && !stream.llwQueued);
+        camera.counts.peerWcidActive = true;
+        camera.counts.peerChannel = 157;
+        camera.counts.peerLastDataAckUS = nowUS;
+        camera.counts.peerBaRxActiveTidMask = 1;
+        memcpy(camera.counts.peerMac, dst, 6);
+        stream.llwSequence = 4095;
+        auto media = [&] {
+            stream.enqueue();
+            auto &p = stream.dataFrames[stream.dataHead];
+            p.length = 62;
+            p.lowLatency = true;
+            ++stream.llwQueued;
+            p.bytes[19] = 8; p.bytes[20] = 17;
+            p.bytes[22] = p.bytes[38] = 0xfd;
+            p.bytes[54] = 10; p.bytes[56] = 11; p.bytes[59] = 8;
+        };
+        for (int seq : {4095, 0}) {
+            media();
+            stream.serviceData(&camera, nowUS);
+            auto f = stream.announcementFrame;
+            assert(f[0] == 0x88 && f[24] == 7 && (ItlAWDL::read16(f+22) >> 4) == seq);
+            assert(MtkAwdl::isLLWControl(f, 82) && camera.kinds.back() == MtkAwdl::TxKind::Data);
+            assert(stream.announcementSequence == 1 && !stream.llwQueued);
+        }
+        media();
+        stream.dataFrames[stream.dataHead].queuedUS -= 100000;
+        stream.enqueue();
+        stream.serviceData(&camera, nowUS);
+        assert(!stream.dataQueued && !stream.llwQueued && camera.sent.size() == 4);
+        assert(stream.announcementFrame[0] == 0x88 && stream.announcementFrame[24] == 0);
+        assert(stream.announcementSequence == 2 && !MtkAwdl::isLLWData(stream.announcementFrame,86));
+        media();
+        assert(stream.llwAudit.stale==1 && stream.llwAudit.maxSkipUS==100000);
+        for (int result : {kIOReturnBusy,kIOReturnNotReady,kIOReturnBadArgument}) {
+            camera.result=result;
+            stream.serviceData(&camera,nowUS);
+        }
+        assert(stream.llwAudit.busy==1 && stream.llwAudit.notReady==1);
+        assert(stream.llwAudit.hal==1 && stream.llwSkipped==2 && !stream.llwQueued);
+        camera.result=kIOReturnSuccess;
+        media();
+        stream.currentSessionPlan.hasOwner = true;
+        stream.currentSessionPlan.ownerMac[0] = 8;
+        stream.serviceData(&camera, nowUS);
+        assert(!stream.dataQueued && !stream.llwQueued && camera.sent.size() == 4);
+        assert(stream.llwAudit.owner==1 && stream.llwSkipped==3);
+        media();
+        stream.dataFrames[stream.dataHead].queuedUS -= 100000;
+        stream.enqueue();
+        stream.serviceData(&camera,nowUS);
+        assert(stream.llwAudit.both==1 && stream.llwSkipped==4);
+    }
     AirportItlwm radio;
     radio.counts.visitTxUntil = UINT64_MAX;
     radio.counts.visitsAvailable = true;

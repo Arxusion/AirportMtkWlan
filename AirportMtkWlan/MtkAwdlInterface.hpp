@@ -6,6 +6,8 @@
 #include "MtkAwdlConfiguration.hpp"
 #include "MtkAwdlNeighbors.hpp"
 #include <HAL/MtkAwdlAnnouncement.hpp>
+#include <HAL/MtkLLWTxAudit.hpp>
+#include <HAL/MtkLLWSetup.hpp>
 #include <HAL/MtkAwdlPeerIdentity.hpp>
 #include <HAL/MtkAwdlData.hpp>
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
@@ -13,6 +15,7 @@
 
 struct ieee80211com;
 class AirportItlwm;
+class MtkLLWInterface;
 
 class MtkAWDLInterface final : public IO80211AWDLProtocol {
     OSDeclareDefaultStructors(MtkAWDLInterface)
@@ -23,6 +26,7 @@ public:
     IOReturn enableIPv6(AirportItlwm *);
     void observeData(mbuf_t, uint32_t, bool batch = false, uint64_t rxTimeUS = 0);
     void flushRxBatch();
+    void stopLLW();
     void onTxCompleted(AirportItlwm *);
     void scheduleDataPump(bool channelChanged = false);
     void radioChanged(AirportItlwm *);
@@ -60,7 +64,7 @@ public:
     MTK_AWDL_DIAGNOSTIC(getAWDL_DFSP_CONFIG, apple80211_awdl_dfsp_config)
     MTK_AWDL_DIAGNOSTIC(getAWDL_CCA, apple80211_awdl_cca)
     IOReturn getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES(apple80211_awdl_cap *) override;
-    MTK_AWDL_DIAGNOSTIC(getLLW_PARAMS, apple80211_llw_params)
+    IOReturn getLLW_PARAMS(apple80211_llw_params *) override;
     MTK_AWDL_DIAGNOSTIC(setSSID, apple80211_ssid_data)
     MTK_AWDL_DIAGNOSTIC(setCHANNEL, apple80211_channel_data)
     IOReturn setAWDL_SYNC_PARAMS(apple80211_awdl_sync_params *) override;
@@ -89,9 +93,9 @@ public:
     MTK_AWDL_DIAGNOSTIC(setAWDL_AWDL_ADVERTISERS, awdl_peer_advert_add)
     MTK_AWDL_DIAGNOSTIC(setAWDL_DFSP_CONFIG, apple80211_awdl_dfsp_config)
     MTK_AWDL_DIAGNOSTIC(setAWDL_DFSP_UCSA_CONFIG, apple80211_awdl_dfsp_ucsa_config)
-    MTK_AWDL_DIAGNOSTIC(setCOMPANION_SKYWALK_IF_CREATE, apple80211_companion_skywalk_if_create)
+    IOReturn setCOMPANION_SKYWALK_IF_CREATE(apple80211_companion_skywalk_if_create *) override;
     MTK_AWDL_DIAGNOSTIC(setAWDL_OOB_SEC_PAYLOAD_REQUEST, apple80211_awdl_af_sec_payload_request)
-    MTK_AWDL_DIAGNOSTIC(setLLW_PARAMS, apple80211_llw_params)
+    IOReturn setLLW_PARAMS(apple80211_llw_params *) override;
     MTK_AWDL_DIAGNOSTIC(setTX_RATE, apple80211_tx_rate)
     IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *) override;
     MTK_AWDL_DIAGNOSTIC(setPSF_DWELL, apple80211_awdl_psf_dwell_params)
@@ -179,10 +183,34 @@ private:
     static void dataPumpFired(OSObject *, IOTimerEventSource *);
     static uint64_t clockUS();
     enum { dataDoneCapacity = 120, dataCapacity = 1024, rxBatchCapacity = 32 };
+    friend class MtkLLWInterface;
+    MtkLLWInterface *llw = nullptr; // shared workloop only
+    MtkAwdl::LLWSetup llwSetup;
+    bool llwParamsABI = false;
+    uint32_t llwSetupPublished = 0;
+    uint64_t llwSetupPollUS = 0;
+    uint8_t llwBaPublished = 0;
+    uint16_t llwSetupActive = 0;
+    void publishLLWSetup(const MtkAwdl::AnnouncementCompletions &);
+    bool llwMixed = false;
+    MtkAwdl::LLWTxAudit llwAudit;
+    MtkAwdl::LLWFlows llwFlows;
+    uint16_t llwSequence = 0;
+    unsigned llwQueued = 0;
+    uint32_t llwRadio = 0, llwApple = 0, llwTid7 = 0, llwSkipped = 0;
+    uint32_t llwSnapRx = 0, llwAppleRx = 0, llwUnmatched = 0, llwHT = 0;
+    uint64_t llwPublishedUS = 0;
+    uint32_t llwPublishedEvents = 0;
+    thread_call_t llwCall = nullptr;
+    IOLock *llwLock = nullptr;
+    bool wantLLW = false;
+    static void llwWorker(void *, void *);
+    bool llwReady = false;
     struct DataFrame {
         uint64_t queuedUS;
         uint16_t length;
         uint8_t heldForChannel;
+        bool lowLatency;
         uint8_t bytes[MtkAwdl::ethernetMax];
     };
     DataFrame *dataFrames = nullptr;

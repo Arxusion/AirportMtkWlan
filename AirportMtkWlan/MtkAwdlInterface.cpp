@@ -3,6 +3,7 @@
 // ForbiddenItlwm (GPL-2.0), commit dc0f0bfe52b3318017e02c0b8ea7a84a40d7a61d.
 #include "AirportItlwmV2.hpp"
 #include "MtkAwdlInterface.hpp"
+#include "MtkLLWInterface.hpp"
 #include <Airport/macOS26/IO80211ManagementBuffer.h>
 #include <Airport/macOS26/IOSkywalkPacketView.h>
 #include <HAL/MtkAwdlActionFrame.hpp>
@@ -207,9 +208,45 @@ IOReturn MtkAWDLInterface::setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211
     return configure(__func__, [&] { return configuration.setExtensionParams(data); });
 }
 
+IOReturn MtkAWDLInterface::getLLW_PARAMS(apple80211_llw_params *data)
+{
+    if (!llwLock || !llwParamsABI) return record(__func__);
+    if (!data) return record(__func__, kIOReturnBadArgument);
+    return configure(__func__, [&] {
+        llwSetup.get(data);
+        return kIOReturnSuccess;
+    });
+}
+
+static const uint8_t *peerManagerState(MtkAWDLInterface *interface)
+{
+    const auto *manager = nativePeerManager(interface);
+    if (!manager || strcmp(manager->getMetaClass()->getClassName(), "IO80211AWDLPeerManager") != 0)
+        return nullptr;
+    const uint8_t *state = nullptr;
+    memcpy(&state, reinterpret_cast<const uint8_t *>(manager) + 0x20, sizeof(state));
+    return state;
+}
+
+IOReturn MtkAWDLInterface::setLLW_PARAMS(apple80211_llw_params *data)
+{
+    if (!llwLock) return record(__func__);
+    if (!data) return record(__func__, kIOReturnBadArgument);
+    if (!llwParamsABI) return record(__func__, kIOReturnSuccess);
+    return configure(__func__, [&] {
+        llwSetup.set(data);
+        return kIOReturnSuccess;
+    });
+}
+
 IOReturn MtkAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_peer_traffic_registration *data)
 {
-    return configure(__func__, [&] { return configuration.setTraffic(data); });
+    return configure(__func__, [&] {
+        const auto result = configuration.setTraffic(data);
+        if (llwLock && result == kIOReturnSuccess)
+            llwSetup.traffic(data->active != 0);
+        return result;
+    });
 }
 
 IOReturn MtkAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *data)
@@ -226,7 +263,7 @@ IOReturn MtkAWDLInterface::getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES(apple80211_
 
 IOReturn MtkAWDLInterface::setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *data)
 {
-    // 25G332 AppleBCMWLANProximityInterface only programs this hint on two Broadcom chip IDs.
+    // Accept the coexistence hint without programming a hardware policy.
     return record(__func__, data ? kIOReturnSuccess : kIOReturnBadArgument);
 }
 
@@ -346,6 +383,7 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
         const IOReturn result = configuration.setSyncEnabled(data);
         if (result == kIOReturnSuccess) {
             if (!data->enabled) {
+                llwSetup.reset();
                 ++syncDisableGeneration;
                 masterIndicationLength = 0;
                 masterIndicationHasAirDropPtr = false;
@@ -445,8 +483,7 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_fram
 
 IOReturn MtkAWDLInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request *request)
 {
-    // Registration is already restricted to the audited 25G342 Tahoe ABI.
-    // The callback runs synchronously under the controller's command gate.
+    // The controller gate protects the template while we validate and copy it.
     bool wakePlan = false;
     const IOReturn result = configure(__func__, [&] {
         setProperty("MtkAwdlMIRequests", ++masterIndicationRequests, 32);
@@ -459,16 +496,10 @@ IOReturn MtkAWDLInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request 
         if (!request)
             return reject("missing request", kIOReturnBadArgument);
 
-        const auto *manager = nativePeerManager(this);
-        if (!manager || strcmp(manager->getMetaClass()->getClassName(), "IO80211AWDLPeerManager") != 0)
-            return reject("peer manager unavailable", kIOReturnNotReady);
-
-        // Only accept the primary template owned by this interface's peer
-        // manager. Never read through the address supplied in the request.
-        // 25G342 updatePrimaryPayloadMI builds into state+0x2358 (1200 bytes),
-        // stores its length at +0x2808 and passes pointer and length at +0x30/+0x28.
-        const uint8_t *state = nullptr;
-        memcpy(&state, reinterpret_cast<const uint8_t *>(manager) + 0x20, sizeof(state));
+        // updatePrimaryPayloadMI stores the template at +0x2358 and its length
+        // at +0x2808. Match both against the request before reading the
+        // manager-owned buffer. Never dereference the supplied pointer.
+        const auto *state = peerManagerState(this);
         if (!state)
             return reject("peer manager state unavailable", kIOReturnNotReady);
         const auto *ownedTemplate = state + 0x2358;
@@ -1704,11 +1735,87 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
               static_cast<UInt32>(result));
 }
 
+void MtkAWDLInterface::publishLLWSetup(const MtkAwdl::AnnouncementCompletions &counts)
+{
+    const auto now = clockUS();
+    if (now - llwSetupPollUS < 500000 || !configurationLock || !IOLockTryLock(configurationLock))
+        return;
+    llwSetupPollUS = now;
+    const auto &ba = counts.llwNegotiation;
+    const auto &b = counts.llwBa;
+    const uint32_t events = b.sent + b.accepted + b.rejected + b.timeout + b.activated +
+        b.delRx + b.delTx + b.failed + b.actionOK + b.actionFail + b.aggregated +
+        llwSetup.revision + ba.requests + ba.reports + ba.req7 + ba.resp7 + ba.del7;
+    const auto state = b.state | (b.cleanup ? 0x80 : 0);
+    if (llwSetupPublished == events && llwSetupActive == counts.peerBaRxActiveTidMask &&
+        llwBaPublished == state) {
+        IOLockUnlock(configurationLock);
+        return;
+    }
+    llwSetupPublished = events;
+    llwBaPublished = state;
+    llwSetupActive = counts.peerBaRxActiveTidMask;
+    const auto snapshot = llwSetup;
+    IOLockUnlock(configurationLock);
+    char text[512];
+    snprintf(text, sizeof(text), "abi=%u get=%u set=%u enabled=%u reg=%u lastRegActive=%u",
+        unsigned(llwParamsABI), snapshot.gets, snapshot.sets, unsigned(snapshot.enabled),
+        snapshot.registrations, unsigned(snapshot.lastRegActive));
+    setProperty("MtkLLWSetup",text);
+    snprintf(text,sizeof(text),
+        "txsAsk=%u txs=%u err=%u match=%u lateOrMismatch=%u expected=%u last=%u req7=%u resp7=%u del7=%u rxActive=0x%x "
+        "askMs=%llu matchMs=%llu actionMs=%llu",
+        ba.requests,ba.reports,ba.errors,ba.matched,ba.late,unsigned(ba.expected),unsigned(ba.last),
+        ba.req7,ba.resp7,ba.del7,unsigned(counts.peerBaRxActiveTidMask),
+        static_cast<unsigned long long>(ba.requestedUS/1000),static_cast<unsigned long long>(ba.matchedUS/1000),
+        static_cast<unsigned long long>(ba.actionUS/1000));
+    setProperty("MtkLLWNegotiation",text);
+    snprintf(text,sizeof(text),
+        "state=%u run=%u cleanup=%u sent=%u token=%u ssn=%u accepted=%u rejected=%u status=%u timeout=%u active=%u "
+        "win=%u delRx=%u delTx=%u actionOK=%u actionFail=%u agg=%u failed=%u lastError=0x%x",
+        unsigned(b.state),unsigned(b.run),unsigned(b.cleanup),b.sent,unsigned(b.token),unsigned(b.ssn),b.accepted,b.rejected,unsigned(b.status),
+        b.timeout,b.activated,unsigned(b.window),b.delRx,b.delTx,b.actionOK,b.actionFail,b.aggregated,b.failed,b.lastError);
+    setProperty("MtkLLWBa7",text);
+}
+
 void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
 {
     MtkAwdl::AnnouncementCompletions counts;
     if (!controller->readAwdlAnnouncementCompletions(counts))
         return;
+    if (llwLock) publishLLWSetup(counts);
+    if (llw) {
+        const uint32_t events = llw->tx + llw->dropped + llw->rx + llwRadio + llwSkipped +
+            counts.llwSent + counts.llwFailed + llwUnmatched + llwAudit.busy + llwAudit.notReady +
+            llwAudit.flushed + llwAudit.detached;
+        if (events != llwPublishedEvents) {
+            const auto now = clockUS();
+            if (now - llwPublishedUS >= 500000) {
+                char stats[384];
+                snprintf(stats, sizeof(stats),
+                    "queued=%u txDrop=%u radio=%u appleTx=%u tid7=%u skipped=%u fwOK=%u fwFail=%u "
+                    "snapRx=%u appleRx=%u unmatched=%u ht=%u delivered=%u rxDrop=%u",
+                    llw->tx, llw->txDrop, llwRadio, llwApple, llwTid7, llwSkipped,
+                    counts.llwSent, counts.llwFailed, llwSnapRx, llwAppleRx, llwUnmatched,
+                    llwHT, llw->rx, llw->rxDrop);
+                setProperty("MtkLLWAudio", stats);
+                const auto &r = llw->rejects;
+                snprintf(stats,sizeof(stats),
+                    "total=%u detached=%u disabled=%u storage=%u full=%u shared=%u buffer=%u bounds=%u owner=%u type=%u ip=%u",
+                    llw->txDrop,r.detached,r.disabled,r.storage,r.full,r.shared,r.buffer,r.bounds,r.owner,r.type,r.ip);
+                setProperty("MtkLLWRejects",stats);
+                const auto &d = llwAudit;
+                snprintf(stats,sizeof(stats),
+                    "total=%u owner=%u stale=%u both=%u short=%u source=%u destination=%u build=%u hal=%u "
+                    "lastHal=0x%x maxUs=%llu busy=%u notReady=%u flushed=%u detached=%u",
+                    llwSkipped,d.owner,d.stale,d.both,d.shortFrame,d.source,d.destination,d.build,d.hal,
+                    d.lastError,static_cast<unsigned long long>(d.maxSkipUS),d.busy,d.notReady,d.flushed,d.detached);
+                setProperty("MtkLLWSkips",stats);
+                llwPublishedEvents = events;
+                llwPublishedUS = now;
+            }
+        }
+    }
     if (counts.peerWcidActive) {
         dataActivity.note(counts.peerMac, counts.peerLastDataAckUS);
         if (!visiting && !queuedUnicastPeer() && !timingPeerLockedBySession(counts.peerMac) &&
@@ -2348,6 +2455,9 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
         dataPause = {};
         dataRejected += dataQueued;
         dataQueued = 0;
+        llwAudit.flushed += llwQueued;
+        llwQueued = 0;
+        llwFlows.clear();
         urgentChannel = 0;
         urgentUntil = 0;
         heldVisit = {};
@@ -2537,6 +2647,7 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
             length <= 2048U - offset && length >= 54 && length <= MtkAwdl::ethernetMax;
         if (valid) {
             auto &slot = self->dataFrames[(self->dataHead + self->dataQueued) % dataCapacity];
+            slot.lowLatency = false;
             slot.queuedUS = now;
             slot.heldForChannel = 0;
             slot.length = uint16_t(length);
@@ -2685,6 +2796,22 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     uint8_t cachedDst[6] = {};
     uint8_t preferred = 0;
     auto holdHead = [&]() {
+        // A session can change owners after LLW enqueue. Bound head-of-line
+        // blocking when stale media would delay ordinary AWDL traffic.
+        while (dataQueued && dataFrames[dataHead].lowLatency) {
+            const auto &p = dataFrames[dataHead];
+            const bool conflict = currentSessionPlan.hasOwner && !currentSessionPlan.matchesOwner(p.bytes);
+            const bool stale = dataQueued > llwQueued && now >= p.queuedUS && now - p.queuedUS >= 100000;
+            if (!conflict && !stale) break;
+            llwAudit.discard(conflict,stale,now,p.queuedUS);
+            dataHead = (dataHead + 1) % dataCapacity;
+            --dataQueued;
+            --llwQueued;
+            ++llwSkipped;
+            urgentChannel = 0;
+            urgentUntil = 0;
+        }
+        if (!dataQueued) return true;
         auto &head = dataFrames[dataHead];
         if (!counts.visitsAvailable) return false;
         const bool holdWindowOpen = now - head.queuedUS < MtkAwdl::peerTxHoldUS;
@@ -2980,11 +3107,11 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             !memcmp(ethernet, counts.peerMac, sizeof(counts.peerMac));
         const bool qos = dedicated && counts.peerBaState != MtkAwdl::PeerBaState::Requested &&
             counts.peerBaState != MtkAwdl::PeerBaState::Failed;
-        const bool baEligible = dedicated && baWindow &&
+        const bool baEligible = !slot.lowLatency && dedicated && baWindow &&
             (visiting || !memcmp(ethernet, timingPeer, sizeof(timingPeer)));
         const auto kind = group ? MtkAwdl::TxKind::GroupData :
             baEligible ? MtkAwdl::TxKind::DataBaEligible : MtkAwdl::TxKind::Data;
-        const bool aggregate = qos && counts.peerBaState == MtkAwdl::PeerBaState::Active &&
+        const bool aggregate = !slot.lowLatency && qos && counts.peerBaState == MtkAwdl::PeerBaState::Active &&
             (!counts.peerFixedBa || rateIdx >= 6);
         const unsigned baseAggWindow = fast80Ba ?
             (amsduBa ? min(256u, unsigned(counts.peerBaWinSize) * 4u) :
@@ -3002,16 +3129,26 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             break;
         size_t length = 0;
         bool clearedEct1 = false;
+        // Use the peer's QoS capability while keeping TID 7 sequence numbers and BA state separate.
+        const bool llwQos = slot.lowLatency && qos && !counts.llwBa.fallback && slot.length >= 62 && ethernet[20] == 17 &&
+            (counts.peerBaState == MtkAwdl::PeerBaState::Active || counts.peerBaRxActiveTidMask);
+        const bool appleProbe = slot.lowLatency && llwMixed && llwFlows.tryApple(ethernet, slot.length, loopNow);
         const bool valid = slot.length >= 54 && !memcmp(ethernet + 6, &address, 6) &&
             (group ? ethernet[0] == 0x33 && ethernet[1] == 0x33 :
                 memcmp(ethernet, zero, sizeof(zero)) != 0) &&
-            MtkAwdl::buildData(ethernet, slot.length, announcementSequence,
-                announcementFrame, sizeof(announcementFrame), length, qos, &clearedEct1);
+            MtkAwdl::buildData(ethernet, slot.length, llwQos ? llwSequence : announcementSequence,
+                announcementFrame, sizeof(announcementFrame), length, slot.lowLatency ? llwQos : qos,
+                &clearedEct1, slot.lowLatency, appleProbe);
         const auto result = valid ? controller->transmitAwdlAnnouncement(
             announcementFrame, length, kind, activeChannel, batch.doorbell())
             : kIOReturnBadArgument;
-        if (result == kIOReturnBusy || result == kIOReturnNotReady)
+        if (result == kIOReturnBusy || result == kIOReturnNotReady) {
+            if (slot.lowLatency) {
+                if (result == kIOReturnBusy) ++llwAudit.busy;
+                else ++llwAudit.notReady;
+            }
             break;
+        }
         if (result == kIOReturnSuccess) {
             if (group && ethernet[0] == 0x33 && ethernet[1] == 0x33 &&
                 ethernet[2] == 0x00 && ethernet[3] == 0x00 && ethernet[4] == 0x00 && ethernet[5] == 0xfb)
@@ -3036,7 +3173,14 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             if (probing)
                 dataProbe.lastTxUS = now;
             batch.submitted();
-            ++announcementSequence;
+            if (slot.lowLatency) {
+                llwFlows.note(ethernet, slot.length, loopNow, appleProbe);
+                ++llwRadio;
+                llwApple += appleProbe;
+                llwTid7 += llwQos;
+            }
+            if (llwQos) ++llwSequence;
+            else ++announcementSequence;
             ++dataTxQueued;
             ++inFlight;
             dataAckQueued += !group;
@@ -3047,6 +3191,13 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         } else {
             ++dataRejected;
             setProperty("MtkAwdlIPv6TxRejected", dataRejected, 32);
+        }
+        if (slot.lowLatency) {
+            --llwQueued;
+            if (result != kIOReturnSuccess) {
+                llwAudit.failed(ethernet,slot.length,&address,valid,uint32_t(result),loopNow,slot.queuedUS);
+                ++llwSkipped;
+            }
         }
         dataHead = (dataHead + 1) % dataCapacity;
         --dataQueued;
@@ -3136,16 +3287,26 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, ui
     }
     const bool validRxChannel = channel && (channel == activeChannel || channel == infraChannel ||
         (lastCompletions.offchan && MtkAwdl::visitSocialChannel(channel, lastCompletions.offchan2g)));
-    if (!ipv6Enabled || !validRxChannel)
+    if (!ipv6Enabled || !validRxChannel) {
         return;
+    }
 
     // MT7922 strips FCS in hardware; avoid running bit-by-bit CRC-32 on every RX data packet.
     ItlAWDL::DataFrameView view;
-    auto parseRes = ItlAWDL::parseDataFrame(frame, length, false, &view);
+    bool lowLatency = false;
+    auto parseRes = ItlAWDL::parseDataFrame(frame, length, false, &view, llw ? &lowLatency : nullptr);
     if (parseRes != ItlAWDL::ParseResult::Valid && MtkAwdl::hasFcs(frame, length))
-        parseRes = ItlAWDL::parseDataFrame(frame, length, true, &view);
-    if (parseRes != ItlAWDL::ParseResult::Valid ||
-        !MtkAwdl::localTraffic(view.ip.bytes, view.ip.length)) {
+        parseRes = ItlAWDL::parseDataFrame(frame, length, true, &view, llw ? &lowLatency : nullptr);
+    const bool parsed = parseRes == ItlAWDL::ParseResult::Valid;
+    const bool ordinary = parsed && !lowLatency && MtkAwdl::localTraffic(view.ip.bytes, view.ip.length);
+    const bool snap = lowLatency;
+    if (parsed && !ordinary && llw && !memcmp(view.destination, &address, 6) &&
+        MtkAwdl::LLWFlows::candidate(view.ip.bytes, view.ip.length)) {
+        const bool match = llwFlows.matches(view, rxTimeUS ? rxTimeUS : clockUS(), true);
+        if (!snap && !match) ++llwUnmatched;
+        lowLatency = snap || match;
+    }
+    if (!ordinary && !(parsed && lowLatency && MtkAwdl::llwTraffic(view.ip.bytes, view.ip.length))) {
         if (++dataRxParseFail <= 8 || !(dataRxParseFail % 64))
             setProperty("MtkAwdlRxDataParseFail", dataRxParseFail, 32);
         return;
@@ -3156,6 +3317,17 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, ui
             memcmp(destination + 2, view.ip.bytes + 36, 4))
             return;
     } else if (memcmp(destination, &address, 6)) {
+        return;
+    }
+
+    // LLW traffic must not rebind the AWDL timing peer or refresh AirDrop routes.
+    if (lowLatency) {
+        if (llw) {
+            if (snap) ++llwSnapRx;
+            else ++llwAppleRx;
+            if (frame[1] & 0x80) ++llwHT;
+            llw->receive(view);
+        }
         return;
     }
 
@@ -3267,6 +3439,7 @@ UInt32 MtkAWDLInterface::deferReceive(OSObject *, IOSkywalkRxSubmissionQueue *,
 
 void MtkAWDLInterface::releaseNetwork()
 {
+    stopLLW();
     if (dataPump) {
         dataPump->disable();
         dataPump->cancelTimeout();
@@ -3350,6 +3523,7 @@ void MtkAWDLInterface::free()
         IOLockFree(configurationLock);
         configurationLock = nullptr;
     }
+    if (llwLock) IOLockFree(llwLock);
     IO80211AWDLProtocol::free();
 }
 
@@ -3439,6 +3613,21 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     setProperty("MtkAwdlTxFirmwareServiceSent", UInt64(0), 32);
     setProperty("MtkAwdlTxFirmwareServiceFailed", UInt64(0), 32);
     setProperty("MtkAwdlWindowAirDropPTRFirmwareSent", UInt64(0), 32);
+    int enabled = 0;
+    if (PE_parse_boot_argn("-mtkllw", &enabled, sizeof(enabled))) {
+        char build[32] = {};
+        size_t length = sizeof(build)-1;
+        llwParamsABI = !sysctlbyname("kern.osversion",build,&length,nullptr,0) && !strcmp(build,"25G342");
+        int mixed = 0;
+        PE_parse_boot_argn("amtk_llw_mixed",&mixed,sizeof(mixed));
+        llwMixed = mixed == 1;
+        setProperty("MtkLLWBuild", "peer-cache-v1-clean");
+        llwLock = IOLockAlloc();
+        if (llwLock)
+            llwCall = thread_call_allocate_with_options(llwWorker, this, THREAD_CALL_PRIORITY_KERNEL,
+                THREAD_CALL_OPTIONS_ONCE);
+        setProperty("MtkLLWStatus", llwCall ? "waiting for companion request" : "worker failed");
+    }
     stage("starting");
     if (!IO80211AWDLProtocol::start(controller))
         return kIOReturnError;
@@ -3561,6 +3750,12 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     setProperty("MtkAwdlTxQueueStalls", UInt64(0), 32);
     setProperty("MtkAwdlTxQueueWakeups", UInt64(0), 32);
     setProperty("MtkAwdlEct1Cleared", UInt64(0), 32);
+    if (llwLock) {
+        IOLockLock(llwLock);
+        llwReady = true;
+        if (wantLLW && llwCall) thread_call_enter(llwCall);
+        IOLockUnlock(llwLock);
+    }
     stage("registered");
     registerService();
     return kIOReturnSuccess;
