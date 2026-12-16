@@ -857,19 +857,15 @@ bool AirportItlwm::btPortResetAction()
     volatile uint32_t *portsc = base + (0x490 / sizeof(uint32_t));
     uint32_t before = *portsc;
     /*
-     * Warm-reboot EP0 recovery: the BT core stays powered (MtkBtRegDevIdLate
-     * reads 0x7961 fine over PCIe) but its USB PHY / EP0 is left disabled by
-     * the previous session's 8 failed SET_ADDRESS attempts, and a plain port
-     * reset (PR) cannot revive a disabled PHY. Power-cycle the port PHY
-     * (PP 1 -> 0 -> 1) the way Windows' xHCI driver does on warm boot, so the
-     * core re-presents D+ and EP0 answers again. Port 10 (HS10) is BT-only,
-     * so this cannot disturb other USB devices. Do not write 1 to PED (bit 1).
+     * Power the port (PP) before requesting a reset (PR): xHCI ignores PR
+     * while PP=0, which is why the first attempt read back unchanged. Do not
+     * write 1 to PED (bit 1).
+     *
+     * NOTE: a PP 0->1 power cycle was tried here to re-init the BT USB PHY,
+     * but it wedged BTSYS (MTK_BT_MISC RST_DONE stayed 0, subsystem reset
+     * timed out) without making the device enumerate, so it was reverted.
      */
-    *portsc = before & ~0x00000200U & ~0x00000002U;    /* PP=0: remove PHY power */
-    IOSleep(20);
-    *portsc = (before & ~0x00000002U) | 0x00000200U;    /* PP=1: restore PHY power */
-    IOSleep(20);
-    *portsc = (before & ~0x00000002U) | 0x00000200U | 0x00000010U;  /* PP=1, PR=1 */
+    *portsc = (before & ~0x00000002U) | 0x00000200U | 0x00000010U;
     bool cleared = false;
     for (int i = 0; i < 500; i++) {
         if ((*portsc & 0x00000010U) == 0) {
