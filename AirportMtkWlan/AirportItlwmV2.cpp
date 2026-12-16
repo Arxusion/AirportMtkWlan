@@ -767,9 +767,58 @@ bool AirportItlwm::btPortResetAction()
         devMatch->release();
     }
     if (btPresent) {
-        setStatus("bt-present");
-        XYLog("btPortReset: BT USB device already present, skip\n");
-        return true;
+        /*
+         * Even when the BT USB device is present, HCI control transfers may
+         * be dead after handoff. Force one port reset on the first attempt so
+         * the firmware kext re-runs its handoff. -mtkbtnoforcereset disables.
+         */
+        if (!btForceReset || btPortResetAttempts > 1) {
+            setStatus("bt-present");
+            XYLog("btPortReset: BT USB device already present, skip\n");
+            return true;
+        }
+        XYLog("btPortReset: BT present, forcing reset (attempt %u)\n", btPortResetAttempts);
+    }
+
+    /*
+     * Power-cycle the BT core through the WiFi HAL CONN/HIF remap window.
+     *
+     * The early resetBtSubsystem() in start() runs right after attach(), while
+     * the WiFi MCU is still down and the CONN clock domain may not be ready:
+     * the BTSYS_RST writes then land on stale shadow registers and the BT USB
+     * PHY never drives D+. This delayed action runs ~15 s later once WiFi is
+     * fully up and passing traffic, so the same register sequence actually
+     * resets BTSYS and lets the BT USB function boot. Doing the BTSYS reset
+     * here (before the xHCI port reset below) is what makes a warm reboot
+     * recover instead of leaving the device absent.
+     *
+     * Disable with -mtknolatesubsysreset.
+     */
+    {
+        int disableLateReset = 0;
+        if (!PE_parse_boot_argn("-mtknolatesubsysreset", &disableLateReset,
+                                sizeof(disableLateReset))) {
+            int lateRv = -1;
+            uint32_t lateDevId = 0xffffffff, lateMisc = 0, lateRguWf = 0, lateConnV3 = 0;
+            if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
+                lateRv = hal->resetBtSubsystem(&lateDevId, &lateMisc, &lateRguWf, &lateConnV3);
+                setProperty("MtkBtSubsysResetLate",
+                            static_cast<unsigned long long>(lateRv), 32);
+                setProperty("MtkBtRegDevIdLate",
+                            static_cast<unsigned long long>(lateDevId), 32);
+                setProperty("MtkBtRegMiscLate",
+                            static_cast<unsigned long long>(lateMisc), 32);
+                setProperty("MtkBtRegRguWfLate",
+                            static_cast<unsigned long long>(lateRguWf), 32);
+                setProperty("MtkBtRegConnV3Late",
+                            static_cast<unsigned long long>(lateConnV3), 32);
+                /* Give the BT core time to boot its USB function. */
+                IOSleep(150);
+            }
+            setStatus(lateRv == 0 ? "late-reset-ok" : "late-reset-fail");
+            XYLog("btPortReset: late BTSYS reset rv=%d devId=0x%08x misc=0x%08x rguWf=0x%08x connV3=0x%08x\n",
+                  lateRv, lateDevId, lateMisc, lateRguWf, lateConnV3);
+        }
     }
 
     OSDictionary *xhcMatch = IOService::serviceMatching("AppleUSBXHCIPCI");
@@ -807,8 +856,12 @@ bool AirportItlwm::btPortResetAction()
     /* USB2 port 10 (HS10, locationID 0x14a00000): PORTSC = 0x400 + 9*0x10. */
     volatile uint32_t *portsc = base + (0x490 / sizeof(uint32_t));
     uint32_t before = *portsc;
-    /* Do not write 1 to PED (bit 1); set PORTSC_PR (bit 4). */
-    *portsc = (before & ~0x00000002U) | 0x00000010U;
+    /*
+     * Power the port (PP) before requesting a reset (PR): xHCI ignores PR
+     * while PP=0, which is why the first attempt read back unchanged. Do not
+     * write 1 to PED (bit 1).
+     */
+    *portsc = (before & ~0x00000002U) | 0x00000200U | 0x00000010U;
     bool cleared = false;
     for (int i = 0; i < 500; i++) {
         if ((*portsc & 0x00000010U) == 0) {
@@ -818,16 +871,44 @@ bool AirportItlwm::btPortResetAction()
         IOSleep(1);
     }
     const uint32_t after = *portsc;
+    auto bit = [](uint32_t v, unsigned n) { return (v >> n) & 1U; };
+    char bits[256];
+    snprintf(bits, sizeof(bits),
+             "before: CCS=%u PED=%u OCA=%u PR=%u PLS=%u PP=%u CSC=%u PEC=%u "
+             "WRC=%u OCC=%u PRC=%u PLC=%u CEC=%u CAS=%u WCE=%u WDE=%u WOE=%u DR=%u",
+             bit(before, 0), bit(before, 1), bit(before, 2), bit(before, 3),
+             (before >> 5) & 0xfU, bit(before, 9), bit(before, 16), bit(before, 17),
+             bit(before, 18), bit(before, 19), bit(before, 20), bit(before, 21),
+             bit(before, 22), bit(before, 23), bit(before, 24), bit(before, 25),
+             bit(before, 26), bit(before, 30));
+    setProperty("MtkBtPortResetBitsBefore", bits);
+    XYLog("btPortReset: %s\n", bits);
+    snprintf(bits, sizeof(bits),
+             "after:  CCS=%u PED=%u OCA=%u PR=%u PLS=%u PP=%u CSC=%u PEC=%u "
+             "WRC=%u OCC=%u PRC=%u PLC=%u CEC=%u CAS=%u WCE=%u WDE=%u WOE=%u DR=%u",
+             bit(after, 0), bit(after, 1), bit(after, 2), bit(after, 3),
+             (after >> 5) & 0xfU, bit(after, 9), bit(after, 16), bit(after, 17),
+             bit(after, 18), bit(after, 19), bit(after, 20), bit(after, 21),
+             bit(after, 22), bit(after, 23), bit(after, 24), bit(after, 25),
+             bit(after, 26), bit(after, 30));
+    setProperty("MtkBtPortResetBitsAfter", bits);
+    XYLog("btPortReset: %s\n", bits);
+    const bool powered = (after & 0x00000200U) != 0;
     setProperty("MtkBtPortResetPortSCBefore",
                 static_cast<unsigned long long>(before), 32);
     setProperty("MtkBtPortResetPortSCAfter",
                 static_cast<unsigned long long>(after), 32);
-    setStatus(cleared ? "reset-done" : "reset-timeout");
-    XYLog("btPortReset: port 0x14a00000 PORTSC before=0x%08x after=0x%08x cleared=%d\n",
-          before, after, cleared ? 1 : 0);
+    setProperty("MtkBtPortResetPowered",
+                static_cast<unsigned long long>(powered), 32);
+    if (!powered)
+        setStatus("port-power-off");
+    else
+        setStatus(cleared ? "reset-done" : "reset-timeout");
+    XYLog("btPortReset: port 0x14a00000 PORTSC before=0x%08x after=0x%08x powered=%d cleared=%d\n",
+          before, after, powered ? 1 : 0, cleared ? 1 : 0);
     map->release();
     xhc->release();
-    return cleared;
+    return powered && cleared;
 }
 
 bool AirportItlwm::start(IOService *provider)
@@ -903,6 +984,37 @@ bool AirportItlwm::start(IOService *provider)
         super::stop(provider);
         releaseAll();
         return false;
+    }
+
+    /*
+     * Linux btmtk-style BT subsystem reset. After a warm reboot the MT7921
+     * BT core can be left in reset, so its USB function never enumerates and
+     * AirportMtkBtFw has nothing to bind to. Toggle BTSYS_RST through the
+     * CONN/HIF remap window (the same registers btmtk.c writes over USB
+     * UHW), then let the delayed port reset re-enumerate the device.
+     * Disable with -mtknobtsubsysreset.
+     */
+    {
+        int disableBtSubsysReset = 0;
+        if (!PE_parse_boot_argn("-mtknobtsubsysreset", &disableBtSubsysReset,
+                                sizeof(disableBtSubsysReset))) {
+            int btResetRv = -1;
+            uint32_t btDevId = 0xffffffff, btMisc = 0, rguWf = 0, connV3 = 0;
+            if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
+                btResetRv = hal->resetBtSubsystem(&btDevId, &btMisc, &rguWf, &connV3);
+            setProperty("MtkBtSubsysReset",
+                        static_cast<unsigned long long>(btResetRv), 32);
+            setProperty("MtkBtRegDevIdEarly",
+                        static_cast<unsigned long long>(btDevId), 32);
+            setProperty("MtkBtRegMiscEarly",
+                        static_cast<unsigned long long>(btMisc), 32);
+            setProperty("MtkBtRegRguWfEarly",
+                        static_cast<unsigned long long>(rguWf), 32);
+            setProperty("MtkBtRegConnV3Early",
+                        static_cast<unsigned long long>(connV3), 32);
+            XYLog("btSubsysReset: rv=%d devId=0x%08x misc=0x%08x rguWf=0x%08x connV3=0x%08x\n",
+                  btResetRv, btDevId, btMisc, rguWf, connV3);
+        }
     }
 
 #ifdef AIRPORT_WCL
@@ -1076,6 +1188,10 @@ bool AirportItlwm::start(IOService *provider)
         OSSafeReleaseNULL(roleTimer);
     {
         int disableBtPortReset = 0;
+        int forceBtPortReset = 0;
+        btForceReset = PE_parse_boot_argn("-mtkbtforceportreset", &forceBtPortReset,
+                                         sizeof(forceBtPortReset)) && forceBtPortReset;
+        setProperty("MtkBtPortResetForce", static_cast<unsigned long long>(btForceReset ? 1 : 0), 32);
         if (!PE_parse_boot_argn("-mtkbtportresetoff", &disableBtPortReset,
                                 sizeof(disableBtPortReset))) {
             fBtPortResetCall = thread_call_allocate(btPortResetThread, this);

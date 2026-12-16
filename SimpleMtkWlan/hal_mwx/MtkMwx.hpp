@@ -65,6 +65,11 @@ public:
     void suspend() override;
     void resume() override;
     IOReturn systemPower(bool suspend);
+    /* Linux btmtk-style BT subsystem reset over the CONN/HIF remap window.
+     * Optional out-params expose the BT core readback (device ID, BT_MISC,
+     * WF_SUBSYS_RST, CONN V3) so the caller can publish it for diagnosis. */
+    int resetBtSubsystem(uint32_t *devId = nullptr, uint32_t *btMisc = nullptr,
+                         uint32_t *rguWf = nullptr, uint32_t *connV3 = nullptr);
     void systemPowerStats(uint32_t out[9]);
     IOReturn setCountryCode(const char *cc) override;
     IOReturn setMulticastList(IOEthernetAddress *addr, int count) override;

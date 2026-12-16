@@ -14,6 +14,8 @@
 #include <libkern/version.h>
 #include <libkern/OSTypes.h>
 #include <IOKit/usb/StandardUSB.h>
+#include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
 #include "Hci.h"
 #include "linux.h"
 #include "Log.h"
@@ -22,6 +24,94 @@
 OSDefineMetaClassAndStructors(AirportMtkBtFw, IOService)
 
 enum { kMyOffPowerState = 0, kMyOnPowerState = 1 };
+
+/*
+ * Linux btusb_mtk_reset() recovery mirror.
+ *
+ * When BT firmware setup fails, BtMtk::subsystemReset() has already toggled
+ * BTSYS over the USB UHW control pipe; the MTK core then yanks itself off the
+ * bus. Linux follows that with usb_queue_reset_device() to force a clean USB
+ * re-enumeration so the next probe runs against the reset core. On macOS the
+ * equivalent is IOUSBHostDevice::reset(), but it must not run on the port
+ * workloop (start() may be called there), so we bounce it to a kernel thread
+ * call and keep the device retained across the hand-off.
+ */
+namespace {
+struct BtReenumCtx {
+    thread_call_t    call;
+    IOUSBHostDevice *dev;
+};
+
+void btReenumCallback(void *arg, void *)
+{
+    auto *ctx = static_cast<BtReenumCtx *>(arg);
+    if (!ctx)
+        return;
+    IOUSBHostDevice *dev = ctx->dev;
+    thread_call_t call = ctx->call;
+    IOFree(ctx, sizeof(*ctx));
+    if (dev) {
+        (void)dev->reset();
+        dev->release();
+    }
+    if (call)
+        thread_call_free(call);
+}
+}  // namespace
+
+/* ---- persistent bring-up log (see Log.h) ---- */
+
+static char            g_btLog[16384];
+static size_t          g_btLogLen = 0;
+static IOLock         *g_btLogLock = nullptr;
+static IOUSBHostDevice *g_btLogDev = nullptr;
+
+void btFwLogBind(IOUSBHostDevice *dev)
+{
+    if (!g_btLogLock)
+        g_btLogLock = IOLockAlloc();
+    g_btLogDev = dev;
+}
+
+static void btFwLogPublish(void)
+{
+    if (!g_btLogDev || g_btLogLen == 0)
+        return;
+    OSString *str = OSString::withCString(g_btLog);
+    if (str) {
+        g_btLogDev->setProperty("MtkBtFwLog", str);
+        str->release();
+    }
+}
+
+void btFwLogAppend(const char *fmt, ...)
+{
+    char line[512];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+
+    IOLog("%s: %s", "AirportMtkBtFw", line);
+
+    if (!g_btLogLock)
+        return;
+
+    IOLockLock(g_btLogLock);
+    size_t n = strlen(line);
+    if (g_btLogLen + n + 1 >= sizeof(g_btLog)) {
+        /* Keep the most recent half when the ring overflows. */
+        size_t keep = sizeof(g_btLog) / 2;
+        memmove(g_btLog, g_btLog + (g_btLogLen - keep), keep);
+        g_btLogLen = keep;
+    }
+    memcpy(g_btLog + g_btLogLen, line, n);
+    g_btLogLen += n;
+    g_btLog[g_btLogLen] = '\0';
+    btFwLogPublish();
+    IOLockUnlock(g_btLogLock);
+}
 
 #define kIOPMPowerOff 0
 
@@ -33,6 +123,7 @@ static IOPMPowerState myTwoStates[2] =
 
 bool AirportMtkBtFw::init(OSDictionary *dictionary)
 {
+    btFwLogBind(nullptr);   /* allocate the log lock before the first XYLog */
     XYLog("Driver init()\n");
     return super::init(dictionary);
 }
@@ -52,6 +143,7 @@ bool AirportMtkBtFw::start(IOService *provider)
         XYLog("Driver Start fail, not usb device\n");
         return false;
     }
+    btFwLogBind(m_pDevice);
     if (!super::start(provider)) {
         m_pDevice = nullptr;
         return false;
@@ -84,15 +176,64 @@ bool AirportMtkBtFw::start(IOService *provider)
 
     XYLog("BT init succeed\n");
     if (!m_pBTMtk->setup()) {
+        const char *fwStatus = m_pBTMtk->getStatus();
+        // Surface the furthest setup step reached so `ioreg` shows why the
+        // firmware handoff failed even though IOLog has already rotated.
+        if (m_pDevice)
+            m_pDevice->setProperty("MtkBtFwStatus", fwStatus);
+
+        /*
+         * Warm-reboot recovery (Linux btusb_mtk_reset + usb_queue_reset_device):
+         * BtMtk already toggled BTSYS over USB UHW, so the MTK core is going
+         * to yank itself off the bus. Force IOUSBHostDevice to reset and
+         * re-enumerate so the next probe runs against the freshly reset core
+         * instead of retrying on the now-stale handle (the 8x connect/dead
+         * warm-reboot loop). Bounded to 3 attempts so a genuinely dead core
+         * still terminates. Disable with -mtkbtfwresetoff.
+         */
+        static uint32_t sReenumAttempts = 0;
+        int disableReenum = 0;
+        const bool allowReenum =
+            !PE_parse_boot_argn("-mtkbtfwresetoff", &disableReenum, sizeof(disableReenum));
+        IOUSBHostDevice *dev = m_pDevice;
+        const bool wantReset = allowReenum && dev && sReenumAttempts < 3;
+        if (wantReset) {
+            sReenumAttempts++;
+            dev->setProperty("MtkBtFwResetAttempts",
+                             static_cast<unsigned long long>(sReenumAttempts), 32);
+        }
+        XYLog("BT setup failed (%s); USB re-enumerate=%d attempt=%u\n",
+              fwStatus ? fwStatus : "?", wantReset ? 1 : 0, sReenumAttempts);
+
         publishReg(false, nullptr);
-        cleanUp();
+        OSSafeReleaseNULL(m_pBTMtk);
+        if (m_pDevice && m_pDevice->isOpen(this))
+            m_pDevice->close(this);
+        m_pDevice = nullptr;
         PMstop();
         super::stop(provider);
+
+        if (wantReset) {
+            auto *ctx = static_cast<BtReenumCtx *>(IOMalloc(sizeof(BtReenumCtx)));
+            if (ctx) {
+                thread_call_t call = thread_call_allocate(btReenumCallback, ctx);
+                if (call) {
+                    ctx->call = call;
+                    ctx->dev = dev;   /* keep alive across the async reset */
+                    dev->retain();
+                    thread_call_enter_delayed(
+                        call, mach_absolute_time() + 100ULL * 1000 * 1000);
+                } else {
+                    IOFree(ctx, sizeof(*ctx));
+                }
+            }
+        }
         return false;
     }
     m_pBTMtk->getFirmwareName(fwName, sizeof(fwName));
     // Publish firmware-ready properties before releasing exclusive ownership
     // so bluetoothd observes the final state as soon as it can open the device.
+    m_pDevice->setProperty("MtkBtFwStatus", m_pBTMtk->getStatus());
     publishReg(true, fwName);
     OSSafeReleaseNULL(m_pBTMtk);
     m_pDevice->close(this);
@@ -135,6 +276,7 @@ IOReturn AirportMtkBtFw::setPowerState(unsigned long powerStateOrdinal, IOServic
 void AirportMtkBtFw::stop(IOService *provider)
 {
     XYLog("Driver Stop()\n");
+    btFwLogBind(nullptr);   /* the device is going away; never touch it again */
     PMstop();
     super::stop(provider);
 }

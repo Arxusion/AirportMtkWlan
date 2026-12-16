@@ -12348,6 +12348,117 @@ MtkMwx::systemPower(bool doSuspend)
 	return kIOReturnTimeout;
 }
 
+int
+MtkMwx::resetBtSubsystem(uint32_t *devIdOut, uint32_t *btMiscOut,
+                          uint32_t *rguWfOut, uint32_t *connV3Out)
+{
+	struct mwx_softc *sc = com;
+
+	if (sc == NULL || !sc->sc_memh)
+		return ENXIO;
+
+	/*
+	 * Same sequence as Linux drivers/bluetooth/btmtk.c for MT7921/MT7922,
+	 * but reached through the PCIe CONN/HIF remap window instead of USB UHW
+	 * control requests. This lets the Wi-Fi driver power-cycle BTSYS before
+	 * the BT USB function has enumerated.
+	 */
+	static constexpr uint32_t kEpRstOpt      = 0x74011890;
+	static constexpr uint32_t kEpRstInOut    = 0x00010001;
+	static constexpr uint32_t kBtWdtStatus   = 0x740003A0;
+	static constexpr uint32_t kBtSubsysRst   = 0x70002610;
+	static constexpr uint32_t kUdmaIntStaBt  = 0x74000024;
+	static constexpr uint32_t kUdmaIntStaBt1 = 0x74000308;
+	static constexpr uint32_t kBtMisc        = 0x70002510;
+	static constexpr uint32_t kBtRstDone     = 0x00000100;
+
+	MWX_DEV_LOG(sc, "BT subsys reset start\n");
+
+	/*
+	 * btmtksdio_reset_setting() drives the BT reset pin through PINMUX_1
+	 * bit 5 + BTSYS_RST_WITH_GPIO (bit 7). That path is only correct for
+	 * the SDIO combo, where WiFi and BT share the bus and the BT reset is a
+	 * board GPIO. On the USB combo the BT function resets internally; forcing
+	 * the pin into GPIO mode disconnects that internal reset and routes it to
+	 * an unconnected GPIO, which can hold the BT core permanently in reset and
+	 * stops its USB PHY from ever driving D+. So keep the pure-register
+	 * btmtk_usb path by default and only run the GPIO pulse when explicitly
+	 * requested with -mtkbtgpioreset (e.g. for an SDIO-based board).
+	 */
+	int wantGpioReset = 0;
+	if (PE_parse_boot_argn("-mtkbtgpioreset", &wantGpioReset, sizeof(wantGpioReset)) && wantGpioReset) {
+		static constexpr uint32_t kPinmux1  = 0x70005054;
+		static constexpr uint32_t kPinGpio  = 0x00000020;
+		static constexpr uint32_t kGpioRst  = 0x00000080;
+		uint32_t pinmux = mwx_read(sc, kPinmux1);
+		mwx_write(sc, kPinmux1, pinmux | kPinGpio);
+		uint32_t gpioRst = mwx_read(sc, kBtSubsysRst);
+		mwx_write(sc, kBtSubsysRst, gpioRst | kGpioRst);
+		IOSleep(50);
+		mwx_write(sc, kBtSubsysRst, gpioRst & ~kGpioRst);
+		IOSleep(50);
+		MWX_DEV_LOG(sc, "BT GPIO reset pulse pinmux=0x%08x btsys=0x%08x\n",
+		    pinmux, gpioRst);
+	}
+
+	mwx_write(sc, kEpRstOpt, kEpRstInOut);
+	(void)mwx_read(sc, kBtWdtStatus);
+	/*
+	 * xHCI reports kPortStatAddressFailureCount (SET_ADDRESS/EP0 timeouts)
+	 * on warm reboot: the BT core drives D+ but its USB device controller
+	 * (EP0) never answers control transfers, so enumeration fails 8x and the
+	 * port is disabled. The Linux MT7921 else-branch only pulses BTSYS_RST
+	 * bit 0 (bus reset), which does not re-run the BT processor. The MT7922
+	 * branch additionally sets bits 5|13 (whole-path / processor reset) and
+	 * holds them. Try that stronger reset when -mtkbtreset7922 is set.
+	 */
+	int wantStrong = 0;
+	const bool strongReset = PE_parse_boot_argn("-mtkbtreset7922", &wantStrong,
+	    sizeof(wantStrong)) && wantStrong;
+	const uint32_t rguSet   = strongReset ? 0x00002021U : 0x00000001U;
+	const uint32_t rguClear = strongReset ? 0x00002020U : 0x00000000U;
+	mwx_write(sc, kBtSubsysRst, rguSet);
+	mwx_write(sc, kUdmaIntStaBt, 0xFF);
+	(void)mwx_read(sc, kUdmaIntStaBt);
+	mwx_write(sc, kUdmaIntStaBt1, 0xFF);
+	(void)mwx_read(sc, kUdmaIntStaBt1);
+	IOSleep(strongReset ? 100 : 20);
+	mwx_write(sc, kBtSubsysRst, rguClear);
+	(void)mwx_read(sc, kBtSubsysRst);
+	MWX_DEV_LOG(sc, "BT subsys reset mode=%s set=0x%08x clr=0x%08x\n",
+	    strongReset ? "strong7922" : "std", rguSet, rguClear);
+
+	int rv = mwx_poll(sc, kBtMisc, kBtRstDone, kBtRstDone, 1000);
+	/*
+	 * MTK_BT_READ_DEV_ID (0x70010200) is the BT core's device ID register.
+	 * A non-zero, non-0xffffffff value means the BT core is powered and its
+	 * bus is reachable; 0 means the reset left it dead. Capture the readback
+	 * (plus BT_MISC, BTSYS_RST, PINMUX, EP_RST_OPT, RGU, CONN V3) so the
+	 * caller can publish it for after-the-fact diagnosis.
+	 */
+	uint32_t btDevId = mwx_read(sc, 0x70010200);
+	uint32_t btMisc  = mwx_read(sc, kBtMisc);
+	uint32_t btsysRst = mwx_read(sc, kBtSubsysRst);
+	uint32_t pinmux0 = mwx_read(sc, 0x70005050);
+	uint32_t pinmux1 = mwx_read(sc, 0x70005054);
+	uint32_t epRstOpt = mwx_read(sc, kEpRstOpt);
+	uint32_t rguWf    = mwx_read(sc, 0x70002600);
+	uint32_t connV3   = mwx_read(sc, 0x70028610);
+	if (devIdOut)
+		*devIdOut = btDevId;
+	if (btMiscOut)
+		*btMiscOut = btMisc;
+	if (rguWfOut)
+		*rguWfOut = rguWf;
+	if (connV3Out)
+		*connV3Out = connV3;
+	MWX_DEV_LOG(sc, "BT subsys reset done rv=%d misc=0x%08x bt_dev_id=0x%08x "
+	    "btsys_rst=0x%08x pinmux0=0x%08x pinmux1=0x%08x ep_rst_opt=0x%08x "
+	    "rgu_wf=0x%08x conn_v3=0x%08x\n",
+	    rv, btMisc, btDevId, btsysRst, pinmux0, pinmux1, epRstOpt, rguWf, connV3);
+	return rv;
+}
+
 void
 MtkMwx::systemPowerStats(uint32_t out[9])
 {

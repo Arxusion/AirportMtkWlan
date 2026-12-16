@@ -14,6 +14,7 @@
 #endif
 
 #include <Airport/Apple80211.h>
+#include <libkern/c++/OSData.h>
 
 #ifdef AIRPORT_WCL
 #define AIRPORT_SKYWALK_OVERRIDE
@@ -346,6 +347,13 @@ public:
          */
         XYLog("setBT_COEX_FLAGS: version=%u state=0x%x -> success (no-op)\n",
               d ? d->version : 0, d ? d->state : 0);
+        if (d) {
+            OSData *data = OSData::withBytes(d, sizeof(*d));
+            if (data) {
+                setProperty("MtkBtCoexFlags", data);
+                data->release();
+            }
+        }
         return kIOReturnSuccess;
     }
     virtual IOReturn setROAM(apple80211_sta_roam_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
@@ -370,11 +378,38 @@ public:
     virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setTKO_PARAMS(apple80211_tko_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setBTCOEX_PROFILE(apple80211_btcoex_profile *p) AIRPORT_SKYWALK_OVERRIDE {
-        XYLog("setBTCOEX_PROFILE: ptr=%p -> success (no-op)\n", (void *)p);
+        /*
+         * The IO80211 IOCTL handler validates a 0x38-byte
+         * apple80211_btcoex_profile. MT7921 firmware owns PTA/coex, so keep
+         * acknowledging it, but persist the raw profile so it can be decoded
+         * and forwarded to the firmware via an MCU command later.
+         */
+        if (p) {
+            const uint8_t *b = reinterpret_cast<const uint8_t *>(p);
+            char hex[0x38 * 3 + 1] = {};
+            for (size_t i = 0; i < 0x38; i++)
+                snprintf(hex + i * 3, sizeof(hex) - i * 3, "%02x ", b[i]);
+            XYLog("setBTCOEX_PROFILE: %s\n", hex);
+            OSData *data = OSData::withBytes(b, 0x38);
+            if (data) {
+                setProperty("MtkBtCoexProfile", data);
+                data->release();
+            }
+        }
         return kIOReturnSuccess;
     }
     virtual IOReturn setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *p) AIRPORT_SKYWALK_OVERRIDE {
-        XYLog("setBTCOEX_PROFILE_ACTIVE: ptr=%p -> success (no-op)\n", (void *)p);
+        /* The IOCTL path passes an 8-byte active-profile value. */
+        if (p) {
+            const uint8_t *b = reinterpret_cast<const uint8_t *>(p);
+            XYLog("setBTCOEX_PROFILE_ACTIVE: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                  b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+            OSData *data = OSData::withBytes(b, 8);
+            if (data) {
+                setProperty("MtkBtCoexProfileActive", data);
+                data->release();
+            }
+        }
         return kIOReturnSuccess;
     }
     virtual IOReturn setTHERMAL_INDEX(apple80211_thermal_index_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }

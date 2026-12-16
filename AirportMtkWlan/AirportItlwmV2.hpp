@@ -196,6 +196,7 @@ public:
     bool btPortResetAction();
     thread_call_t fBtPortResetCall = nullptr;
     uint32_t btPortResetAttempts = 0;
+    bool btForceReset = false;
     static IOReturn halDebugPollGated(OSObject *, void *, void *, void *, void *);
     uint32_t watchdogBusyCount = 0;
     

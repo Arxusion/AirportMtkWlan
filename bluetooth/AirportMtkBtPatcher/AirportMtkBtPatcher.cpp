@@ -18,9 +18,62 @@
 #include <Headers/plugin_start.hpp>
 #include <sys/vnode.h>
 #include <mach/vm_param.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "AirportMtkBtPatcher.hpp"
 #include "MtkBtIds.hpp"
+
+/*
+ * IORegistry-readable bring-up log. SYSLOG only lands in the unified log,
+ * which rotates away; mirror the BT-specific patcher events (VID:PID remap,
+ * routed patches, HCI opcodes) into "MtkBtPatcherLog" on the BT service so a
+ * single boot shows the whole sequence:
+ *     ioreg -w0 -r -l | grep -o '"MtkBtPatcherLog[^;]*'
+ */
+static char       g_btPatchLog[8192];
+static size_t     g_btPatchLogLen = 0;
+static IOLock    *g_btPatchLogLock = nullptr;
+static IOService *g_btPatchLogSvc = nullptr;
+
+static void btPatchLogSetService(IOService *svc)
+{
+    if (!g_btPatchLogLock)
+        g_btPatchLogLock = IOLockAlloc();
+    g_btPatchLogSvc = svc;
+}
+
+static void btPatchLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void btPatchLog(const char *fmt, ...)
+{
+    char line[400];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+
+    IOLog("AirportMtkBtPatcher: %s", line);
+
+    if (!g_btPatchLogLock)
+        return;
+    IOLockLock(g_btPatchLogLock);
+    size_t n = strlen(line);
+    if (g_btPatchLogLen + n + 1 >= sizeof(g_btPatchLog)) {
+        size_t keep = sizeof(g_btPatchLog) / 2;
+        memmove(g_btPatchLog, g_btPatchLog + (g_btPatchLogLen - keep), keep);
+        g_btPatchLogLen = keep;
+    }
+    memcpy(g_btPatchLog + g_btPatchLogLen, line, n);
+    g_btPatchLogLen += n;
+    g_btPatchLog[g_btPatchLogLen] = '\0';
+    if (g_btPatchLogSvc) {
+        OSString *s = OSString::withCString(g_btPatchLog);
+        if (s) {
+            g_btPatchLogSvc->setProperty("MtkBtPatcherLog", s);
+            s->release();
+        }
+    }
+    IOLockUnlock(g_btPatchLogLock);
+}
 
 static CAirportMtkBtPatcher mtkBtPatcher;
 static CAirportMtkBtPatcher *callbackMtkBtPatcher = nullptr;
@@ -102,18 +155,26 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
     if (!dev)
         return true;
 
+    btPatchLogSetService(newService);
+
     auto *vidObj = OSDynamicCast(OSNumber, dev->getProperty("idVendor"));
     auto *pidObj = OSDynamicCast(OSNumber, dev->getProperty("idProduct"));
-    if (!vidObj || !pidObj)
+    if (!vidObj || !pidObj) {
+        btPatchLog("interface %s: no VID/PID on provider\n", newService->getName());
         return true;
+    }
 
     uint32_t vid = vidObj->unsigned32BitValue();
     uint32_t pid = pidObj->unsigned32BitValue();
+    btPatchLog("interface published vid=0x%04x pid=0x%04x dev=%s\n",
+               vid, pid, dev->getName());
     if (MtkBtIds::shouldRemapBamUsbId(vid, pid, !gSkipMt7921Srs)) {
         setUsbVidPidProperties(dev);
         setUsbVidPidProperties(newService);
         SYSLOG(DRV_NAME, "[BAM] Remapped IORegistry 0x%04x:0x%04x -> 0x%04x:0x%04x on %s",
                vid, pid, MtkBtIds::kBamMt7922Vid, MtkBtIds::kBamMt7922Pid, dev->getName());
+        btPatchLog("  -> remapped to 0x%04x:0x%04x\n",
+                   MtkBtIds::kBamMt7922Vid, MtkBtIds::kBamMt7922Pid);
     } else {
         auto *ifVidObj = OSDynamicCast(OSNumber, newService->getProperty("idVendor"));
         auto *ifPidObj = OSDynamicCast(OSNumber, newService->getProperty("idProduct"));
@@ -664,22 +725,25 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     if (isOutHciReq) {
         if (data == nullptr) {
             if (descriptor != nullptr) {
-                bool needsPrepare = getKernelVersion() >= KernelVersion::Sequoia;
-                IOReturn status = needsPrepare
-                    ? descriptor->prepare(kIODirectionOut)
-                    : kIOReturnSuccess;
-
-                if (status == kIOReturnSuccess) {
-                    IOByteCount descLen = descriptor->getLength();
-                    if (descLen > 0) {
+                /*
+                 * Peek at the HCI header without changing the descriptor's
+                 * prepare/complete state: deviceRequest may run asynchronously
+                 * (completion != nullptr), and completing the descriptor here
+                 * frees the DMA buffer while the transfer is still in flight.
+                 * That made every HCI command time out with 0 bytes.
+                 */
+                IOByteCount descLen = descriptor->getLength();
+                if (descLen > 0) {
+                    const void *bytes = nullptr;
+                    if (auto *memDesc = OSDynamicCast(IOBufferMemoryDescriptor, descriptor))
+                        bytes = memDesc->getBytesNoCopy();
+                    if (bytes != nullptr) {
+                        hdrLen = (uint32_t)min(descLen, (IOByteCount)MAX_HCI_BUF_LEN);
+                        memcpy(hciBuf, bytes, hdrLen);
+                    } else {
                         hdrLen = (uint32_t)descriptor->readBytes(
                             0, hciBuf, min(descLen, (IOByteCount)MAX_HCI_BUF_LEN));
                     }
-                    // Complete immediately after copying out our small header: when
-                    // completion != nullptr, oldHostDeviceRequest runs asynchronously
-                    // and owns the descriptor lifetime until the USB transfer finishes.
-                    if (needsPrepare)
-                        descriptor->complete(kIODirectionOut);
                 }
             }
             if (hdrLen >= 3)
@@ -691,6 +755,8 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     }
 
     if (hdr && hdrLen >= 3) {
+        btPatchLog("HCI op=0x%04x len=%u bmReq=0x%02x\n",
+                   hdr->opcode, hdr->len, request.bmRequestType);
         bool doHexLog = false;
         uint32_t logSeq = 0;
         bool needSendRandomAddr = false;
