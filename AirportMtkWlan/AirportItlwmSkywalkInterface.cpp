@@ -7,7 +7,7 @@
 //
 #include "AirportItlwmV2.hpp"
 #include "AirportItlwmSkywalkInterface.hpp"
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <HAL/MtkAwdlDiagnostics.hpp>
 #endif
 #include "CountryLocale.hpp"

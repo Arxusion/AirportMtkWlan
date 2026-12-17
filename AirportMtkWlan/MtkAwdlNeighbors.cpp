@@ -6,7 +6,7 @@
  * Copyright (C) 2026 AirportMtkWlan Contributors.
  * Licensed under GNU GPL v3.0 or later.
  */
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 
 #include "MtkAwdlNeighbors.hpp"
 

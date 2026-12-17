@@ -1,10 +1,10 @@
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 // Companion ABI and two-queue registration adapted from minhnhan-tran/AirportItlwm
 // bd8061d (GPL-2.0), AirportItlwmAWDLInterface.cpp. MTK owns the radio and gate.
 #include "AirportItlwmV2.hpp"
 #include "MtkAwdlInterface.hpp"
 #include "MtkLLWInterface.hpp"
-#include <Airport/macOS26/IOSkywalkPacketView.h>
+#include <Airport/AWDLCompat.h>
 
 OSDefineMetaClassAndStructors(MtkLLWInterface, IO80211InfraInterface)
 

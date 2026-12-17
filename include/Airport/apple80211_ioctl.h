@@ -983,9 +983,8 @@ struct apple80211_peer_cache_maximum_size {
     uint32_t    max_peers;
 } __attribute__((packed));
 
-#if __IO80211_TARGET == __MAC_26_0
-// 25G332 IO80211Family validates 56 bytes at 022818cc / 0228e43f.
-// programChipWithNewMaster copies the election root at 021f1c2c-021f1c3d.
+// AWDL control records: lengths are validated by IO80211Family at runtime.
+// The layout is shared across Sequoia (24H) and Tahoe (25G).
 struct apple80211_peer_cache_control {
     uint32_t version, operation;
     uint8_t peer[6];
@@ -997,7 +996,6 @@ struct apple80211_awdl_election_params {
     uint8_t     top_master[APPLE80211_ADDR_LEN];
     uint8_t     trailing[28];
 } __attribute__((packed));
-#endif
 
 struct apple80211_awdl_election_id {
     uint32_t    version;

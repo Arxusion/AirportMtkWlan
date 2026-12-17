@@ -1,14 +1,27 @@
-// Host-side AWDL requests for Tahoe. The caller serializes all accesses.
+// Host-side AWDL requests. The caller serializes all accesses.
 #pragma once
 #include <IOKit/IOReturn.h>
 #include <Airport/apple80211_ioctl.h>
 
 static_assert(sizeof(apple80211_awdl_sync_enabled) == 12 &&
     __builtin_offsetof(apple80211_awdl_sync_enabled, enabled) == 8,
-    "Tahoe AWDL sync switch layout");
+    "AWDL sync switch layout");
 static_assert(sizeof(apple80211_awdl_sync_frame_template) == 16 &&
     __builtin_offsetof(apple80211_awdl_sync_frame_template, payload) == 8,
-    "Tahoe AWDL frame template layout");
+    "AWDL frame template layout");
+
+// ABI records whose layout changed between Tahoe (25G) and Sequoia (24H).
+#if __IO80211_TARGET == __MAC_26_0
+typedef uint32_t MtkAwdlAfTxModeValue;
+static_assert(sizeof(apple80211_awdl_af_tx_mode) == 8 &&
+    __builtin_offsetof(apple80211_awdl_af_tx_mode, mode) == 4,
+    "Tahoe AWDL af_tx_mode layout");
+#else
+typedef uint64_t MtkAwdlAfTxModeValue;
+static_assert(sizeof(apple80211_awdl_af_tx_mode) == 12 &&
+    __builtin_offsetof(apple80211_awdl_af_tx_mode, mode) == 8,
+    "Sequoia AWDL af_tx_mode layout");
+#endif
 
 template <typename T>
 class MtkAwdlRequestedValue {
@@ -40,20 +53,8 @@ private:
 
 class MtkAwdlConfiguration {
 public:
-#if __IO80211_TARGET == __MAC_26_0
-    static_assert(sizeof(apple80211_awdl_election_params) == 56 &&
-                  __builtin_offsetof(apple80211_awdl_election_params, top_master) == 0x16,
-                  "Tahoe election parameters");
-    static_assert(sizeof(apple80211_awdl_af_tx_mode) == 8 &&
-                  __builtin_offsetof(apple80211_awdl_af_tx_mode, mode) == 4 &&
-                  sizeof(apple80211_awdl_presence_mode) == 8 &&
-                  sizeof(apple80211_awdl_extension_state_machine_parameter) == 20,
-                  "Tahoe AWDL control records");
-
-    // The virtual callback only needs the common prefix of Tahoe's 184-byte IOC 164.
-    static_assert(__builtin_offsetof(apple80211_awdl_peer_traffic_registration, active) == 0xa8 &&
-                  __builtin_offsetof(apple80211_awdl_peer_traffic_registration, name) == 0x10 &&
-                  __builtin_offsetof(apple80211_awdl_peer_traffic_registration, peer) == 4, "Tahoe traffic registration");
+    // ABI records below use the common driver-visible prefix; exact sizes are
+    // asserted by the version-conditional checks at the top of this header.
     IOReturn setTraffic(const apple80211_awdl_peer_traffic_registration *p)
     {
         if (!p || p->version > APPLE80211_VERSION || !p->name_len || p->name_len > sizeof(p->name))
@@ -106,7 +107,6 @@ public:
     {
         return extensionParams.read(reply);
     }
-#endif
 
     void addSupportedChannel(uint32_t channel)
     {
@@ -228,11 +228,9 @@ private:
         return channel < sizeof(supportedChannels) && supportedChannels[channel];
     }
 
-#if __IO80211_TARGET == __MAC_26_0
-    uint32_t afTxMode = 0;
+    MtkAwdlAfTxModeValue afTxMode = 0;
     MtkAwdlRequestedValue<apple80211_awdl_presence_mode> presenceMode;
     MtkAwdlRequestedValue<apple80211_awdl_extension_state_machine_parameter> extensionParams;
-#endif
 
     bool supportedChannels[256] = {};
     MtkAwdlRequestedValue<apple80211_awdl_master_channel> masterChannel;

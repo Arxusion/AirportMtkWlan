@@ -29,7 +29,7 @@
 #include <kern/thread_call.h>
 
 #include "MtkMwx.hpp"
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkAwdlPeerIdentity.hpp>
 #endif
@@ -235,7 +235,7 @@ public:
     virtual SInt32 disableVirtualInterface(IO80211VirtualInterface *vif) override;
     bool isMT7922();
     IO80211VirtualInterface *getAwdlInterface() const { return fAwdlIf; }
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     void observeAwdlAction(mbuf_t, uint32_t channel, int32_t rssi);
     void observeAwdlData(mbuf_t, uint32_t channel, bool batch = false, uint64_t rxTimeUS = 0);
     void flushAwdlRx();

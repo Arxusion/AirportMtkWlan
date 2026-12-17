@@ -19,7 +19,7 @@
 #include "CountryLocale.hpp"
 #include "IOPCIEDeviceWrapper.hpp"
 #include <HAL/MtkNvramHelper.hpp>
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <HAL/MtkAwdlDiagnostics.hpp>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSDictionary.h>
@@ -37,7 +37,7 @@ OSDefineMetaClassAndStructors(CTimeout, OSObject)
 IO80211WorkQueue *_fWorkloop;
 IOCommandGate *_fCommandGate;
 
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 unsigned int mtk_awdl_diagnostics_armed;
 
 static bool readAwdlTuneBool(OSObject *obj, bool &out)
@@ -212,7 +212,7 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
 
 IOReturn AirportItlwm::setProperties(OSObject *properties)
 {
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     auto *dict = OSDynamicCast(OSDictionary, properties);
     auto *tuneObj = dict ? dict->getObject("MtkAwdlTune") : nullptr;
     const bool data = dict && dict->getObject("MtkArmAwdlIPv6");
@@ -586,7 +586,7 @@ bool AirportItlwm::init(OSDictionary *properties)
     XYLog("%s\n", __PRETTY_FUNCTION__);
     bool ret = super::init(properties);
     awdlSyncEnable = true;
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     awdlRegistrationLock = ret ? IOLockAlloc() : nullptr;
     if (ret && !awdlRegistrationLock)
         ret = false;
@@ -1157,7 +1157,7 @@ bool AirportItlwm::start(IOService *provider)
     setLinkStatus(kIONetworkLinkValid);
     if (TAILQ_EMPTY(&fHalService->get80211Controller()->ic_ess))
         fHalService->get80211Controller()->ic_flags |= IEEE80211_F_AUTO_JOIN;
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     {
         int no_awdl = 0;
         if (PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl))) {
@@ -1226,7 +1226,7 @@ void AirportItlwm::stop(IOService *provider)
     if (fNetIf)
         static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->stopWCL();
 #endif
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     if (awdlRegistrationLock) {
         IOLockLock(awdlRegistrationLock);
         awdlStopping = true;
@@ -1256,7 +1256,7 @@ void AirportItlwm::stop(IOService *provider)
 
 void AirportItlwm::free()
 {
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     if (awdlRegistrationLock) {
         IOLockFree(awdlRegistrationLock);
         awdlRegistrationLock = nullptr;
@@ -1791,7 +1791,7 @@ IOReturn AirportItlwm::getPacketFilters(const OSSymbol *group, UInt32 *filters) 
 SInt32 AirportItlwm::
 enableFeature(IO80211FeatureCode code, void *data)
 {
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     if (mtk_awdl_diagnostics_enabled())
         XYLog("AWDL diag: controller feature request code=%u\n", (unsigned)code);
 #endif
@@ -1875,7 +1875,7 @@ getCARD_CAPABILITIES(OSObject *object,
     PE_parse_boot_argn("-mtkawdl", &allow_awdl, sizeof(allow_awdl));
     PE_parse_boot_argn("-mtkrsdb", &allow_rsdb, sizeof(allow_rsdb));
 
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     const bool awdlProbe = mtk_awdl_diagnostics_enabled();
     bool dualBand = false;
     if (awdlProbe) {
@@ -2494,7 +2494,7 @@ void AirportItlwm::setPowerStateOn()
         pmPolicyMaker->acknowledgeSetPowerState();
 }
 
-#if !defined(MTK_NATIVE_AWDL) || !defined(AIRPORT_WCL) || __IO80211_TARGET != __MAC_26_0
+#if !defined(MTK_NATIVE_AWDL) || !defined(AIRPORT_WCL)
 __asm__(".globl __ZN23IO80211VirtualInterfaceC1EPK11OSMetaClass\n"
         ".set __ZN23IO80211VirtualInterfaceC1EPK11OSMetaClass, __ZN23IO80211VirtualInterfaceC2EPK11OSMetaClass\n");
 

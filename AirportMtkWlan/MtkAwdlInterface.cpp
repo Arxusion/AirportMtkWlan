@@ -1,11 +1,10 @@
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
-// The Tahoe ABI and Skywalk registration sequence are adapted from
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+// The ABI and Skywalk registration sequence are adapted from
 // ForbiddenItlwm (GPL-2.0), commit dc0f0bfe52b3318017e02c0b8ea7a84a40d7a61d.
 #include "AirportItlwmV2.hpp"
 #include "MtkAwdlInterface.hpp"
 #include "MtkLLWInterface.hpp"
-#include <Airport/macOS26/IO80211ManagementBuffer.h>
-#include <Airport/macOS26/IOSkywalkPacketView.h>
+#include <Airport/AWDLCompat.h>
 #include <HAL/MtkAwdlActionFrame.hpp>
 #include <HAL/Awdl/AWDLVisitPlan.hpp>
 #include <HAL/MtkAwdlDiagnostics.hpp>

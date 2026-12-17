@@ -1,8 +1,7 @@
 // Tahoe AWDL interface for registration and host-side configuration.
 #pragma once
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
-#include <Airport/macOS26/IO80211AWDLProtocol.h>
-#include <Airport/macOS26/IOSkywalkQueueFactories.h>
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+#include <Airport/AWDLCompat.h>
 #include "MtkAwdlConfiguration.hpp"
 #include "MtkAwdlNeighbors.hpp"
 #include <HAL/MtkAwdlAnnouncement.hpp>
