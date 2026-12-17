@@ -1,6 +1,15 @@
 # MT7921 AWDL port — Sequoia 15.8.3 (24H241), Intel
 
-Status: protocol ABI declarations and an isolated, compile-tested queue registration helper; the production factory does not call it. No new interface is registered. The existing Sequoia Issue #45 guard is intentional. This work does not warrant setting the AWDL capability bit or installing a new kext.
+Status: the AWDL ioctl ABI now matches Tahoe (the four records that the
+macOS15 headers had over-differentiated use the same on-wire layout on
+24H241), the companion/InfraInterface declarations are complete, and
+`mtkAwdlTahoeAbiMatches()` is remapped to the 24H241 `IO80211AWDLProtocol`
+vtable slots. Sequoia bring-up is explicit opt-in: the guard also requires
+`-mtkawdl=1`, so a default boot never publishes an untested `awdl0`. The
+non-Tahoe `createVirtualInterface` rejection guard (Issue #45) is intact for
+the default `MTK_WIFI_ONLY` build. What remains is hardware validation — the
+opt-in factory now compiles and links but has not been observed creating a
+working `awdl0`.
 
 ## Observations
 
@@ -36,4 +45,18 @@ At 25316 the Ethernet registration wrapper propagates the full network status; z
 
 ## Next bring-up gate
 
-Implement an explicitly opt-in Sequoia factory with the correct metaclass and matching init/attach/teardown. Validate the queue/pool registration ABI on 24H241 before publishing a BSD interface. Require successful unregister/recreate and uninterrupted infrastructure Wi-Fi, then peer discovery, link-local IPv6 over AWDL, and a real Finder transfer in both directions with matching hashes. Do not report success from name publication or a stubbed ioctl alone.
+Both `AIRPORT_OS=sequoia AWDL=1` and `AIRPORT_OS=tahoe AWDL=1` build clean.
+The Sequoia guard is remapped to the 24H241 vtable (destructor 0, wakeFlags
+299, setCCA 380, statsDump 420, updateInterfaceDataStats 453, RESERVED15 499,
+pure 500/562, null sentinel 563) and every referenced symbol is exported by
+24H241, so the kext still loads. `initializeNetwork()` drives the native
+1428-byte MTU registration through `MtkSequoiaAwdl::registerQueues()`.
+
+To exercise it, build with `AWDL=1`, install the Sequoia kext, and add
+`-mtkawdl=1` to the boot args (a bare `-mtkawdl` leaves the flag at zero, the
+same convention as `-mtknoawdl`). Confirm `MtkAwdlStage` reaches
+`registered`/`link-requested`, an `awdl0` appears, and infrastructure Wi-Fi
+stays up. Then validate peer discovery, link-local IPv6 over AWDL, and a real
+Finder transfer in both directions with matching hashes. Do not report success
+from name publication or a stubbed ioctl alone; if the guard returns false the
+build is safe but AWDL stays off.
