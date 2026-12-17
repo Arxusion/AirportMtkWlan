@@ -17,9 +17,14 @@ assert "#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && __IO80211_TARGET 
     "createVirtualInterface does not gate out non-Tahoe AIRPORT_WCL AWDL virtual interfaces"
 )
 
-# 3. Skywalk interface must return unsupported / stubbed RSDB on non-Tahoe AIRPORT_WCL.
-assert SKYWALK_CPP.count("#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && __IO80211_TARGET != __MAC_26_0)") >= 2, (
-    "AirportItlwmSkywalkInterface must reject setVIRTUAL_IF_CREATE and stub getAWDL_RSDB_CAPS on Sequoia WCL"
+# 3. The Skywalk interface rejects AWDL only on the non-native (MTK_WIFI_ONLY)
+#    build. Native AWDL builds (Tahoe and Sequoia) route through MtkAWDLInterface,
+#    not the bare IO80211VirtualInterface that Issue #45 warned about.
+assert SKYWALK_CPP.count("#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && !defined(MTK_NATIVE_AWDL))") >= 2, (
+    "AirportItlwmSkywalkInterface must gate AWDL creation on the native AWDL stack"
+)
+assert SKYWALK_CPP.count("#elif defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)") >= 2, (
+    "AirportItlwmSkywalkInterface must route native AWDL builds to MtkAWDLInterface"
 )
 
 print("PASS: Sequoia WCL Full-Suite AWDL rejection guards verified")
