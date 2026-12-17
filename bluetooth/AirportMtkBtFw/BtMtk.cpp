@@ -10,6 +10,7 @@
 #include "Log.h"
 #include "FwData.h"
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 
 #define super OSObject
 OSDefineMetaClassAndStructors(BtMtk, OSObject)
@@ -525,6 +526,58 @@ bool BtMtk::verifyHciController()
         }
     }
     XYLog("HCI handoff verified: Reset, Read Local Version, Read BD_ADDR\n");
+
+    /*
+     * Linux le_init4 hci_le_set_default_phy_sync: enable LE 2M PHY as the
+     * default connection PHY (HCI_OP_LE_SET_DEFAULT_PHY 0x2031, tx/rx = 1M|2M,
+     * all_phys = 0). Opt-in via -mtkbt2mphy because on some peers (e.g. Huawei
+     * P70) the 2M link degrades (90 -> 28 KB/s) from antenna-sharing
+     * coexistence and 2M's lower coding gain. 2M is a connection-layer default
+     * PHY, independent of scanning; sent after the HCI Reset so it is not
+     * cleared. bluetoothd inherits it unless it re-resets the controller.
+     */
+    int want2m = 0;
+    if (PE_parse_boot_argn("-mtkbt2mphy", &want2m, sizeof(want2m)) && want2m) {
+        struct __attribute__((packed)) {
+            HciCommandHdr hdr;
+            u8 params[3];
+        } phy {};
+        phy.hdr.opcode = OSSwapHostToLittleInt16(HCI_OP_LE_SET_DEFAULT_PHY);
+        phy.hdr.len = 3;
+        phy.params[0] = 0x00;                                   /* all_phys */
+        phy.params[1] = HCI_LE_SET_PHY_1M | HCI_LE_SET_PHY_2M;  /* tx */
+        phy.params[2] = HCI_LE_SET_PHY_1M | HCI_LE_SET_PHY_2M;  /* rx */
+        IOReturn phyResult = m_pUSBDeviceController->sendHCIRequest(&phy.hdr, HCI_CMD_TIMEOUT);
+        if (phyResult != kIOReturnSuccess) {
+            XYLog("LE Set Default PHY(2M) send failed: 0x%x\n", phyResult);
+        } else {
+            /* Drain the Command Complete so bluetoothd's event queue starts clean. */
+            uint64_t phyDeadline = 0;
+            clock_interval_to_deadline(HCI_CMD_TIMEOUT, kMillisecondScale, &phyDeadline);
+            for (;;) {
+                uint64_t now = 0, remaining = 0;
+                clock_get_uptime(&now);
+                if (now >= phyDeadline)
+                    break;
+                absolutetime_to_nanoseconds(phyDeadline - now, &remaining);
+                u8 event[260] {};
+                u32 length = 0;
+                IOReturn er = m_pUSBDeviceController->interruptPipeRead(
+                    event, sizeof(event), &length, (u32)(remaining / 1000000 + 1));
+                if (er != kIOReturnSuccess)
+                    break;
+                if (length >= sizeof(HciEventHdr) && event[0] == HCI_EV_CMD_COMPLETE) {
+                    HciResponse *reply = (HciResponse *)event;
+                    if (OSSwapLittleToHostInt16(reply->opcode) == HCI_OP_LE_SET_DEFAULT_PHY) {
+                        XYLog("LE Set Default PHY(1M|2M) status=0x%02x\n", reply->data[0]);
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        XYLog("LE 2M PHY disabled (default 1M); enable with -mtkbt2mphy\n");
+    }
     return true;
 }
 

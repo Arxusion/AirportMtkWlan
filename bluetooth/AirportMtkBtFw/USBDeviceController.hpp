@@ -58,6 +58,7 @@ public:
     IOReturn controlRequest(uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
                             void *data, uint16_t length, uint32_t timeout);
     
+    static IOReturn readDeviceWMTEvent(IOUSBHostDevice *dev, IOService *client, void *buf, uint32_t bufSize, uint32_t *size, uint32_t timeout);
     IOReturn readWMTEvent(void *buf, uint32_t bufSize, uint32_t *size, uint32_t timeout);
     
     const char* stringFromReturn(IOReturn code);

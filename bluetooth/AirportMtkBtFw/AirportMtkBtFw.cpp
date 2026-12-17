@@ -299,10 +299,8 @@ void AirportMtkBtFw::systemWillShutdown(IOOptionBits specifier)
         specifier == kIOMessageSystemWillRestart) {
         IOUSBHostDevice *dev = OSDynamicCast(IOUSBHostDevice, getProvider());
         if (dev) {
-            bool opened = dev->isOpen(this);
-            if (!opened)
-                opened = (dev->open(this) == kIOReturnSuccess);
-            if (opened) {
+            const bool alreadyOpen = dev->isOpen(this);
+            if (alreadyOpen || dev->open(this)) {
                 /* HCI WMT: opcode 0xFC6F, dir=1, op=FUNC_CTRL(6), flag=0,
                    dlen=2, param=0 (disable BT protocol). */
                 uint8_t cmd[9] = { 0x6F, 0xFC, 0x06, 0x01, 0x06, 0x02, 0x00, 0x00, 0x00 };
@@ -316,9 +314,21 @@ void AirportMtkBtFw::systemWillShutdown(IOOptionBits specifier)
                 uint32_t actual = 0;
                 IOReturn rv = dev->deviceRequest(this, req, cmd, actual, 2000);
                 XYLog("BT shutdown disable: rv=0x%x actual=%u\n", rv, actual);
-                dev->close(this);
+                if (rv == kIOReturnSuccess && actual == sizeof(cmd)) {
+                    uint8_t evt[64] {};
+                    actual = 0;
+                    rv = USBDeviceController::readDeviceWMTEvent(dev, this, evt, sizeof(evt), &actual, 500);
+                    // Short FUNC_CTRL reply (flag), or extended reply (BE status).
+                    const bool ack = rv == kIOReturnSuccess && evt[0] == HCI_EV_WMT &&
+                        evt[1] + 2U == actual && evt[2] == 2 && evt[3] == BTMTK_WMT_FUNC_CTRL &&
+                        evt[5] == 0 && ((actual == 7 && evt[4] == 1 && evt[6] == 0) ||
+                        (actual == 9 && evt[4] == 3 && evt[7] == 4 && evt[8] == 4));
+                    XYLog("BT shutdown FUNC_CTRL reply: ack=%d rv=0x%x len=%u\n", ack, rv, actual);
+                }
+                if (!alreadyOpen)
+                    dev->close(this);
             } else {
-                XYLog("BT shutdown: device not openable (owned by bluetoothd)\n");
+                XYLog("BT shutdown: could not open device; disable skipped\n");
             }
         }
     }

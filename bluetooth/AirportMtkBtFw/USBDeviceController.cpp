@@ -370,6 +370,13 @@ controlRequest(uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue, uint16_
 IOReturn USBDeviceController::
 readWMTEvent(void *buf, uint32_t bufSize, uint32_t *size, uint32_t timeout)
 {
+    return readDeviceWMTEvent(m_pDevice, m_pClient, buf, bufSize, size, timeout);
+}
+
+IOReturn USBDeviceController::
+readDeviceWMTEvent(IOUSBHostDevice *dev, IOService *client, void *buf, uint32_t bufSize,
+                   uint32_t *size, uint32_t timeout)
+{
     if (!buf || bufSize == 0) {
         return kIOReturnBadArgument;
     }
@@ -390,7 +397,7 @@ readWMTEvent(void *buf, uint32_t bufSize, uint32_t *size, uint32_t timeout)
     while (true) {
         actualLength = 0;
         memset(tmp, 0, sizeof(tmp));
-        IOReturn ret = m_pDevice->deviceRequest(m_pClient, request, tmp, actualLength, 100);
+        IOReturn ret = dev->deviceRequest(client, request, tmp, actualLength, 100);
         if (ret != kIOReturnSuccess && ret != kIOReturnTimeout) {
             return ret;
         }
