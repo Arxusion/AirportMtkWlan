@@ -3875,7 +3875,6 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         setProperty("MtkAwdlPeerWtblProfile", lastCompletions.peerWtblProfile, 32);
         peerFirmwareBaseline = lastCompletions.verifiedServiceSent;
     }
-    setRunningState(false);
     setProperty("MtkAwdlOffchanTxHeld", offchanTxHeld, 32);
     setProperty("MtkAwdlOffchanTxFlushed", offchanTxFlushed, 32);
     setProperty("MtkAwdlAwStartPosted", awStartPosted, 32);
@@ -3916,24 +3915,17 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         if (wantLLW && llwCall) thread_call_enter(llwCall);
         IOLockUnlock(llwLock);
     }
-    stage("registered");
+    // 24H241 native order: publish with the bus (registerService(2)) while the
+    // interface is still running, then clear running state. Reversing this (or
+    // passing 0) leaves attachToDataLinkLayer with a not-running interface, so
+    // the BSD ifnet is never created and getIfnet() stays null.
 #if __IO80211_TARGET == __MAC_26_0
     registerService();
 #else
-    {
-        // 24H241: registerEthernetInterface builds the Skywalk queue set but
-        // does not publish the BSD ifnet. The working Ethernet wrapper
-        // (AirportItlwmEthernetInterface) calls prepareBSDInterface() before
-        // registerService(); mirror that so awdl0 reaches the BSD stack.
-        ifnet_t ifp = getIfnet();
-        setProperty("MtkAwdlIfnetPresent", ifp != nullptr);
-        const IOReturn bsd = ifp ? prepareBSDInterface(ifp, 0) : kIOReturnNotReady;
-        setProperty("MtkAwdlPrepareBSDResult", static_cast<UInt32>(bsd), 32);
-        IOLog("MTK AWDL: prepareBSDInterface(ifnet=%p) -> 0x%x\n", ifp,
-              static_cast<unsigned>(bsd));
-    }
-    registerService();
+    registerService(2);
 #endif
+    setRunningState(false);
+    stage("registered");
     return kIOReturnSuccess;
 }
 #endif
