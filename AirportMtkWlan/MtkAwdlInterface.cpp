@@ -3917,7 +3917,23 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         IOLockUnlock(llwLock);
     }
     stage("registered");
+#if __IO80211_TARGET == __MAC_26_0
     registerService();
+#else
+    {
+        // 24H241: registerEthernetInterface builds the Skywalk queue set but
+        // does not publish the BSD ifnet. The working Ethernet wrapper
+        // (AirportItlwmEthernetInterface) calls prepareBSDInterface() before
+        // registerService(); mirror that so awdl0 reaches the BSD stack.
+        ifnet_t ifp = getIfnet();
+        setProperty("MtkAwdlIfnetPresent", ifp != nullptr);
+        const IOReturn bsd = ifp ? prepareBSDInterface(ifp, 0) : kIOReturnNotReady;
+        setProperty("MtkAwdlPrepareBSDResult", static_cast<UInt32>(bsd), 32);
+        IOLog("MTK AWDL: prepareBSDInterface(ifnet=%p) -> 0x%x\n", ifp,
+              static_cast<unsigned>(bsd));
+    }
+    registerService();
+#endif
     return kIOReturnSuccess;
 }
 #endif

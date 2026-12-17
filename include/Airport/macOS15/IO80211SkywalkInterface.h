@@ -207,6 +207,8 @@ public:
     void setLowLatencyEnabled(bool);
     void setInitMacAddress(ether_addr &);
     void setParentInterface(class IO80211VirtualInterface *);
+    // 24H241 exports this non-virtual (__ZN23IO80211SkywalkInterface8getIfnetEv).
+    struct __ifnet *getIfnet();
 };
 static_assert(sizeof(IO80211SkywalkInterface) == 0x118, "WCL ABI size");
 #endif
