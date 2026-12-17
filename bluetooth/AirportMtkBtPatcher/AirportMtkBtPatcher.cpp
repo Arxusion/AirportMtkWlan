@@ -231,12 +231,13 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
          */
         if (!gExtScanDiag) {
         // 1. Disable Extended Scanning (stock MT7922 returns 0 scan reports with extended scan enabled)
-        //    48 8b 08 48 89 c7 ff 91 a8 09 00 00 41 89 c6 88 05
+        //    48 8b 08 48 89 c7 ff 91 a8 09 00 00 89 c3 88 05 5d
         //    Replace callq *0x9a8(%rcx) -> xorl %eax, %eax; nop*4
+        //    (bluetoothd 5.5.2641: the post-call mov is 89 c3 / mov %eax,%ebx, not 41 89 c6)
         static constexpr uint8_t kExtScanFind[] = {
             0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
             0xff, 0x91, 0xa8, 0x09, 0x00, 0x00,
-            0x41, 0x89, 0xc6, 0x88, 0x05
+            0x89, 0xc3, 0x88, 0x05, 0x5d
         };
         static constexpr uint8_t kScanCallZeroRepl[] = {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -255,11 +256,12 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
         }
 
         // 2. Disable Scan Enhancements VSC (stock MT7922 returns STATUS 3601 on Apple SRS Scan Enhancement VSC)
-        //    48 8b 08 48 89 c7 ff 91 d8 09 00 00 41 89 c6 88 05
-        //    Replace callq *0x9d8(%rcx) -> xorl %eax, %eax; nop*4
+        //    48 8b 08 48 89 c7 ff 91 c8 09 00 00 41 89 c6 88 05
+        //    Replace callq *0x9c8(%rcx) -> xorl %eax, %eax; nop*4
+        //    (bluetoothd 5.5.2641: vtable slot moved 0x9d8 -> 0x9c8)
         static constexpr uint8_t kScanEnhFind[] = {
             0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
-            0xff, 0x91, 0xd8, 0x09, 0x00, 0x00,
+            0xff, 0x91, 0xc8, 0x09, 0x00, 0x00,
             0x41, 0x89, 0xc6, 0x88, 0x05
         };
         if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
@@ -280,7 +282,7 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
         static constexpr uint8_t kEnhConnFind[] = {
             0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
             0xff, 0x91, 0xb0, 0x09, 0x00, 0x00,
-            0x41, 0x89, 0xc6, 0x88, 0x05
+            0x41, 0x88, 0x84, 0x24, 0x10
         };
         if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
                 kEnhConnFind, sizeof(kEnhConnFind), nullptr, 0,
