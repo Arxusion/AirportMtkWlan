@@ -3781,12 +3781,21 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     workLoop->retain();
 
     stage("allocating-pools");
+    // Sequoia (XNU 11417) refuses quantum-pool metadata for a network interface
+    // (kern_nexus_controller_alloc_net_provider_instance -> EINVAL), so awdl0 is
+    // never attached. Type 1 makes a packet pool, as Apple's own drivers use;
+    // Tahoe keeps the type 0 every Tahoe test ran with.
+#if __IO80211_TARGET == __MAC_15_2
+    const UInt32 poolType = 1;
+#else
+    const UInt32 poolType = 0;
+#endif
     auto createPool = [&](const char *name, const uint32_t *sizes, size_t sizeCount,
                           uint32_t &allocatedCount) -> IOSkywalkPacketBufferPool * {
         for (size_t i = 0; i < sizeCount; ++i) {
             const uint32_t count = sizes[i];
             const IOSkywalkPacketBufferPool::PoolOptions opts = {count, count, 2048, 1, 4096, 0, 0};
-            if (auto *pool = IOSkywalkPacketBufferPool::withName(name, this, 0, &opts)) {
+            if (auto *pool = IOSkywalkPacketBufferPool::withName(name, this, poolType, &opts)) {
                 allocatedCount = count;
                 return pool;
             }
@@ -3875,6 +3884,7 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         setProperty("MtkAwdlPeerWtblProfile", lastCompletions.peerWtblProfile, 32);
         peerFirmwareBaseline = lastCompletions.verifiedServiceSent;
     }
+    setRunningState(false);
     setProperty("MtkAwdlOffchanTxHeld", offchanTxHeld, 32);
     setProperty("MtkAwdlOffchanTxFlushed", offchanTxFlushed, 32);
     setProperty("MtkAwdlAwStartPosted", awStartPosted, 32);
@@ -3915,17 +3925,8 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         if (wantLLW && llwCall) thread_call_enter(llwCall);
         IOLockUnlock(llwLock);
     }
-    // 24H241 native order: publish with the bus (registerService(2)) while the
-    // interface is still running, then clear running state. Reversing this (or
-    // passing 0) leaves attachToDataLinkLayer with a not-running interface, so
-    // the BSD ifnet is never created and getIfnet() stays null.
-#if __IO80211_TARGET == __MAC_26_0
-    registerService();
-#else
-    registerService(2);
-#endif
-    setRunningState(false);
     stage("registered");
+    registerService();
     return kIOReturnSuccess;
 }
 #endif

@@ -28,7 +28,14 @@ bool MtkLLWInterface::setup(IOWorkLoop *wl, const ether_addr &mac)
     loop = wl;
     loop->retain();
     IOSkywalkPacketBufferPool::PoolOptions opts = {1024, 1024, 2048, 1, 4096, 0, 0};
-    pool = IOSkywalkPacketBufferPool::withName("MtkLLWPool", this, 0, &opts);
+    // Sequoia refuses quantum-pool metadata for a network interface; use a
+    // packet pool (type 1) so llw0 attaches, matching the AWDL interface.
+#if __IO80211_TARGET == __MAC_15_2
+    const UInt32 poolType = 1;
+#else
+    const UInt32 poolType = 0;
+#endif
+    pool = IOSkywalkPacketBufferPool::withName("MtkLLWPool", this, poolType, &opts);
     if (!pool) return false;
     queues[0] = itlMakeTxSubmission(pool, 64, 0, this, submit, this, 0);
     queues[1] = itlMakeRxCompletion(pool, 128, 0, this,
