@@ -132,6 +132,13 @@ static KernelPatcher::KextInfo AirportMtkBtPatcher_IOUsbHostInfo {
 
 static IONotifier *gUsbIfNotifier = nullptr;
 static bool gSkipMt7921Srs = false;
+// Diagnostic opt-in (-mtkbtextscan): skip the legacy-scan/legacy-connection
+// forcing patches so bluetoothd runs its native LE extended scan, and hex-dump
+// the LE scan/connection HCI commands so the extended-scan parameters
+// (interval/window/filter_policy/PHY) can be compared against Linux
+// hci_le_set_ext_scan_param_sync. Default off; the stock MT7922 returns 0
+// scan reports with extended scan so discovery will be broken while enabled.
+static bool gExtScanDiag = false;
 static IOLock *gHciStateLock = nullptr;
 
 static void setUsbVidPidProperties(IOService *svc)
@@ -215,6 +222,14 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
             SYSLOG(DRV_NAME, "[CS] Patched BlueTool SkipBluetoothAutomaticFirmwareUpdate");
         }
     } else if (strcmp(path + 10, "bluetoothd") == 0) {
+        /*
+         * -mtkbtextscan diagnostic mode: skip every legacy-scan forcing patch so
+         * bluetoothd drives the native LE extended scan (0x2041/0x2042) and
+         * extended connection (0x2043). Used to capture why the MTK firmware
+         * returns 0 scan reports with extended scan; discovery is broken while
+         * this flag is set. Default (flag absent) keeps the working legacy path.
+         */
+        if (!gExtScanDiag) {
         // 1. Disable Extended Scanning (stock MT7922 returns 0 scan reports with extended scan enabled)
         //    48 8b 08 48 89 c7 ff 91 a8 09 00 00 41 89 c6 88 05
         //    Replace callq *0x9a8(%rcx) -> xorl %eax, %eax; nop*4
@@ -283,6 +298,7 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
                 kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
             SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableEnhancedConnectionsV2");
         }
+        }  // !gExtScanDiag (legacy-scan forcing)
 
         // 3. Allow MtkLoadRomPatch to return 0 instead of 0x72 when /etc/bluetool/BT_RAM_CODE_MT7922*
         //    is not present on disk (firmware is already loaded by SimpleMtkBtFw/AirportMtkBtFw).
@@ -528,6 +544,9 @@ bool CAirportMtkBtPatcher::init()
     DBGLOG(DRV_NAME, "%s", __PRETTY_FUNCTION__);
     callbackMtkBtPatcher = this;
     gSkipMt7921Srs = checkKernelArgument("-mtkbtno7921srs");
+    gExtScanDiag = checkKernelArgument("-mtkbtextscan");
+    if (gExtScanDiag)
+        SYSLOG(DRV_NAME, "[DIAG] -mtkbtextscan enabled: native ext scan + HCI hex trace");
     if (!gHciStateLock)
         gHciStateLock = IOLockAlloc();
     if (getKernelVersion() < KernelVersion::Monterey) {
@@ -674,6 +693,10 @@ const uint8_t randomAddressHci[9] = {0x05, 0x20, 0x06, 0x94, 0x50, 0x64, 0xD0, 0
 #define HCI_OP_LE_CLEAR_ADV_SETS        0x203D
 #define HCI_OP_LE_SET_EXT_SCAN_PARAMS   0x2041
 #define HCI_OP_LE_SET_EXT_SCAN_ENABLE   0x2042
+#define HCI_OP_LE_CREATE_CONN           0x200D
+#define HCI_OP_LE_EXT_CREATE_CONN       0x2043
+#define HCI_OP_LE_SET_PHY               0x2032
+#define HCI_OP_LE_SET_DATA_LEN          0x2022
 
 struct MtkAdvHandleState {
     uint8_t ownAddrType;
@@ -722,6 +745,14 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     const bool isOutHciReq = ((request.bmRequestType & 0xE0) == 0x20) &&
                              request.bRequest == 0 &&
                              isTargetMtkBtHostDevice(that);
+    // -mtkbtextscan: log every HCI (bRequest == 0) control request that reaches
+    // the patcher, with its data/descriptor state, so we can see whether the LE
+    // scan/connection commands are issued at all and why the HCI peek is skipped.
+    if (gExtScanDiag && request.bRequest == 0) {
+        btPatchLog("REQ bmReq=0x%02x wLen=%u data=%p desc=%p target=%d\n",
+                   request.bmRequestType, request.wLength, data, descriptor,
+                   isTargetMtkBtHostDevice(that) ? 1 : 0);
+    }
     if (isOutHciReq) {
         if (data == nullptr) {
             if (descriptor != nullptr) {
@@ -762,8 +793,31 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     }
 
     if (hdr && hdrLen >= 3) {
-        btPatchLog("HCI op=0x%04x len=%u bmReq=0x%02x\n",
-                   hdr->opcode, hdr->len, request.bmRequestType);
+        // In diagnostic mode suppress the 0xFC6F (WMT event read) flood so the
+        // LE scan/connection DIAG entries below survive in the 16 KiB ring.
+        if (!gExtScanDiag || hdr->opcode != 0xFC6F)
+            btPatchLog("HCI op=0x%04x len=%u bmReq=0x%02x\n",
+                       hdr->opcode, hdr->len, request.bmRequestType);
+        // -mtkbtextscan: hex-dump the first HCI commands (bounded) so the native
+        // extended-scan / WMT-vendor-scan parameters can be captured and compared
+        // against Linux hci_le_set_ext_scan_param_sync. Logging every command
+        // (not just LE opcodes) reveals whether MTK uses WMT vendor scan.
+        static uint32_t sDiagHexCount = 0;
+        if (gExtScanDiag && sDiagHexCount < 80) {
+            ++sDiagHexCount;
+            static const char kHexDig[] = "0123456789abcdef";
+            const uint8_t *raw = reinterpret_cast<const uint8_t *>(hdr);
+            char hex[24 * 3 + 1];
+            uint32_t n = hdrLen < 24 ? hdrLen : 24;
+            uint32_t p = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                hex[p++] = ' ';
+                hex[p++] = kHexDig[raw[i] >> 4];
+                hex[p++] = kHexDig[raw[i] & 0xF];
+            }
+            hex[p] = 0;
+            btPatchLog("DIAG op=0x%04x len=%u:%s\n", hdr->opcode, hdrLen, hex);
+        }
         bool doHexLog = false;
         uint32_t logSeq = 0;
         bool needSendRandomAddr = false;
