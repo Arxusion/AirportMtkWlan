@@ -526,6 +526,7 @@ struct mwx_hw_capa {
 	int8_t		has_6ghz;
 	uint8_t		antenna_mask;
 	uint8_t		num_streams;
+	uint64_t	chip_cap;	/* MT_NIC_CAP_CHIP_CAP; bit3 = WF_RF_PIN_CTRL */
 };
 
 struct mwx_node {
@@ -1398,12 +1399,23 @@ mwx_init_hw(struct ifnet *ifp)
 	MWX_DEV_LOG(sc, "init rate txpower ok\n");
 
 	/*
-	 * NOTE: mt7921_mcu_wf_rf_pin_ctrl(WF_RF_PIN_INIT) was tried here to route
-	 * the shared 2.4GHz antenna to BT, but on this MT7921 combo it wedged the
-	 * BT controller (State Off, HCI Revision 0000, firmware never loaded) and
-	 * changed the reported Chipset to SRS_7923, so it was reverted. BT RX
-	 * range must be addressed a different way.
+	 * Route the shared 2.4GHz antenna to BT via WF_RF_PIN_CTRL (MCU 0xbd),
+	 * mirroring Linux __mt7921_start(). Gated on chip_cap bit3
+	 * (MT792x_CHIP_CAP_WF_RF_PIN_CTRL_EVT_EN): sending it on a chip that does
+	 * not advertise the capability wedges the BT controller (State Off, HCI
+	 * Revision 0000, SRS_7923). The INIT action is fire-and-forget in Linux,
+	 * matching mwx_mcu_send_msg().
 	 */
+	if (sc->sc_capa.chip_cap & 0x8) {
+		int pinRv = mwx_mcu_wf_rf_pin_ctrl(sc, 0 /* WF_RF_PIN_INIT */);
+		MWX_DEV_LOG(sc,
+		    "WF_RF_PIN_CTRL INIT sent chip_cap=0x%016llx rv=%d\n",
+		    (unsigned long long)sc->sc_capa.chip_cap, pinRv);
+	} else {
+		MWX_DEV_LOG(sc,
+		    "WF_RF_PIN_CTRL skipped (chip_cap bit3 unset, 0x%016llx)\n",
+		    (unsigned long long)sc->sc_capa.chip_cap);
+	}
 
 	mt7921_mac_reset_counters(sc);
 	MWX_DEV_LOG(sc, "init counters reset\n");
@@ -8055,6 +8067,24 @@ mt7921_mcu_get_nic_capability(struct mwx_softc *sc)
 			sc->sc_capa.antenna_mask = (1U << cap->nss) - 1;
 			sc->sc_capa.has_2ghz = cap->hw_path & 0x01;
 			sc->sc_capa.has_5ghz = cap->hw_path & 0x02;
+			break;
+		case MT_NIC_CAP_CHIP_CAP:
+			/*
+			 * 8-byte chip capability bitmask. bit3
+			 * (MT792x_CHIP_CAP_WF_RF_PIN_CTRL_EVT_EN) gates the
+			 * WF_RF_PIN_CTRL MCU command that routes the shared 2.4GHz
+			 * antenna to BT. Sending it on a chip without the bit wedges
+			 * the BT controller, so capture the mask and only send when
+			 * Linux would.
+			 */
+			if (len >= sizeof(uint64_t)) {
+				memcpy(&sc->sc_capa.chip_cap,
+				    mtod(m, caddr_t), sizeof(uint64_t));
+				MWX_DEV_LOG(sc,
+				    "NIC cap chip_cap=0x%016llx WF_RF_PIN_CTRL=%d\n",
+				    (unsigned long long)sc->sc_capa.chip_cap,
+				    !!(sc->sc_capa.chip_cap & 0x8));
+			}
 			break;
 		case MT_NIC_CAP_TX_RESOURCE:
 			/* unused on PCIe devices */
