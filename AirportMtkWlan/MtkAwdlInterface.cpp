@@ -1430,9 +1430,12 @@ void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *sou
         uint32_t startTsfBE;
         apple80211_channel channel;
     } event = {};
-    static_assert(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START == 41 && sizeof(AwStart) == 36 &&
+    // 24H241 numbers this event 42; 25G332 numbers it 41. The record layout
+    // is identical on both.
+    static_assert((APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START == 42 ||
+        APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START == 41) && sizeof(AwStart) == 36 &&
         __builtin_offsetof(AwStart, topMaster) == 14 && __builtin_offsetof(AwStart, startTsfBE) == 20 &&
-        __builtin_offsetof(AwStart, channel) == 24, "25G332 AW start event layout");
+        __builtin_offsetof(AwStart, channel) == 24, "AWDL availability-window-start event layout");
     constexpr uint8_t zero[6] = {};
     auto valid = [&](const uint8_t *mac) { return !(mac[0] & 1) && memcmp(mac, zero, 6); };
     const auto *local = reinterpret_cast<const uint8_t *>(&self->appliedHardwareMac);

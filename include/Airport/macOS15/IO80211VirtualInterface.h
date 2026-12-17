@@ -85,6 +85,9 @@ private: virtual void _vif_0f00() __asm__("__ZN23IO80211VirtualInterface22trigge
 private: virtual void _vif_0f08() __asm__("__ZN23IO80211VirtualInterface14p2pMulticastTxEPP20IO80211NetworkPacketj"); public:
 private: virtual void _vif_0f10() __asm__("__ZN23IO80211VirtualInterface25sendPendingPacketsToStackEPP20IO80211NetworkPacketj"); public:
 private: virtual void _vif_0f18() __asm__("__ZN23IO80211VirtualInterface18freePendingPacketsEPP20IO80211NetworkPacketj"); public:
+    // 24H241 exports this non-virtual companion setter (no vtable slot);
+    // mangled __ZN23IO80211VirtualInterface38setCompanionLowLatencySkywalkInterfaceEP23IO80211SkywalkInterface.
+    void setCompanionLowLatencySkywalkInterface(IO80211SkywalkInterface *);
 private: virtual void _vif_0f20() __asm__("__ZN23IO80211VirtualInterface33_RESERVEDIO80211VirtualInterface0Ev"); public:
 private: virtual void _vif_0f28() __asm__("__ZN23IO80211VirtualInterface33_RESERVEDIO80211VirtualInterface1Ev"); public:
 private: virtual void _vif_0f30() __asm__("__ZN23IO80211VirtualInterface33_RESERVEDIO80211VirtualInterface2Ev"); public:

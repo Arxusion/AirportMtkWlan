@@ -10,18 +10,11 @@ static_assert(sizeof(apple80211_awdl_sync_frame_template) == 16 &&
     __builtin_offsetof(apple80211_awdl_sync_frame_template, payload) == 8,
     "AWDL frame template layout");
 
-// ABI records whose layout changed between Tahoe (25G) and Sequoia (24H).
-#if __IO80211_TARGET == __MAC_26_0
+// 24H241 and 25G share the 8-byte AF-TX-mode record (u32 version + u32 mode).
 typedef uint32_t MtkAwdlAfTxModeValue;
 static_assert(sizeof(apple80211_awdl_af_tx_mode) == 8 &&
     __builtin_offsetof(apple80211_awdl_af_tx_mode, mode) == 4,
-    "Tahoe AWDL af_tx_mode layout");
-#else
-typedef uint64_t MtkAwdlAfTxModeValue;
-static_assert(sizeof(apple80211_awdl_af_tx_mode) == 12 &&
-    __builtin_offsetof(apple80211_awdl_af_tx_mode, mode) == 8,
-    "Sequoia AWDL af_tx_mode layout");
-#endif
+    "AWDL af_tx_mode layout");
 
 template <typename T>
 class MtkAwdlRequestedValue {

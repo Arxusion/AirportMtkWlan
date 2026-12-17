@@ -267,7 +267,13 @@ void MtkAWDLInterface::llwWorker(void *context, void *)
     }
     if (child->getBSDInterface()) {
         child->reportLinkStatus(3, 0x80);
+#if __IO80211_TARGET == __MAC_26_0
         child->setLinkState(kIO80211NetworkLinkUp, 0, false, 0, 0);
+#else
+        // 24H241 setLinkState(IO80211LinkState, uint, bool, uint) has no
+        // trailing options word.
+        child->setLinkState(kIO80211NetworkLinkUp, 0, false, 0);
+#endif
         a->setProperty("MtkLLWStatus", "link requested");
     } else {
         a->setProperty("MtkLLWStatus", "BSD attach timeout");
