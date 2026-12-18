@@ -214,13 +214,19 @@ struct State {
             accepts(dataChannel);
         const bool data = accepts(lastAwayChannel) && lastAwayData && now - lastAwayData < 2000000 &&
             (!sessionTarget || lastAwayChannel == dataChannel);
+        // A receive transfer can run on a peer channel that is not one of the
+        // social channels we accept for discovery (for example the infra
+        // channel). Latch the away-data boost on any recent away RX/TX, or the
+        // schedule stays at the 60/250 discovery cadence and caps AirDrop at
+        // ~19 Mbps even though the radio is 80 MHz.
+        const bool recentAwayData = lastAwayData && now - lastAwayData < 2000000;
         if (urgent) target = urgentChannel;
         else if (sessionTarget) target = dataChannel;
         else if (data) target = lastAwayChannel;
         else if (phase != Phase::Home && memchr(slots, away, sizeof(slots)) && accepts(away))
             target = away;
 
-        const bool boost = discoveryBoost || urgent || data || sessionTarget;
+        const bool boost = discoveryBoost || urgent || data || sessionTarget || recentAwayData;
         const bool busyInfra = infraBusy(now);
         // Including two 9 ms moves, the boosted cadence covers the 3+2-slot discovery
         // sequence across all 32/32 phases in at most two visits while leaving ~60% for
@@ -235,12 +241,12 @@ struct State {
         uint16_t dwell = dwellMs;
         uint16_t gap = homeMs;
         if (boost) {
-            if (busyInfra && !urgent && !data) {
+            if (busyInfra && !urgent && !data && !recentAwayData) {
                 if (!dwellTuned) dwell = 120;
                 if (!homeTuned) gap = 1000;
             } else {
                 if (!dwellTuned) dwell = 270;
-                if (!homeTuned) gap = lastSweepBoosted && !urgent && !data ? 420 : 100;
+                if (!homeTuned) gap = lastSweepBoosted && !urgent && !data && !recentAwayData ? 420 : 100;
             }
         } else if (busyInfra) {
             if (!dwellTuned) dwell = 50;

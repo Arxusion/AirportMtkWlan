@@ -60,3 +60,44 @@ stays up. Then validate peer discovery, link-local IPv6 over AWDL, and a real
 Finder transfer in both directions with matching hashes. Do not report success
 from name publication or a stubbed ioctl alone; if the guard returns false the
 build is safe but AWDL stays off.
+
+## AirDrop throughput on MT7921 (15.8.3, 2026-12-18)
+
+Measured end-to-end with a real Finder AirDrop transfer of an Ubuntu image
+(1.49 GB) to an Apple peer, after the Sequoia HAL AWDL engine and the
+`IO80211Buffer` direct-call ABI fix landed.
+
+* Transfer window (from `sharingd` `SDAirDropReceiveService.transfers UPDATE`
+  events): **12:51:08 -> 13:01:46**, 638 s.
+* Average: **~2.4-2.5 MB/s (19-20 Mbps)**.
+* Driver counters: `MtkAwdlOffchanStats` `localDataRx=1103971` packets,
+  `dataAck=116827`, `dataFail=4451` (~3.8 %), `enters=1876`,
+  `sweep=291`, `peerVis=1585`, `dwellMs=60 homeMs=250`.
+* 1.10 M AWDL data frames x ~1480 B ~= 1.6 GB, consistent with the 1.49 GB
+  file, so the BSD `awdl0` byte counters (which stay at 0 for Skywalk
+  traffic) are not a usable speed source; the driver packet counters are.
+* `en2` and `awdl0` BSD counters show the file payload does not traverse the
+  BSD path; do not size AirDrop from `netstat -I awdl0`.
+
+### Where the time goes
+
+`MtkAwdlOffchanStats` reports the off-channel configuration
+`dwellMs=60 homeMs=250` (19 % away airtime) and `PeerBaAmsdu=No`,
+`PeerBaWinSize=0`. `MwxOffchannel::plan()` already switches to
+`270 ms / 100 ms` (73 %) when the away-data boost is active; the measured
+19-20 Mbps matches the un-boosted 60/250 cadence, so on this run the boost
+was not latched for receive traffic. The link itself is 80 MHz
+(`awayBw=80`), so the schedule, not the PHY rate, is the limiter.
+
+### Tuning knobs
+
+* `amtk_awdl_offchan_dwell_ms` / `amtk_awdl_offchan_home_ms` override the
+  dwell/home pair (`dwellTuned`/`homeTuned`).
+* `amtk_awdl_offchan_2g`, `amtk_awdl_offchan_normal_switch` control the
+  2.4 GHz fallback and normal channel switch.
+* For "both Wi-Fi and AirDrop" the target is Broadcom-like behaviour: keep
+  the same-channel (infra) path fast when the infra channel is in the AWDL
+  sequence, and only pay the off-channel duty cycle when a social-channel
+  visit is required. The HAL now latches the away-data boost from any recent
+  away RX/TX (not only an accepted social channel) so a receive transfer
+  gets the 270/100 cadence.
