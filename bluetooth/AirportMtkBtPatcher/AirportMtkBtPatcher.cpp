@@ -230,77 +230,52 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
          * this flag is set. Default (flag absent) keeps the working legacy path.
          */
         if (!gExtScanDiag) {
-        // 1. Disable Extended Scanning (stock MT7922 returns 0 scan reports with extended scan enabled)
-        //    48 8b 08 48 89 c7 ff 91 a8 09 00 00 89 c3 88 05 5d
-        //    Replace callq *0x9a8(%rcx) -> xorl %eax, %eax; nop*4
-        //    (bluetoothd 5.5.2641: the post-call mov is 89 c3 / mov %eax,%ebx, not 41 89 c6)
-        static constexpr uint8_t kExtScanFind[] = {
-            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
-            0xff, 0x91, 0xa8, 0x09, 0x00, 0x00,
-            0x89, 0xc3, 0x88, 0x05, 0x5d
+        // BTLEAdvFixup (Sequoia 15.8.3 / 24H241): bluetoothd's chip-family check
+        // rejects third-party controllers (MT7921), so LE_InitMultipleAdvertising
+        // has no working route and LE advertising never starts -- bluetoothd then
+        // loops with reason 654 "Exceed max allowed consecutive command disallowed"
+        // (status 0xFFFF, ~48% CPU, BLE discovery dead). Force the "extended
+        // advertising/scanning supported" path, send the per-set random address,
+        // and use extended connections. Offsets: capability queries *0x7c0 (adv
+        // sets) and *0x848 (ext scanning), chipset field at 0x2f8.
+        static constexpr uint8_t kAdvertFind[] = {
+            0x84,0xc0, 0x0f,0x84,0x38,0x01,0x00,0x00, 0xe8,0x10,0x4c,0xf9,0xff,
+            0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xff,0x91,0xc0,0x07,0x00,0x00, 0x41,0x89,0xc6 };
+        static constexpr uint8_t kAdvertRepl[] = {
+            0x84,0xc0, 0x90,0x90,0x90,0x90,0x90,0x90, 0xe8,0x10,0x4c,0xf9,0xff,
+            0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xb8,0x01,0x00,0x00,0x00,0x90, 0x41,0x89,0xc6 };
+        static constexpr uint8_t kScanFind[] = {
+            0x84,0xc0, 0x0f,0x84,0x38,0x01,0x00,0x00, 0xe8,0xba,0x4e,0xf9,0xff,
+            0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xff,0x91,0x48,0x08,0x00,0x00, 0x41,0x89,0xc6 };
+        static constexpr uint8_t kScanRepl[] = {
+            0x84,0xc0, 0x90,0x90,0x90,0x90,0x90,0x90, 0xe8,0xba,0x4e,0xf9,0xff,
+            0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xb8,0x01,0x00,0x00,0x00,0x90, 0x41,0x89,0xc6 };
+        static constexpr uint8_t kRandFind[] = {
+            0x83,0xb8,0xf8,0x02,0x00,0x00,0x03, 0x77,0x23, 0x31,0xff, 0xe8,0x59,0xab,0xd2,0xff };
+        static constexpr uint8_t kRandRepl[] = {
+            0x83,0xb8,0xf8,0x02,0x00,0x00,0x03, 0x77,0x23, 0x90,0x90, 0x90,0x90,0x90,0x90,0x90 };
+        static constexpr uint8_t kConnFind[] = {
+            0x0f,0xb6,0xbd,0x5e,0xff,0xff,0xff, 0xe8,0x00,0xcf,0xd3,0xff };
+        static constexpr uint8_t kConnRepl[] = {
+            0xbf,0x01,0x00,0x00,0x00,0x90,0x90, 0xe8,0x00,0xcf,0xd3,0xff };
+        static constexpr uint8_t kDupFind[] = {
+            0xf6,0x85,0x00,0xfe,0xff,0xff,0x01,0x75,0x0d,0xf6,0x85,0x28,0xfe,0xff,0xff,0x01,
+            0x74,0x04,0x31,0xc0,0xeb,0x0b,0x8b,0x85,0xf8,0xfd,0xff,0xff,0x34,0x01,0x41,0x88,
+            0x07,0x41,0x88,0x47,0x03 };
+        static constexpr uint8_t kDupRepl[] = {
+            0x8b,0x85,0xf8,0xfd,0xff,0xff,0x34,0x01,0x41,0x88,0x07,0x41,0xc6,0x47,0x03,0x00,
+            0xeb,0x13,0x31,0xc0,0xeb,0x0b,0x8b,0x85,0xf8,0xfd,0xff,0xff,0x34,0x01,0x41,0x88,
+            0x07,0x41,0x88,0x47,0x03 };
+        auto apply = [page](const uint8_t *find, const uint8_t *repl, size_t size, const char *what) {
+            if (KernelPatcher::findAndReplace(page, PAGE_SIZE, find, size, repl, size))
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd %s", what);
         };
-        static constexpr uint8_t kScanCallZeroRepl[] = {
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x31, 0xc0, 0x90, 0x90, 0x90, 0x90,
-            0x00, 0x00, 0x00, 0x00, 0x00
-        };
-        static constexpr uint8_t kScanCallZeroMask[] = {
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0x00, 0x00, 0x00, 0x00, 0x00
-        };
-        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
-                kExtScanFind, sizeof(kExtScanFind), nullptr, 0,
-                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
-            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableExtScans");
-        }
-
-        // 2. Disable Scan Enhancements VSC (stock MT7922 returns STATUS 3601 on Apple SRS Scan Enhancement VSC)
-        //    48 8b 08 48 89 c7 ff 91 c8 09 00 00 41 89 c6 88 05
-        //    Replace callq *0x9c8(%rcx) -> xorl %eax, %eax; nop*4
-        //    (bluetoothd 5.5.2641: vtable slot moved 0x9d8 -> 0x9c8)
-        static constexpr uint8_t kScanEnhFind[] = {
-            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
-            0xff, 0x91, 0xc8, 0x09, 0x00, 0x00,
-            0x41, 0x89, 0xc6, 0x88, 0x05
-        };
-        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
-                kScanEnhFind, sizeof(kScanEnhFind), nullptr, 0,
-                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
-            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableScanEnhancements");
-        }
-
-        // 2b. Disable Enhanced Connections (LE Extended Create Connection 0x2043 / V2 0x2085).
-        //     Because DisableExtScans forces Legacy LE Scan (0x200B/0x200C), MT7922 strictly
-        //     enforces BT 5.x Legacy vs Extended LE command exclusivity and rejects 0x2043
-        //     with 0x0C (Command Disallowed / STATUS 712), causing bluetoothd to hit
-        //     "Exceed max allowed consecutive command disallowed events" (reason=654) and
-        //     crash-loop every 10s whenever Continuity/AirDrop initiates a BLE connection.
-        //     Forcing legacy LE Create Connection (0x200D) matches legacy scan cleanly.
-        //     48 8b 08 48 89 c7 ff 91 b0 09 00 00 41 89 c6 88 05  (callq *0x9b0(%rcx))
-        //     48 8b 08 48 89 c7 ff 91 b8 09 00 00 41 89 c6 88 05  (callq *0x9b8(%rcx))
-        static constexpr uint8_t kEnhConnFind[] = {
-            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
-            0xff, 0x91, 0xb0, 0x09, 0x00, 0x00,
-            0x41, 0x88, 0x84, 0x24, 0x10
-        };
-        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
-                kEnhConnFind, sizeof(kEnhConnFind), nullptr, 0,
-                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
-            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableEnhancedConnections");
-        }
-
-        static constexpr uint8_t kEnhConnV2Find[] = {
-            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
-            0xff, 0x91, 0xb8, 0x09, 0x00, 0x00,
-            0x41, 0x89, 0xc6, 0x88, 0x05
-        };
-        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
-                kEnhConnV2Find, sizeof(kEnhConnV2Find), nullptr, 0,
-                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
-            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableEnhancedConnectionsV2");
-        }
-        }  // !gExtScanDiag (legacy-scan forcing)
+        apply(kAdvertFind, kAdvertRepl, sizeof(kAdvertFind), "ForceExtendedAdvertising");
+        apply(kScanFind,   kScanRepl,   sizeof(kScanFind),   "ForceExtendedScanning");
+        apply(kRandFind,   kRandRepl,   sizeof(kRandFind),   "SetRandomAddressPerSet");
+        apply(kConnFind,   kConnRepl,   sizeof(kConnFind),   "ForceExtendedConnection");
+        apply(kDupFind,    kDupRepl,    sizeof(kDupFind),    "DupFilter");
+        }  // !gExtScanDiag (BTLEAdvFixup extended-advertising patches)
 
         // 3. Allow MtkLoadRomPatch to return 0 instead of 0x72 when /etc/bluetool/BT_RAM_CODE_MT7922*
         //    is not present on disk (firmware is already loaded by SimpleMtkBtFw/AirportMtkBtFw).
