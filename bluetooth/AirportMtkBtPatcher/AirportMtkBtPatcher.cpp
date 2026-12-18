@@ -162,8 +162,6 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
     if (!dev)
         return true;
 
-    btPatchLogSetService(newService);
-
     auto *vidObj = OSDynamicCast(OSNumber, dev->getProperty("idVendor"));
     auto *pidObj = OSDynamicCast(OSNumber, dev->getProperty("idProduct"));
     if (!vidObj || !pidObj) {
@@ -173,6 +171,11 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
 
     uint32_t vid = vidObj->unsigned32BitValue();
     uint32_t pid = pidObj->unsigned32BitValue();
+    // Publish the bring-up log on the MediaTek controller only. Every USB
+    // interface publishes through here, and binding to the first one (e.g. a
+    // Logitech receiver) hides the HCI trace we need.
+    if (MtkBtIds::isKnownMtkBtUsbId(vid, pid))
+        btPatchLogSetService(dev);
     btPatchLog("interface published vid=0x%04x pid=0x%04x dev=%s\n",
                vid, pid, dev->getName());
     if (MtkBtIds::shouldRemapBamUsbId(vid, pid, !gSkipMt7921Srs)) {
@@ -656,6 +659,7 @@ const uint8_t randomAddressHci[9] = {0x05, 0x20, 0x06, 0x94, 0x50, 0x64, 0xD0, 0
 
 #define MAX_HCI_BUF_LEN                 255
 #define HCI_OP_RESET                    0x0c03
+#define HCI_OP_LE_SET_EVENT_MASK        0x2001
 #define HCI_OP_LE_SET_RANDOM_ADDR       0x2005
 #define HCI_OP_LE_SET_SCAN_PARAM        0x200B
 #define HCI_OP_LE_SET_SCAN_ENABLE       0x200C
@@ -674,6 +678,12 @@ const uint8_t randomAddressHci[9] = {0x05, 0x20, 0x06, 0x94, 0x50, 0x64, 0xD0, 0
 #define HCI_OP_LE_EXT_CREATE_CONN       0x2043
 #define HCI_OP_LE_SET_PHY               0x2032
 #define HCI_OP_LE_SET_DATA_LEN          0x2022
+
+// LE Set Event Mask, byte 1 bit 4 (mask bit 12): LE Extended Advertising
+// Report. bluetoothd leaves this bit off for third-party controllers; with the
+// extended-scan path forced on, the MT7921/MT7961 then scans but never reports
+// a single advertisement, so BLE discovery (AirDrop) sees nothing.
+#define HCI_LE_EVENT_MASK_EXT_ADV_REPORT 0x10
 
 struct MtkAdvHandleState {
     uint8_t ownAddrType;
@@ -715,6 +725,10 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     HciCommandHdr *hdr = nullptr;
     uint32_t hdrLen = 0;
     char hciBuf[MAX_HCI_BUF_LEN] = {0};
+    // LE Set Event Mask must be re-sent *after* bluetoothd's own command (which
+    // clears the extended-report bit); the send therefore happens just before the
+    // hook returns, not while the peeked command is being classified.
+    bool needSendEventMask = false;
 
     // Inspect only Class Host-to-Device HCI control requests (bRequest == 0) aimed
     // at our MediaTek Bluetooth controller. Non-BT USB devices (audio DACs, HID,
@@ -733,39 +747,37 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     if (isOutHciReq) {
         if (data == nullptr) {
             if (descriptor != nullptr) {
-                /*
-                 * Peek at the HCI header without changing the descriptor's
-                 * prepare/complete state: deviceRequest may run asynchronously
-                 * (completion != nullptr), and completing the descriptor here
-                 * frees the DMA buffer while the transfer is still in flight.
-                 * That made every HCI command time out with 0 bytes.
-                 */
                 IOByteCount descLen = descriptor->getLength();
                 if (descLen > 0) {
                     const void *bytes = nullptr;
                     /*
-                     * Only peek when the descriptor is an IOBufferMemoryDescriptor
-                     * (getBytesNoCopy() is safe and does not touch prepare state).
-                     * bluetoothd's async control-request buffer is a general
-                     * IOGeneralMemoryDescriptor; calling readBytes() on it while it
-                     * is unprepared panics in
-                     * IOGeneralMemoryDescriptor::getPhysicalSegment() /
-                     * dmaCommandOperation(). Skipping the header for such
-                     * descriptors only loses HCI tracking, never the transfer.
+                     * IOBufferMemoryDescriptor: getBytesNoCopy() is safe and
+                     * does not touch prepare state. bluetoothd's control-request
+                     * buffer is a general IOGeneralMemoryDescriptor; on Sequoia
+                     * it arrives unprepared, so wire it for the copy and
+                     * complete it again before forwarding the original request
+                     * (the same sequence BTLEAdvFixup uses on Sequoia).
                      */
                     if (auto *memDesc = OSDynamicCast(IOBufferMemoryDescriptor, descriptor))
                         bytes = memDesc->getBytesNoCopy();
                     if (bytes != nullptr) {
                         hdrLen = (uint32_t)min(descLen, (IOByteCount)MAX_HCI_BUF_LEN);
                         memcpy(hciBuf, bytes, hdrLen);
+                    } else if (descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
+                        hdrLen = (uint32_t)min(descLen, (IOByteCount)MAX_HCI_BUF_LEN);
+                        descriptor->readBytes(0, hciBuf, hdrLen);
+                        descriptor->complete(kIODirectionOut);
                     }
                 }
             }
             if (hdrLen >= 3)
                 hdr = (HciCommandHdr *)hciBuf;
         } else if (request.wLength >= 3) {
-            hdr = (HciCommandHdr *)data;
+            // Copy so the event-mask rewrite below never writes into bluetoothd's
+            // (read-only) command buffer.
             hdrLen = min((uint32_t)request.wLength, (uint32_t)MAX_HCI_BUF_LEN);
+            memcpy(hciBuf, data, hdrLen);
+            hdr = (HciCommandHdr *)hciBuf;
         }
     }
 
@@ -816,6 +828,12 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
                 gAdvHandles[i].paramsSet = false;
                 gAdvHandles[i].addrSent = false;
             }
+        } else if (hdr->opcode == HCI_OP_LE_SET_EVENT_MASK && hdr->len == 8 && hdrLen >= 11 &&
+                   (hciBuf[4] & HCI_LE_EVENT_MASK_EXT_ADV_REPORT) == 0) {
+            // bluetoothd omits the LE Extended Advertising Report bit for
+            // third-party controllers, so an extended scan never delivers a
+            // report on the MT7921/MT7961. Re-send the mask with the bit set.
+            needSendEventMask = true;
         } else if (hdr->opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
             // Host already programmed a real random address (CA); never overwrite it
             // with the fallback dummy address on subsequent 0x200B/0x2041 commands.
@@ -939,5 +957,29 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
             }
         }
     }
-    return FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
+    IOReturn result = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(
+        that, provider, request, data, descriptor, length, completion, timeout);
+    // Re-send LE Set Event Mask *after* bluetoothd's own command has been
+    // accepted: the original clears the extended-report bit, so only this second
+    // command leaves the controller reporting extended advertisements.
+    if (needSendEventMask && result == kIOReturnSuccess) {
+        uint8_t maskCmd[11];
+        memcpy(maskCmd, hciBuf, sizeof(maskCmd));
+        maskCmd[4] |= HCI_LE_EVENT_MASK_EXT_ADV_REPORT;
+        StandardUSB::DeviceRequest maskReq = request;
+        maskReq.wLength = sizeof(maskCmd);
+        unsigned int maskLen = sizeof(maskCmd);
+        auto *maskDesc = IOBufferMemoryDescriptor::withBytes(maskCmd, sizeof(maskCmd), kIODirectionOut);
+        if (maskDesc != nullptr) {
+            if (maskDesc->prepare(kIODirectionOut) == kIOReturnSuccess) {
+                unsigned int maskTimeout = timeout > 0 ? min(timeout, 2000U) : 2000U;
+                IOReturn ret = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(
+                    that, provider, maskReq, nullptr, maskDesc, maskLen, nullptr, maskTimeout);
+                maskDesc->complete(kIODirectionOut);
+                btPatchLog("LE event mask: set LE Extended Advertising Report bit ret=0x%x\n", ret);
+            }
+            maskDesc->release();
+        }
+    }
+    return result;
 }
