@@ -117,8 +117,12 @@ struct Packet { const uint8_t *bytes; size_t length; };
 using mbuf_t = const Packet *;
 struct ieee80211_node {};
 constexpr int IEEE80211_S_RUN = 4, IEEE80211_STATUS_REFUSED = 37, MBUF_DONTWAIT = 1;
-enum class MwxAwdlTx { BaRequest, BaAction };
+enum class MwxAwdlTx { BaRequest, BaAction, LlwAction };
+enum { MWX_HW_MT7922=22, MWX_FLAG_SCANNING=1, MWX_FLAG_BGSCAN=2 };
 struct mwx_softc {
+    int sc_hwtype=MWX_HW_MT7922, sc_flags=0;
+    uint8_t sc_awdl_assoc_channel=157;
+    bool sc_stopping=false, sc_detaching=false, sc_suspended=false, sc_awdl_peer_busy=false, sc_offchan_bgscan=false;
     bool sc_awdl_dev_active, sc_awdl_ba_enabled, sc_awdl_rx_ba_enabled, sc_awdl_offchan_rx_ba, sc_awdl_tx_amsdu, sc_resetting;
     struct { int ic_state; ieee80211_node *ic_bss; } sc_ic;
     struct { struct { ieee80211_node ni; } vif_mn; } sc_vif;
@@ -159,6 +163,15 @@ static uint32_t rxBaMcuError;
 static uint64_t advanceNowAfterProgramRxBa;
 
 struct MwxAwdlPeerFirmware {
+    uint32_t txError7=0;
+    uint32_t programBa(TxBa &tx, bool enable, uint8_t) {
+        assert(enable && tx.firmwareMayExist && tx.accepted());
+        return txError7;
+    }
+    uint32_t clearBa(TxBa &tx) {
+        if (!txError7) tx.firmwareMayExist=false;
+        return txError7;
+    }
     bool canInstall(uint8_t channel) const { return channel == 157 || channel == 149; }
     uint32_t clearRxBa(RxBa &ba, const uint8_t *) const {
         rxBaCommands.push_back(2);
@@ -183,6 +196,10 @@ void *mbuf_data(mbuf_t) { return txBytes; }
 void mbuf_setlen(mbuf_t, size_t n) { txPacket.length = n; }
 void mbuf_pkthdr_setlen(mbuf_t p, size_t n) { assert(p->length == n); }
 int mwx_tx(mwx_softc *, mbuf_t p, ieee80211_node *node, bool doorbell, MwxAwdlTx tag) {
+    if (tag==MwxAwdlTx::LlwAction) {
+        assert(node && doorbell && p->length>=30);
+        return txError;
+    }
     assert(node && doorbell && tag == MwxAwdlTx::BaAction);
     MtkAwdl::BaResponse response;
     assert(MtkAwdl::parseBaResponse(p->bytes, p->length, response));
@@ -194,6 +211,86 @@ static void mwx_awdl_rx_deliver(struct mwx_softc *, mbuf_t, uint8_t, uint64_t = 
 static void mwx_awdl_peer_error(struct mwx_softc *, Failure) { assert(false); }
 
 // BA_ERROR_AND_RX
+
+static bool mwx_awdl_peer_radio_ready(mwx_softc*) {return true;}
+static bool mwx_awdl_retry_pending(mwx_softc*) {return false;}
+static bool mwx_tx_has_room(mwx_softc*, unsigned) {return true;}
+#include "MtkMwxLLWBa.inc"
+
+static void testLlwBa() {
+    using namespace MtkAwdl;
+    mwx_softc sc{};
+    sc.sc_awdl_dev_active=sc.sc_awdl_ba_enabled=sc.sc_awdl_peer.active=true;
+    auto &peer=sc.sc_awdl_peer;
+    auto &l=peer.llw;
+    auto &stats=sc.sc_awdl_completions.llwBa;
+    sc.sc_ic.ic_state=IEEE80211_S_RUN;
+    sc.sc_ic.ic_bss=&sc.sc_vif.vif_mn.ni;
+    l.channel=sc.sc_awdl_tx_channel=peer.channel=157;
+    memcpy(sc.sc_awdl_mac,firstMac,6);
+    memcpy(peer.mac,nextMac,6);
+    peer.ba.state=PeerBaState::Active;
+    peer.ba.firmwareMayExist=true;
+    peer.ba.nextSequence=900;
+    peer.ba.window=32;
+    txError=0;
+    for (unsigned i=0;i<4;i++) {
+        rxBaNowUS=(i+1)*1000000;
+        l.submitted(4092+i,rxBaNowUS,true);
+        l.confirmed(4092+i,++rxBaNowUS);
+        mwx_llw_ba_poll(&sc,rxBaNowUS,true);
+        assert(stats.sent==(i==3));
+    }
+    BaRequest req{};
+    assert(parseBaRequest(txBytes,33,req) && req.tid==7 && req.ssn==0 && req.token==129);
+    uint8_t f[33];
+    buildBaHeader(f,33,nextMac,firstMac,baResponse);
+    const Packet packet{f,33};
+    f[26]=130;
+    ItlAWDL::write16(f+29,(32<<6)|(7<<2)|baImmediate);
+    assert(mwx_awdl_ba_rx(&sc,&packet,157) && !l.tx.accepted());
+    f[26]=129;
+    assert(mwx_awdl_ba_rx(&sc,&packet,157) && l.tx.accepted());
+    MwxAwdlPeerFirmware fw{};
+    l.tx.inFlight=1;
+    mwx_llw_ba_service(&sc,fw);
+    assert(!l.tx.active());
+    l.tx.inFlight=0;
+    mwx_llw_ba_service(&sc,fw);
+    assert(l.tx.active() && stats.activated==1 && stats.window==32);
+    buildBaHeader(f,33,nextMac,firstMac,baDelba);
+    ItlAWDL::write16(f+26,7<<12);
+    assert(mwx_awdl_ba_rx(&sc,&packet,157) && l.cleanup() && stats.delRx==1);
+    mwx_llw_ba_service(&sc,fw);
+    assert(!l.tx.active() && !l.tx.firmwareMayExist);
+    l.submitted(0,5000000,true);
+    l.confirmed(0,5000001);
+    mwx_llw_ba_poll(&sc,5000001,false);
+    assert(stats.sent==1);
+    mwx_llw_ba_poll(&sc,5000001,true);
+    assert(stats.sent==2 && stats.token==130);
+    mwx_llw_ba_poll(&sc,5800000,true);
+    assert(stats.timeout==1 && stats.delTx==1 && txBytes[27]==0x78);
+    l.submitted(1,6000000,true); l.confirmed(1,6000001);
+    mwx_llw_ba_poll(&sc,6000001,true);
+    assert(stats.sent==2);
+    l.submitted(2,7000000,true); l.confirmed(2,7000001);
+    mwx_llw_ba_poll(&sc,7000001,true);
+    assert(stats.sent==3 && !l.response({130,0,0x101e},7000002));
+    assert(l.response({131,0,0x101e},7000002));
+    rxBaNowUS=7000003;
+    fw.txError7=EIO;
+    mwx_llw_ba_service(&sc,fw);
+    assert(!l.tx.active() && l.cleanup() && stats.failed==1);
+    fw.txError7=0;
+    rxBaNowUS+=600000;
+    mwx_llw_ba_service(&sc,fw);
+    assert(!l.cleanup());
+    assert(peer.ba.active() && peer.ba.nextSequence==900 && peer.ba.window==32);
+    auto w=makeWtblBa(4095,32,true,7);
+    auto a=makeStaBa(4095,32,true,7);
+    assert(w.ba.tid==7 && w.ba.sn==4095 && a.ba.tid==7 && a.ba.ba_en==128);
+}
 
 static void testBaRxDiagnostics()
 {
@@ -329,7 +426,7 @@ static void testBaRxDiagnostics()
     assert(counts.peerBaRxReconfigs == 4 && sc.sc_awdl_reorder[0].head == 320);
     rxBaNowUS = 2000;
 
-    // 超时只留下本 TID 的待清理记录，后续重试再清理。
+    // A timeout leaves only this TID pending cleanup on the next retry.
     buildBaRequest(frame, nextMac, firstMac, 12, 400);
     assert(mwx_awdl_ba_rx(&sc, &packet, 157));
     rxBaCommands.clear();
@@ -995,6 +1092,9 @@ static void testLifecycle()
     slot.inFlight = 2;
     slot.ba.state = PeerBaState::Active;
     slot.ba.firmwareMayExist = true;
+    slot.llw.tx.state = PeerBaState::Active;
+    slot.llw.tx.firmwareMayExist = true;
+    slot.llw.run = 4;
     slot.rxBa[0].active = slot.rxBa[0].firmwareMayExist = true;
     slot.rxBa[1].active = slot.rxBa[1].firmwareMayExist = true;
     slot.rxBa[1].tid = 1;
@@ -1002,10 +1102,11 @@ static void testLifecycle()
     assert(!slot.replace(firmware, nextMac, 157));
     assert((firmware.commands == std::vector<Command>{
         Firmware::AddBss, Firmware::Rlm, Firmware::AddSta, Firmware::AssociateSta,
-        Firmware::FlushRx, Firmware::FlushRx, Firmware::Drain, Firmware::ClearBa,
+        Firmware::FlushRx, Firmware::FlushRx, Firmware::Drain, Firmware::ClearBa, Firmware::ClearBa,
         Firmware::ClearRxBa, Firmware::ClearRxBa, Firmware::DeleteSta, Firmware::DeleteBss,
         Firmware::AddBss, Firmware::Rlm, Firmware::AddSta, Firmware::AssociateSta}));
     assert(slot.matches(nextMac, 157) && slot.inFlight == 0);
+    assert(!slot.llw.tx.active() && !slot.llw.tx.firmwareMayExist && !slot.llw.run);
     assert(!slot.lastAckOnChannel(161) && !slot.lastAckOnChannel(149));
 
     firmware.clearBaError = EIO;
@@ -1226,6 +1327,7 @@ int main()
     testLifecycle();
     testFailureSteps();
     testRxBaRecoveryAndSticky();
+    testLlwBa();
 }
 """
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-wcid-test-") as path:

@@ -1,4 +1,4 @@
-// Tahoe 25G241 x86_64 declarations reconstructed from native virtual tables.
+// Declaration order must match the native IO80211VirtualInterface vtable.
 // Opaque slots preserve native calls and must not be invoked from driver code.
 #pragma once
 #include "IO80211SkywalkInterface.h"
@@ -86,6 +86,7 @@ private: virtual void _abi_0f20() __asm__("__ZN23IO80211VirtualInterface14p2pMul
 private: virtual void _abi_0f28() __asm__("__ZN23IO80211VirtualInterface22signalMulticastPacketsEjj"); public:
 private: virtual void _abi_0f30() __asm__("__ZN23IO80211VirtualInterface25sendPendingPacketsToStackEPP20IO80211NetworkPacketj"); public:
 private: virtual void _abi_0f38() __asm__("__ZN23IO80211VirtualInterface18freePendingPacketsEPP20IO80211NetworkPacketj"); public:
+    void setCompanionLowLatencySkywalkInterface(IO80211SkywalkInterface *);
     virtual IOReturn setMacAddress(ether_addr&) = 0;
 private: virtual void _abi_0f48() __asm__("__ZN23IO80211VirtualInterface33_RESERVEDIO80211VirtualInterface0Ev"); public:
 private: virtual void _abi_0f50() __asm__("__ZN23IO80211VirtualInterface33_RESERVEDIO80211VirtualInterface1Ev"); public:

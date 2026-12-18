@@ -99,7 +99,7 @@ inline bool inspectMasterIndication(const uint8_t *bytes, size_t length, Service
     return true;
 }
 
-enum class TxKind : uint8_t { Sync, Service, VerifiedService, Data, GroupData, DataBaEligible };
+enum class TxKind : uint8_t { Sync, Service, VerifiedService, Data, GroupData, DataBaEligible, UnicastMI };
 
 struct AnnouncementSchedule {
     uint64_t psf = 0;
@@ -123,6 +123,58 @@ struct DataTxBatch {
 
 // MT7921 PCIe TXS has two header dwords and eight dwords per report.
 constexpr uint8_t awdlTxStatusPid = 0x7e;
+// LLW uses a separate PID. Never train AWDL rate control or start a TID 0
+// transaction from a TID 7 completion. PCIe TXS layout is MT7922-specific.
+constexpr uint8_t llwTxStatusPid = 0x7d;
+struct LLWBaStats {
+    uint32_t sent=0, accepted=0, rejected=0, timeout=0, activated=0, delRx=0, delTx=0;
+    uint32_t failed=0, lastError=0, actionOK=0, actionFail=0, aggregated=0;
+    uint16_t ssn=0, window=0, status=0;
+    uint8_t token=0, state=0, run=0;
+    bool fallback=false, cleanup=false;
+};
+
+struct LLWNegotiation {
+    uint64_t requestedUS = 0, matchedUS = 0, actionUS = 0;
+    uint32_t requests = 0, reports = 0, errors = 0, matched = 0, late = 0;
+    uint32_t req7 = 0, resp7 = 0, del7 = 0;
+    uint16_t expected = 0, last = 0;
+    bool pending = false;
+
+    bool request(const uint8_t *f, size_t n, uint64_t now) {
+        if ((n!=140 && n!=148) || f[0]!=0x88 || f[24]!=7 || f[25] ||
+            (requests && now-requestedUS < 500000)) return false;
+        const auto *ip = f+n-106;
+        if (ip[8]!=0xfd || ip[24]!=0xfd || !LLWFlows::candidate(ip,106)) return false;
+        expected = ItlAWDL::read16(f+22)>>4;
+        requestedUS = now;
+        pending = true;
+        ++requests;
+        return true;
+    }
+
+    void report(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint16_t wcid, uint64_t now) {
+        if ((w3>>24)!=llwTxStatusPid || ((w2>>16)&0x3ff)!=wcid || ((w0>>23)&3)>1) return;
+        ++reports;
+        last = w1>>20;
+        if (w0 & (7u<<16)) ++errors;
+        if (!pending || now-requestedUS >= 500000 || last!=expected) { ++late; return; }
+        pending = false;
+        matchedUS = now;
+        ++matched;
+    }
+
+    // Count locally addressed TID 7 BA frames before admission, including rejected requests.
+    void observe(const uint8_t *f, size_t n, uint64_t now) {
+        if (n<26 || f[24]!=baCategory) return;
+        if (f[25]==baRequest && n>=baRequestLength && ((f[27]>>2)&15)==7) ++req7;
+        else if (f[25]==baResponse && n>=baRequestLength && ((f[29]>>2)&15)==7) ++resp7;
+        else if (f[25]==baDelba && n>=baDelbaLength && (f[27]>>4)==7) ++del7;
+        else return;
+        actionUS = now;
+    }
+};
+
 struct PeerTxStatus {
     uint32_t raw = 0;
     uint16_t lastRawWcid = 0;
@@ -237,6 +289,7 @@ struct BaTrace {
 };
 
 struct AnnouncementCompletions {
+    uint32_t umiIssued=0, umiDone=0, umiStatus=0;
     VisitTraffic awayAck{};
     uint64_t visitTxUntil = 0;
     uint64_t visitTxNotBefore = 0;
@@ -262,6 +315,9 @@ struct AnnouncementCompletions {
     uint32_t peerAggTxFailed = 0;
     uint32_t peerAggTxAway = 0;
     uint32_t peerAggTxHome = 0;
+    uint32_t llwSent = 0, llwFailed = 0;
+    LLWNegotiation llwNegotiation;
+    LLWBaStats llwBa;
     uint32_t peerNonAggTxSent = 0;
     uint32_t peerNonAggTxFailed = 0;
     uint8_t peerAggLastStatus = 0;

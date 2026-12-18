@@ -6,9 +6,48 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 body = r"""
 #include <cassert>
+#include <cstdio>
+#include <initializer_list>
 #include <cstring>
 #include <HAL/MtkAwdlData.hpp>
 #include <HAL/MtkAwdlAnnouncement.hpp>
+#include <HAL/MtkLLWSetup.hpp>
+#include <HAL/MtkLLWTxAudit.hpp>
+struct ProbeAudit {
+    unsigned probes=0, noOwner=0, otherOwner=0, timingMatch=0, noPeer=0, otherPeer=0;
+    unsigned badMac=0, badHeader=0, badIP=0, badChecksum=0, changedChecksum=0;
+
+    // Caller has matched the 120-byte LLWFlows::micProbe signature.
+    // Check the completed host frame independently of the builder. Sum the
+    // pseudo-header and UDP including its checksum; do not retain any bytes.
+    void sent(const uint8_t *eth, const uint8_t *f, size_t n, bool qos, bool apple,
+              const uint8_t *session, const uint8_t *timing, const uint8_t *peer) {
+        ++probes;
+        if (!session) ++noOwner;
+        else if (memcmp(session,eth,6)) ++otherOwner;
+        if (!memcmp(timing,eth,6)) ++timingMatch;
+        if (!peer) ++noPeer;
+        else if (memcmp(peer,eth,6)) ++otherPeer;
+        const size_t h = qos ? 26 : 24;
+        if (n!=h+(apple ? 16 : 8)+106) { ++badHeader; return; }
+        const uint8_t bssid[]={0,0x25,0,0xff,0x94,0x73};
+        if (memcmp(f+4,eth,12) || memcmp(f+16,bssid,6)) ++badMac;
+        const uint8_t rfc[]={0xaa,0xaa,3,0,0,0,0x86,0xdd};
+        const uint8_t vendor[]={0xaa,0xaa,3,0,0x17,0xf2,8,0,3,4};
+        const bool prefix = apple ? !memcmp(f+h,vendor,10) && !f[h+12] && !f[h+13] &&
+            f[h+14]==0x86 && f[h+15]==0xdd : !memcmp(f+h,rfc,8);
+        if (!prefix || f[0]!=(qos ? 0x88 : 8) || f[1] ||
+            (qos && (f[24]!=7 || f[25]))) ++badHeader;
+        const auto *ip = f+n-106;
+        if (memcmp(ip,eth+14,46) || memcmp(ip+48,eth+62,58)) ++badIP;
+        if (memcmp(ip+46,eth+60,2)) ++changedChecksum;
+        uint32_t sum=66+17;
+        for (size_t i=8; i<106; i+=2) sum += (unsigned(ip[i])<<8) | ip[i+1];
+        while (sum>>16) sum=(sum&65535)+(sum>>16);
+        if (sum!=65535 || !(ip[46]|ip[47])) ++badChecksum;
+    }
+};
+
 #include <HAL/MtkAwdlPeerIdentity.hpp>
 #include <HAL/Awdl/AWDLPeerSchedule.hpp>
 
@@ -423,6 +462,200 @@ int main()
     assert(clearedEct1 && written == sizeof(fullEth) + 28);
     assert(ItlAWDL::parseDataFrame(fullFrame, written, false, &view) == ItlAWDL::ParseResult::Valid);
     assert((view.ip.bytes[1] & 0x30) == 0);
+
+    // Demux is opt-in. AWDL's outer length header must not look like LLW.
+    bool llw = true;
+    using ItlAWDL::ParseResult;
+    assert(ItlAWDL::parseDataFrame(fullFrame, written, false, &view, &llw) == ParseResult::Valid && !llw);
+    const size_t innerLength = written - 26;
+    const uint8_t outerSnap[] = {0xaa,0xaa,3,0,0,0,uint8_t(innerLength >> 8),uint8_t(innerLength)};
+    memmove(fullFrame + 34, fullFrame + 26, innerLength);
+    memcpy(fullFrame + 26, outerSnap, sizeof(outerSnap));
+    assert(ItlAWDL::parseDataFrame(fullFrame, written + 8, false, &view, &llw) == ParseResult::Valid && !llw);
+    assert(view.ip.length == sizeof(fullEth) - 14 && view.ip.sequence == 99);
+    fullEth[22] = fullEth[38] = 0xfd; // camera ULA
+    assert(!MtkAwdl::buildData(fullEth, sizeof(fullEth), 3, fullFrame, sizeof(fullFrame), written));
+    assert(MtkAwdl::buildData(fullEth, sizeof(fullEth), 4097, fullFrame, sizeof(fullFrame),
+                              written, false, &clearedEct1, true));
+    assert(!clearedEct1 && fullFrame[0] == 8 && written == sizeof(fullEth)+18);
+    assert(!MtkAwdl::isLLWControl(fullFrame, written));
+    assert(ItlAWDL::parseDataFrame(fullFrame, written, false, &view) != ParseResult::Valid);
+    assert(ItlAWDL::parseDataFrame(fullFrame, written, false, &view, &llw) == ParseResult::Valid && llw);
+    assert(view.wifiSequence == 1 && view.ip.bytes[1] == 0x10 && MtkAwdl::llwTraffic(view.ip.bytes, view.ip.length));
+    assert(!MtkAwdl::localTraffic(view.ip.bytes, view.ip.length));
+    for (size_t cut = 0; cut < written; ++cut)
+        assert(ItlAWDL::parseDataFrame(fullFrame, cut, false, &view, &llw) != ParseResult::Valid);
+    fullFrame[31] = 0;
+    assert(ItlAWDL::parseDataFrame(fullFrame, written, false, &view, &llw) != ParseResult::Valid);
+    assert(MtkAwdl::buildData(fullEth, sizeof(fullEth), 7, fullFrame, sizeof(fullFrame),
+                              written, true, &clearedEct1, true));
+    assert(fullFrame[24] == 7 && !fullFrame[25] && written == sizeof(fullEth)+20);
+    assert(MtkAwdl::isLLWData(fullFrame,written) && !MtkAwdl::isLLWControl(fullFrame,written));
+    assert(ItlAWDL::parseDataFrame(fullFrame,written,false,&view,&llw) == ParseResult::Valid && llw);
+    MtkAwdl::LLWFlows flows;
+    fullEth[6] = 4;
+    fullEth[54] = 21; fullEth[56] = 42;
+    flows.note(fullEth, sizeof(fullEth), 100);
+    uint8_t reply[1484];
+    memcpy(reply, fullEth+14, sizeof(reply));
+    memcpy(reply+8, fullEth+38, 16);
+    memcpy(reply+24, fullEth+22, 16);
+    reply[40] = 42; reply[42] = 21;
+    view = {{reply,sizeof(reply),0},fullEth,fullEth+6,0};
+    assert(flows.matches(view,101));
+    for (unsigned i : {8u,24u,40u,42u,45u,6u}) {
+        reply[i] ^= 1;
+        assert(!flows.matches(view,101));
+        reply[i] ^= 1;
+    }
+    for (unsigned i : {0u,6u}) {
+        fullEth[i] ^= 2;
+        assert(!flows.matches(view,101));
+        fullEth[i] ^= 2;
+    }
+    assert(!flows.matches(view,99) && !flows.matches(view,100+flows.lifetimeUS));
+    flows.clear();
+    assert(!flows.matches(view,101));
+    fullEth[22] = fullEth[38] = reply[8] = reply[24] = 0xfe;
+    flows.note(fullEth, sizeof(fullEth), 102);
+    assert(MtkAwdl::localTraffic(reply,sizeof(reply)) && !flows.matches(view,103));
+    // Without a reply, only periodic probes four through six use alternate framing.
+    {
+        MtkAwdl::LLWFlows mic{};
+        uint8_t probe[120];
+        memcpy(probe, fullEth, sizeof(probe));
+        probe[22] = probe[38] = 0xfd;
+        probe[18] = probe[58] = 0;
+        probe[19] = probe[59] = 66;
+        uint8_t response[106];
+        memcpy(response,probe+14,sizeof(response));
+        memcpy(response+8,probe+38,16);
+        memcpy(response+24,probe+22,16);
+        response[40] = 42; response[42] = 21;
+        ItlAWDL::DataFrameView back = {{response,sizeof(response),0},probe,probe+6,0};
+        MtkAwdl::LLWRejects drops{};
+        auto yes=[](const uint8_t*){return true;};
+        auto no=[](const uint8_t*){return false;};
+        assert(!drops.accept(false,false,false,false,false,nullptr,0,0,yes));
+        assert(!drops.accept(true,false,false,false,false,nullptr,0,0,yes));
+        assert(!drops.accept(true,true,false,false,false,nullptr,0,0,yes));
+        assert(!drops.accept(true,true,true,false,false,nullptr,0,0,yes));
+        assert(!drops.accept(true,true,true,true,false,nullptr,0,0,yes));
+        assert(!drops.accept(true,true,true,true,true,nullptr,0,120,yes));
+        assert(!drops.accept(true,true,true,true,true,probe,2048,120,yes));
+        assert(!drops.accept(true,true,true,true,true,probe,0,120,no));
+        assert(drops.detached==1 && drops.disabled==1 && drops.storage==1 && drops.full==1 &&
+               drops.shared==1 && drops.buffer==1 && drops.bounds==1 && drops.owner==1);
+        assert(drops.accept(true,true,true,true,true,probe,0,120,yes));
+        assert(!drops.accept(true,true,true,true,true,probe,0,119,yes) && drops.ip==1);
+        probe[12]^=1;
+        assert(!drops.accept(true,true,true,true,true,probe,0,120,yes) && drops.type==1);
+        probe[12]^=1;
+        MtkAwdl::LLWSetup setup{};
+        uint8_t params[46];
+        memset(params,0xff,sizeof(params));
+        setup.get(params+1);
+        assert(params[0]==255 && params[45]==255 && params[1]==1);
+        for (unsigned i=2;i<=44;++i) assert(!params[i]);
+        memcpy(params+5,probe,6);
+        params[11]=7; params[12]=1; params[15]=1; params[24]=1;
+        setup.set(params+1);
+        assert(setup.enabled && !memcmp(setup.paramPeer, probe, 6));
+        setup.traffic(true);
+        params[12] = 2;
+        setup.set(params+1);
+        assert(!setup.enabled && setup.lastRegActive);
+        setup.reset();
+        assert(!setup.lastRegActive && setup.registrations == 1 && setup.sets == 2);
+        MtkAwdl::LLWTxAudit failures{};
+        failures.failed(nullptr,0,nullptr,false,0,1,0);
+        failures.failed(probe,120,probe,false,0,2,0);
+        failures.failed(probe,120,probe+6,false,0,3,0);
+        uint8_t invalid[54]{};
+        failures.failed(invalid,54,invalid,false,0,4,0);
+        assert(failures.shortFrame==1 && failures.source==1 && failures.destination==1 && failures.build==1);
+        MtkAwdl::LLWNegotiation negotiation{};
+        uint8_t action[33]{};
+        action[24]=3; action[27]=7<<2;
+        negotiation.observe(action,32,1000);
+        assert(!negotiation.req7);
+        negotiation.observe(action,33,1000);
+        action[25]=1; action[29]=7<<2;
+        negotiation.observe(action,33,1000);
+        action[25]=2; action[27]=7<<4;
+        negotiation.observe(action,30,1000);
+        assert(negotiation.req7==1 && negotiation.resp7==1 && negotiation.del7==1);
+        for (unsigned i=1;i<=12;++i) {
+            uint64_t now = i*1000000ULL;
+            bool apple = mic.tryApple(probe,sizeof(probe),now);
+            assert(apple == (i>=4 && i<=6));
+            assert(!mic.tryApple(probe,sizeof(probe)-1,now));
+            for (bool qos : {false,true}) {
+                assert(MtkAwdl::buildData(probe,120,i,fullFrame,sizeof(fullFrame),written,qos,nullptr,true,apple));
+                ProbeAudit audit{};
+                audit.sent(probe,fullFrame,written,qos,apple,probe,probe,probe);
+                assert(!audit.badMac && !audit.badHeader && !audit.badIP && !audit.badChecksum);
+                fullFrame[written-60]^=1; fullFrame[16]^=1;
+                audit.sent(probe,fullFrame,written,qos,apple,nullptr,probe,nullptr);
+                assert(audit.badMac==1 && audit.badChecksum==1 && audit.noOwner==1 && audit.noPeer==1);
+                fullFrame[written-60]^=1; fullFrame[16]^=1;
+                audit.sent(probe,fullFrame,written-1,qos,apple,probe,probe,probe);
+                assert(audit.badHeader==1);
+                assert(written == 138u + 2*qos + 8*apple);
+                assert(negotiation.request(fullFrame,written,now)==qos);
+                if (qos) {
+                    const auto id=uint32_t(MtkAwdl::llwTxStatusPid)<<24;
+                    assert(!negotiation.request(fullFrame,written,now+100));
+                    negotiation.report(0,i<<20,14u<<16,pid,14,now+101);
+                    negotiation.report(0,i<<20,15u<<16,id,14,now+102);
+                    negotiation.report(0,0,14u<<16,id,14,now+103);
+                    negotiation.report(1u<<16,i<<20,14u<<16,id,14,now+104);
+                    assert(negotiation.reports==2*i && negotiation.matched==i &&
+                        negotiation.late==i && negotiation.errors==i && negotiation.last==i);
+                }
+                assert(MtkAwdl::isLLWControl(fullFrame,written));
+                assert(ItlAWDL::parseDataFrame(fullFrame,written,false,&view,&llw)==ParseResult::Valid);
+                assert(llw == !apple && view.ip.length==106 && view.ip.bytes[1]==0x10);
+                assert(!MtkAwdl::localTraffic(view.ip.bytes,view.ip.length));
+                uint8_t check[106];
+                memcpy(check,view.ip.bytes,sizeof(check));
+                assert(MtkAwdl::finalizeChecksum(check,sizeof(check),true) && !memcmp(check,view.ip.bytes,106));
+                if (!qos) continue;
+                memmove(fullFrame+30,fullFrame+26,written-26);
+                fullFrame[1] |= 0x80;
+                assert(ItlAWDL::parseDataFrame(fullFrame,written+4,false,&view)==ParseResult::Unsupported);
+                assert(ItlAWDL::parseDataFrame(fullFrame,written+4,false,&view,&llw)==ParseResult::Valid);
+                for (unsigned cut=0;cut<written+4;++cut)
+                    assert(ItlAWDL::parseDataFrame(fullFrame,cut,false,&view,&llw)!=ParseResult::Valid);
+                fullFrame[24] |= 0x80;
+                assert(ItlAWDL::parseDataFrame(fullFrame,written+4,false,&view,&llw)==ParseResult::Unsupported);
+            }
+            mic.note(probe,120,now,apple);
+        }
+        assert(!MtkAwdl::buildData(probe,120,1,fullFrame,sizeof(fullFrame),written,false,nullptr,false,true));
+        mic.clear();
+        for (unsigned i=1;i<=4;++i) mic.note(probe,120,i*1000000ULL,i==4);
+        response[40] ^= 1;
+        assert(!mic.matches(back,4000100));
+        response[42] ^= 1;
+        assert(!mic.matches(back,4000100,true));
+        response[42] ^= 1;
+        assert(mic.matches(back,4000100,true));
+        for (unsigned i=5;i<=9;++i) {
+            assert(mic.tryApple(probe,120,i*1000000ULL));
+            mic.note(probe,120,i*1000000ULL,true);
+        }
+        probe[56] ^= 2;
+        mic.note(probe,120,9100000);
+        assert(!mic.matches(back,9100100,true)); // ambiguous destination port
+        assert(!mic.tryApple(probe,120,9100100));
+        mic.clear();
+        for (unsigned i=1;i<=4;++i) mic.note(probe,120,i*10000ULL);
+        assert(!mic.tryApple(probe,120,1040000)); // rapid media, not 1 Hz
+        assert(!mic.matches(back,1040000+mic.lifetimeUS,true));
+    }
+    fullEth[22] = 0x20;
+    assert(!MtkAwdl::buildData(fullEth, sizeof(fullEth), 0, fullFrame, sizeof(fullFrame), written, true, nullptr, true));
 
     ip[45]--;
     assert(!MtkAwdl::buildData(eth, sizeof(eth), 111, frame, sizeof(frame), written));
