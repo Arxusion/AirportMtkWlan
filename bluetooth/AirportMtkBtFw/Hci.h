@@ -180,6 +180,14 @@ typedef struct __attribute__((packed))
 #define HCI_OP_READ_LOCAL_VERSION           0x1001
 #define HCI_OP_READ_BD_ADDR                  0x1009
 #define HCI_OP_SET_EVENT_FLT                0x0c05
+/* Linux le_init4 hci_le_set_default_phy_sync: set the default connection PHY
+ * (HCI_OP_LE_SET_DEFAULT_PHY 0x2031). tx/rx bitmask: 0x01=1M, 0x02=2M,
+ * 0x04=Coded. Enabling 2M here upgrades LE connections to the 2M PHY without
+ * touching scanning (extended scan stays disabled for MTK compatibility). */
+#define HCI_OP_LE_SET_DEFAULT_PHY           0x2031
+#define HCI_LE_SET_PHY_1M                   0x01
+#define HCI_LE_SET_PHY_2M                   0x02
+#define HCI_LE_SET_PHY_CODED                0x04
 
 /* Command opcode pack/unpack */
 #define hci_opcode_pack(ogf, ocf)    ((__u16) ((ocf & 0x03ff)|(ogf << 10)))

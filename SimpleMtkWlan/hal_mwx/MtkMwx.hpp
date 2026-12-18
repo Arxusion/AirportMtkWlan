@@ -21,6 +21,19 @@
 #include <HAL/MtkDriverInfo.hpp>
 #include <HAL/MtkDriverController.hpp>
 
+/*
+ * The HAL-side AWDL engine (channel visiting, peer radio, off-channel task)
+ * was written for Tahoe and gated to __MAC_26_0, which left Sequoia's
+ * getAwdlChannel() returning 0: awdl0 came up but never learned the channel,
+ * so no AW availability-window-start event was ever posted and AirDrop saw no
+ * peers. The engine is OS-agnostic (MtkAwdl:: / MwxOffchannel), so build it
+ * for Sequoia as well.
+ */
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && \
+    (__IO80211_TARGET == __MAC_26_0 || __IO80211_TARGET == __MAC_15_2)
+#define MTK_AWDL_HAL 1
+#endif
+
 struct mwx_softc;
 struct pci_attach_args;
 
@@ -51,7 +64,7 @@ public:
 
     void clearScanningFlags() override;
     void debugPoll() override;
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_AWDL_HAL)
     IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool) override;
     void flushAwdlData() override;
     uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr, uint8_t *windowChannel = nullptr) override;
@@ -65,6 +78,11 @@ public:
     void suspend() override;
     void resume() override;
     IOReturn systemPower(bool suspend);
+    /* Linux btmtk-style BT subsystem reset over the CONN/HIF remap window.
+     * Optional out-params expose the BT core readback (device ID, BT_MISC,
+     * WF_SUBSYS_RST, CONN V3) so the caller can publish it for diagnosis. */
+    int resetBtSubsystem(uint32_t *devId = nullptr, uint32_t *btMisc = nullptr,
+                         uint32_t *rguWf = nullptr, uint32_t *connV3 = nullptr);
     void systemPowerStats(uint32_t out[9]);
     IOReturn setCountryCode(const char *cc) override;
     IOReturn setMulticastList(IOEthernetAddress *addr, int count) override;

@@ -201,6 +201,14 @@ public:
     OSString *setInterfaceRole(unsigned int);
     void *setInterfaceId(unsigned int);
     int getInterfaceRole();
+    // 24H241 exports these non-virtual companion-interface accessors.
+    uint32_t getInterfaceId();
+    void setCompanionInterfaceId(unsigned int);
+    void setLowLatencyEnabled(bool);
+    void setInitMacAddress(ether_addr &);
+    void setParentInterface(class IO80211VirtualInterface *);
+    // 24H241 exports this non-virtual (__ZN23IO80211SkywalkInterface8getIfnetEv).
+    struct __ifnet *getIfnet();
 };
 static_assert(sizeof(IO80211SkywalkInterface) == 0x118, "WCL ABI size");
 #endif

@@ -195,8 +195,10 @@ struct BeaconMetadata {
 
 struct AssociationEvent {
     /*
-     * WCLNetManager::joinDone() on both Sequoia and Tahoe enforces a 0x10-byte
-     * AssocComplete message; larger payloads are rejected as unexpected length.
+     * WCLNetManager::joinDone() only accepts a 0x10-byte AssocComplete
+     * message; anything else is logged as "not of expected length" and
+     * dropped, leaving the join pending until peer monitor leaves with
+     * "join out of sync" ~10 s later.
      */
     uint16_t status;
     uint16_t reason;

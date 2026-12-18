@@ -983,9 +983,8 @@ struct apple80211_peer_cache_maximum_size {
     uint32_t    max_peers;
 } __attribute__((packed));
 
-#if __IO80211_TARGET == __MAC_26_0
-// 25G332 IO80211Family validates 56 bytes at 022818cc / 0228e43f.
-// programChipWithNewMaster copies the election root at 021f1c2c-021f1c3d.
+// AWDL control records: lengths are validated by IO80211Family at runtime.
+// The layout is shared across Sequoia (24H) and Tahoe (25G).
 struct apple80211_peer_cache_control {
     uint32_t version, operation;
     uint8_t peer[6];
@@ -997,7 +996,6 @@ struct apple80211_awdl_election_params {
     uint8_t     top_master[APPLE80211_ADDR_LEN];
     uint8_t     trailing[28];
 } __attribute__((packed));
-#endif
 
 struct apple80211_awdl_election_id {
     uint32_t    version;
@@ -1026,15 +1024,13 @@ struct apple80211_awdl_election_rssi_thresholds {
     uint32_t    unk3;
 } __attribute__((packed));
 
+// 24H241 (Sequoia) and 25G (Tahoe) share this layout: the native
+// getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE requires a 400-byte request and
+// walks 12-byte entries from offset 16.
 struct apple80211_channel_sequence {
-#if __IO80211_TARGET == __MAC_26_0
     uint32_t    channel;
     uint32_t    flags;
     uint32_t    reserved;
-#else
-    uint16_t    flags;
-    uint8_t     pad;
-#endif
 } __attribute__((packed));
 
 struct apple80211_awdl_sync_channel_sequence {
@@ -1046,11 +1042,7 @@ struct apple80211_awdl_sync_channel_sequence {
     uint8_t     duplicate_count;    // 8
     uint8_t     fill_channel;       // 9
     uint8_t     pad2[6];
-#if __IO80211_TARGET == __MAC_26_0
     struct apple80211_channel_sequence seqs[32];
-#else
-    struct apple80211_channel_sequence seqs[APPLE80211_MAX_CHANNELS];
-#endif
 } __attribute__((packed));
 
 static_assert(__offsetof(apple80211_awdl_sync_channel_sequence, seqs) == 16, "seqs offset error");
@@ -1070,18 +1062,17 @@ struct apple80211_awdl_extension_state_machine_parameter {
     uint32_t    unk4;
 } __attribute__((packed));
 
+// 24H241 and 25G both use the 24-byte sync-state record: the native
+// get/setAWDL_SYNC_STATE ioctl wrappers reject any request whose length is not
+// 0x18, and read state@4, address@8, flags@0x10, driver_flags@0x14.
 struct apple80211_awdl_sync_state {
     uint32_t    version;
     uint32_t    state;
-#if __IO80211_TARGET == __MAC_26_0
-    // ForbiddenItlwm d2a791840, include/Airport/apple80211_ioctl.h.
-    // Both 25G332 ioctl wrappers require 24 bytes.
     uint8_t     address[APPLE80211_ADDR_LEN];
     uint8_t     reserved[2];
     uint32_t    flags;
     uint8_t     driver_flags;
     uint8_t     reserved_tail[3];
-#endif
 } __attribute__((packed));
 
 struct apple80211_awdl_sync_params {
@@ -1107,20 +1098,19 @@ struct apple80211_awdl_cap {
     uint8_t     cap;
 } __attribute__((packed));
 
+// 24H241 and 25G both use an 8-byte record: the native getAWDL_AF_TX_MODE
+// ioctl wrapper rejects any request whose length is not 8.
 struct apple80211_awdl_af_tx_mode {
-#if __IO80211_TARGET == __MAC_26_0
     uint32_t    version;
     uint32_t    mode;
-#else
-    uint32_t    version;
-    uint64_t    mode;
-#endif
 } __attribute__((packed));
 
 #define AWDL_OOB_AF_PARAMS_SIZE 38
 
+// 24H241 and 25G share the 0x38-byte OOB request: the native
+// setAWDL_OOB_REQUEST handler reads peer@4, data_len@0x28 and the payload
+// pointer@0x30.
 struct apple80211_awdl_oob_request {
-#if __IO80211_TARGET == __MAC_26_0
     uint32_t version;
     uint8_t peer[6];
     uint16_t reserved;
@@ -1130,37 +1120,17 @@ struct apple80211_awdl_oob_request {
     uint16_t data_len;
     uint8_t reserved3[6];
     const void *payload;
-#else
-    uint32_t    version;
-    uint32_t    unk1;               // 4
-    uint32_t    unk2;               // 8
-    uint32_t    unk3;               // 12
-    uint32_t    unk4;               // 16
-    uint16_t    pad1;
-    uint32_t    unk5;               // 22
-    uint16_t    unk6;               // 26
-    uint32_t    pad2;
-    uint32_t    unk7;               // 32
-    uint32_t    pad3;
-    uint16_t    data_len;           // 40
-    uint32_t    pad4;
-    uint16_t    unk9;               // 44
-    uint8_t     data[1782];         // 48
-#endif
 } __attribute__((packed));
 
-// Tahoe layouts: ForbiddenItlwm d2a791840, include/Airport/apple80211_ioctl.h;
-// OOB offsets also match the native MtkAwdlInterface automatic-MI consumer.
-#if __IO80211_TARGET == __MAC_26_0
-static_assert(sizeof(apple80211_channel_sequence) == 12, "Tahoe channel entry size");
-static_assert(sizeof(apple80211_awdl_sync_state) == 24, "Tahoe sync state size");
-static_assert(__offsetof(apple80211_awdl_sync_state, flags) == 16, "Tahoe sync flags");
-static_assert(__offsetof(apple80211_awdl_sync_state, driver_flags) == 20, "Tahoe driver flags");
-static_assert(sizeof(apple80211_awdl_af_tx_mode) == 8, "Tahoe AF TX mode size");
-static_assert(__offsetof(apple80211_awdl_oob_request, data_len) == 0x28, "Tahoe OOB length");
-static_assert(__offsetof(apple80211_awdl_oob_request, payload) == 0x30, "Tahoe OOB payload");
-static_assert(sizeof(apple80211_awdl_oob_request) == 0x38, "Tahoe OOB request size");
-#endif
+// 24H241 and 25G share these layouts (native ioctl wrappers enforce them).
+static_assert(sizeof(apple80211_channel_sequence) == 12, "AWDL channel entry size");
+static_assert(sizeof(apple80211_awdl_sync_state) == 24, "AWDL sync state size");
+static_assert(__offsetof(apple80211_awdl_sync_state, flags) == 16, "AWDL sync flags");
+static_assert(__offsetof(apple80211_awdl_sync_state, driver_flags) == 20, "AWDL driver flags");
+static_assert(sizeof(apple80211_awdl_af_tx_mode) == 8, "AWDL AF TX mode size");
+static_assert(__offsetof(apple80211_awdl_oob_request, data_len) == 0x28, "AWDL OOB length");
+static_assert(__offsetof(apple80211_awdl_oob_request, payload) == 0x30, "AWDL OOB payload");
+static_assert(sizeof(apple80211_awdl_oob_request) == 0x38, "AWDL OOB request size");
 
 //Roam: <airport[565]> DISABLED, 2.4GHz on awdl0 => {
 //    "ROAM_PROF" =     (

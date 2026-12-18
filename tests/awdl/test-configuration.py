@@ -145,11 +145,16 @@ static_assert(sizeof(apple80211_awdl_oob_request) == 0x38, "Tahoe OOB size");
 static_assert(offsetof(apple80211_awdl_oob_request, data_len) == 0x28, "Tahoe OOB length");
 static_assert(offsetof(apple80211_awdl_oob_request, payload) == 0x30, "Tahoe OOB pointer");
 #else
-static_assert(sizeof(apple80211_channel_sequence) == 3, "Sequoia sequence entry");
-static_assert(sizeof(apple80211_awdl_sync_state) == 8, "Sequoia sync state");
-static_assert(sizeof(apple80211_awdl_af_tx_mode) == 12, "Sequoia AF TX mode");
-static_assert(sizeof(apple80211_awdl_oob_request) == 1830, "Sequoia OOB size");
-static_assert(offsetof(apple80211_awdl_oob_request, data) == 48, "Sequoia inline data");
+// 24H241 shares the Tahoe on-wire layouts (verified against the live
+// IO80211Family ioctl wrappers); only the channel-sequence count differs.
+static_assert(sizeof(apple80211_channel_sequence) == 12, "Sequoia sequence entry");
+static_assert(sizeof(apple80211_awdl_sync_state) == 24, "Sequoia sync state");
+static_assert(offsetof(apple80211_awdl_sync_state, flags) == 16, "Sequoia sync flags");
+static_assert(offsetof(apple80211_awdl_sync_state, driver_flags) == 20, "Sequoia driver flags");
+static_assert(sizeof(apple80211_awdl_af_tx_mode) == 8, "Sequoia AF TX mode");
+static_assert(sizeof(apple80211_awdl_oob_request) == 0x38, "Sequoia OOB size");
+static_assert(offsetof(apple80211_awdl_oob_request, data_len) == 0x28, "Sequoia OOB length");
+static_assert(offsetof(apple80211_awdl_oob_request, payload) == 0x30, "Sequoia OOB pointer");
 #endif
 static_assert(sizeof(apple80211_awdl_sync_channel_sequence) == 0x190, "Sequence envelope");
 int main()

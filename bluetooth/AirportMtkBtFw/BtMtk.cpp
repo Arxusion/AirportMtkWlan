@@ -10,6 +10,7 @@
 #include "Log.h"
 #include "FwData.h"
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 
 #define super OSObject
 OSDefineMetaClassAndStructors(BtMtk, OSObject)
@@ -80,14 +81,17 @@ bool BtMtk::setupUsb()
     if (!devId || devId != 0x7663) {
         if (!readDeviceId(MTK_BT_READ_DEV_ID, &devId)) {
             XYLog("Failed to get device id\n");
+            m_status = "fail-read-dev-id";
             return false;
         }
         if (!readDeviceId(0x80021004, &fwVersion)) {
             XYLog("Failed to get firmware version\n");
+            m_status = "fail-read-fw-ver";
             return false;
         }
         if (!readDeviceId(0x70010020, &fwFlavor)) {
             XYLog("Failed to get firmware flavor\n");
+            m_status = "fail-read-fw-flavor";
             return false;
         }
         fwFlavor = (fwFlavor & 0x00000080) >> 7;
@@ -96,28 +100,40 @@ bool BtMtk::setupUsb()
     m_devId = devId;
     m_fwVersion = fwVersion;
     m_fwFlavor = fwFlavor;
+    m_status = "dev-id-ok";
     XYLog("MediaTek dev_id=0x%04x fw_version=0x%08x fw_flavor=%u\n", devId, fwVersion, fwFlavor);
 
     switch (devId) {
         case 0x7922:
         case 0x7961:
             if (!buildFirmwareName(fwname, sizeof(fwname), devId, fwVersion, fwFlavor)) {
+                m_status = "fail-fw-name";
                 return false;
             }
+            m_status = "fw-upload";
             if (!setup79xxOnce(fwname, devId)) {
-                XYLog("Initial MediaTek BT setup failed for 0x%04x, attempting subsystem reset recovery\n",
+                /*
+                 * Linux btusb_mtk_reset(): toggle BTSYS over the USB UHW pipe.
+                 * The MTK core then yanks itself off the bus; retrying the
+                 * firmware download synchronously here would run against the
+                 * now-stale handle (the warm-reboot 8x connect/dead loop).
+                 * Return false and let AirportMtkBtFw::start() force USB
+                 * re-enumeration so a fresh probe runs on the reset core.
+                 */
+                XYLog("MediaTek BT setup failed for 0x%04x, resetting BTSYS for re-enumeration\n",
                       devId);
-                if (!subsystemReset(devId) || !setup79xxOnce(fwname, devId)) {
-                    XYLog("MediaTek BT recovery failed for 0x%04x\n", devId);
-                    return false;
-                }
+                m_status = "reset-for-reenum";
+                (void)subsystemReset(devId);
+                return false;
             }
             strncpy(m_loadedFirmwareName, fwname, sizeof(m_loadedFirmwareName) - 1);
             m_loadedFirmwareName[sizeof(m_loadedFirmwareName) - 1] = '\0';
+            m_status = "ok";
             XYLog("MediaTek device setup complete\n");
             return true;
         default:
             XYLog("Unsupported MediaTek hardware variant: 0x%08x\n", devId);
+            m_status = "fail-unsupported";
             return false;
     }
 }
@@ -126,17 +142,21 @@ bool BtMtk::setup79xxOnce(const char *fwname, u32 devId)
 {
     if (!setupFirmware79xx(fwname, devId)) {
         XYLog("Failed to set up firmware: %s\n", fwname);
+        m_status = "fail-fw-download";
         return false;
     }
     if (!uhwRegWrite(MTK_EP_RST_OPT, MTK_EP_RST_IN_OUT_OPT)) {
+        m_status = "fail-ep-rst-opt";
         return false;
     }
     if (!enableBluetoothProtocol(true)) {
         XYLog("Failed to enable Bluetooth protocol\n");
+        m_status = "fail-func-ctrl";
         return false;
     }
     if (!verifyHciController()) {
         XYLog("Firmware activated but HCI handoff verification failed\n");
+        m_status = "fail-hci-verify";
         return false;
     }
     return true;
@@ -198,6 +218,9 @@ bool BtMtk::setupFirmware79xx(const char *fwname, u32 devId)
         btmtk_section_map *sectionMap = (btmtk_section_map *)(fwBase + sectionMapOffset);
         u32 sectionOffset = get_unaligned_le32(&sectionMap->secoffset);
         u32 dlSize = get_unaligned_le32(&sectionMap->bin_info_spec.dlsize);
+        XYLog("section %u/%u type=0x%08x off=0x%x size=0x%x\n",
+              i, sectionNum, get_unaligned_le32(&sectionMap->sectype),
+              sectionOffset, dlSize);
 
         if (sectionMapOffset + MTK_SEC_MAP_COMMON_SIZE + MTK_SEC_MAP_NEED_SEND_SIZE > fwSize) {
             XYLog("Invalid section map payload offset: %zu\n", sectionMapOffset);
@@ -314,6 +337,7 @@ bool BtMtk::hciWmtSync(btmtk_hci_wmt_params *params)
     if (!params) {
         return false;
     }
+    XYLog("WMT op=0x%02x flag=0x%02x dlen=%u\n", params->op, params->flag, params->dlen);
 
     u32 status = BTMTK_WMT_INVALID;
     u16 hlen = (u16)(sizeof(btmtk_wmt_hdr) + params->dlen);
@@ -418,6 +442,7 @@ bool BtMtk::hciWmtSync(btmtk_hci_wmt_params *params)
     if (params->status) {
         *params->status = status;
     }
+    XYLog("WMT op=0x%02x -> status=%u evtLen=%u\n", evt->whdr.op, status, evtLen);
     return true;
 }
 
@@ -456,6 +481,7 @@ bool BtMtk::verifyHciController()
             XYLog("HCI handoff command 0x%04x failed: 0x%x\n", opcodes[i], result);
             return false;
         }
+        XYLog("HCI verify send op=0x%04x ok, waiting event\n", opcodes[i]);
         uint64_t deadline = 0;
         clock_interval_to_deadline(HCI_CMD_TIMEOUT, kMillisecondScale, &deadline);
         for (;;) {
@@ -476,6 +502,7 @@ bool BtMtk::verifyHciController()
             }
             if (length < sizeof(HciEventHdr) || length != event[1] + sizeof(HciEventHdr))
                 return false;
+            XYLog("HCI verify evt=0x%02x len=%u for op=0x%04x\n", event[0], length, opcodes[i]);
             if (event[0] != HCI_EV_CMD_COMPLETE)
                 continue;
             HciResponse *reply = (HciResponse *)event;
@@ -499,6 +526,58 @@ bool BtMtk::verifyHciController()
         }
     }
     XYLog("HCI handoff verified: Reset, Read Local Version, Read BD_ADDR\n");
+
+    /*
+     * Linux le_init4 hci_le_set_default_phy_sync: enable LE 2M PHY as the
+     * default connection PHY (HCI_OP_LE_SET_DEFAULT_PHY 0x2031, tx/rx = 1M|2M,
+     * all_phys = 0). Opt-in via -mtkbt2mphy because on some peers (e.g. Huawei
+     * P70) the 2M link degrades (90 -> 28 KB/s) from antenna-sharing
+     * coexistence and 2M's lower coding gain. 2M is a connection-layer default
+     * PHY, independent of scanning; sent after the HCI Reset so it is not
+     * cleared. bluetoothd inherits it unless it re-resets the controller.
+     */
+    int want2m = 0;
+    if (PE_parse_boot_argn("-mtkbt2mphy", &want2m, sizeof(want2m)) && want2m) {
+        struct __attribute__((packed)) {
+            HciCommandHdr hdr;
+            u8 params[3];
+        } phy {};
+        phy.hdr.opcode = OSSwapHostToLittleInt16(HCI_OP_LE_SET_DEFAULT_PHY);
+        phy.hdr.len = 3;
+        phy.params[0] = 0x00;                                   /* all_phys */
+        phy.params[1] = HCI_LE_SET_PHY_1M | HCI_LE_SET_PHY_2M;  /* tx */
+        phy.params[2] = HCI_LE_SET_PHY_1M | HCI_LE_SET_PHY_2M;  /* rx */
+        IOReturn phyResult = m_pUSBDeviceController->sendHCIRequest(&phy.hdr, HCI_CMD_TIMEOUT);
+        if (phyResult != kIOReturnSuccess) {
+            XYLog("LE Set Default PHY(2M) send failed: 0x%x\n", phyResult);
+        } else {
+            /* Drain the Command Complete so bluetoothd's event queue starts clean. */
+            uint64_t phyDeadline = 0;
+            clock_interval_to_deadline(HCI_CMD_TIMEOUT, kMillisecondScale, &phyDeadline);
+            for (;;) {
+                uint64_t now = 0, remaining = 0;
+                clock_get_uptime(&now);
+                if (now >= phyDeadline)
+                    break;
+                absolutetime_to_nanoseconds(phyDeadline - now, &remaining);
+                u8 event[260] {};
+                u32 length = 0;
+                IOReturn er = m_pUSBDeviceController->interruptPipeRead(
+                    event, sizeof(event), &length, (u32)(remaining / 1000000 + 1));
+                if (er != kIOReturnSuccess)
+                    break;
+                if (length >= sizeof(HciEventHdr) && event[0] == HCI_EV_CMD_COMPLETE) {
+                    HciResponse *reply = (HciResponse *)event;
+                    if (OSSwapLittleToHostInt16(reply->opcode) == HCI_OP_LE_SET_DEFAULT_PHY) {
+                        XYLog("LE Set Default PHY(1M|2M) status=0x%02x\n", reply->data[0]);
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        XYLog("LE 2M PHY disabled (default 1M); enable with -mtkbt2mphy\n");
+    }
     return true;
 }
 
@@ -567,6 +646,7 @@ bool BtMtk::resetDone()
 bool BtMtk::subsystemReset(u32 devId)
 {
     u32 value = 0;
+    XYLog("subsystemReset devId=0x%04x path=%s\n", devId, devId == 0x7922 ? "7922" : "usb-else");
 
     if (devId == 0x7922) {
         if (!uhwRegRead(MTK_BT_SUBSYS_RST, &value)) {

@@ -1,11 +1,11 @@
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
-// The Tahoe ABI and Skywalk registration sequence are adapted from
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+// The ABI and Skywalk registration sequence are adapted from
 // ForbiddenItlwm (GPL-2.0), commit dc0f0bfe52b3318017e02c0b8ea7a84a40d7a61d.
 #include "AirportItlwmV2.hpp"
 #include "MtkAwdlInterface.hpp"
 #include "MtkLLWInterface.hpp"
-#include <Airport/macOS26/IO80211ManagementBuffer.h>
-#include <Airport/macOS26/IOSkywalkPacketView.h>
+#include "MtkSequoiaAwdlRegistration.hpp"
+#include <Airport/AWDLCompat.h>
 #include <HAL/MtkAwdlActionFrame.hpp>
 #include <HAL/Awdl/AWDLVisitPlan.hpp>
 #include <HAL/MtkAwdlDiagnostics.hpp>
@@ -36,13 +36,17 @@ bool mtkAwdlTahoeAbiMatches()
     int no_awdl = 0;
     if (PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl)))
         return false;
-    // Verify IO80211AWDLProtocol vtable slots against live kernel symbols across Tahoe builds.
+    // Verify IO80211AWDLProtocol vtable slots against live kernel symbols. The
+    // comparison is slide-invariant: both the table entries and the symbol
+    // addresses come from the running kernel, so a wrong index simply fails
+    // the check (AWDL stays disabled) instead of dereferencing garbage.
     char build[32] = {};
     size_t length = sizeof(build) - 1;
     (void)sysctlbyname("kern.osversion", build, &length, nullptr, 0);
 
     const auto *slots = nativeAwdlVtable + 2;
     const uintptr_t pure = reinterpret_cast<uintptr_t>(&nativePureVirtual);
+#if __IO80211_TARGET == __MAC_26_0
     return slots[0] == reinterpret_cast<uintptr_t>(&nativeAwdlDestructor) &&
         slots[300] == reinterpret_cast<uintptr_t>(&nativeWakeFlags) &&
         slots[380] == reinterpret_cast<uintptr_t>(&nativeInterfaceCCA) &&
@@ -51,6 +55,22 @@ bool mtkAwdlTahoeAbiMatches()
         slots[460] == reinterpret_cast<uintptr_t>(&nativeSyncDPSStats) &&
         slots[504] == reinterpret_cast<uintptr_t>(&nativeVirtualReserved15) &&
         slots[505] == pure && slots[567] == pure && !slots[568];
+#else
+    // 24H241 (Sequoia) IO80211AWDLProtocol vtable. Its tail differs from 25G,
+    // so the slot indices are remapped here. Sequoia is explicitly opt-in: the
+    // ABI must match AND the user must pass -mtkawdl, so a default boot never
+    // publishes an untested awdl0.
+    int allow_awdl = 0;
+    if (!PE_parse_boot_argn("-mtkawdl", &allow_awdl, sizeof(allow_awdl)) || !allow_awdl)
+        return false;
+    return slots[0] == reinterpret_cast<uintptr_t>(&nativeAwdlDestructor) &&
+        slots[299] == reinterpret_cast<uintptr_t>(&nativeWakeFlags) &&
+        slots[380] == reinterpret_cast<uintptr_t>(&nativeInterfaceCCA) &&
+        slots[420] == reinterpret_cast<uintptr_t>(&nativeStatsDump) &&
+        slots[453] == reinterpret_cast<uintptr_t>(&nativeUpdateInterfaceDataStats) &&
+        slots[499] == reinterpret_cast<uintptr_t>(&nativeVirtualReserved15) &&
+        slots[500] == pure && slots[562] == pure && !slots[563];
+#endif
 }
 
 IOReturn MtkAWDLInterface::record(const char *operation, IOReturn result)
@@ -756,8 +776,14 @@ IOReturn MtkAWDLInterface::submitNativeAction(IO80211Controller *controller, con
                                             size_t length, uint32_t channel, int32_t rssi)
 {
     auto *pool = itlGetMgmtFramePool(controller);
-    auto *buffer = pool ? pool->getBuffer() : nullptr;
-    if (!buffer)
+    // A third-party controller may not have Apple's controller glue set up, in
+    // which case getMgmtFramePool() returns a garbage pointer; dispatching
+    // getBuffer() on it panics. Kernel pointers live at 0xffffff80_00000000
+    // and up, so anything below (or misaligned) is not a usable pool.
+    if (!pool || reinterpret_cast<uintptr_t>(pool) < 0xffffff8000000000ULL)
+        return kIOReturnNoResources;
+    auto *buffer = pool->getBuffer();
+    if (!buffer || (reinterpret_cast<uintptr_t>(buffer) & 0xF))
         return kIOReturnNoResources;
     auto *body = buffer->getBytesNoCopy();
     const size_t bodyLength = length - MtkAwdl::actionHeaderLength;
@@ -1431,9 +1457,12 @@ void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *sou
         uint32_t startTsfBE;
         apple80211_channel channel;
     } event = {};
-    static_assert(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START == 41 && sizeof(AwStart) == 36 &&
+    // 24H241 numbers this event 42; 25G332 numbers it 41. The record layout
+    // is identical on both.
+    static_assert((APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START == 42 ||
+        APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START == 41) && sizeof(AwStart) == 36 &&
         __builtin_offsetof(AwStart, topMaster) == 14 && __builtin_offsetof(AwStart, startTsfBE) == 20 &&
-        __builtin_offsetof(AwStart, channel) == 24, "25G332 AW start event layout");
+        __builtin_offsetof(AwStart, channel) == 24, "AWDL availability-window-start event layout");
     constexpr uint8_t zero[6] = {};
     auto valid = [&](const uint8_t *mac) { return !(mac[0] & 1) && memcmp(mac, zero, 6); };
     const auto *local = reinterpret_cast<const uint8_t *>(&self->appliedHardwareMac);
@@ -3758,12 +3787,21 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     workLoop->retain();
 
     stage("allocating-pools");
+    // Sequoia (XNU 11417) refuses quantum-pool metadata for a network interface
+    // (kern_nexus_controller_alloc_net_provider_instance -> EINVAL), so awdl0 is
+    // never attached. Type 1 makes a packet pool, as Apple's own drivers use;
+    // Tahoe keeps the type 0 every Tahoe test ran with.
+#if __IO80211_TARGET == __MAC_15_2
+    const UInt32 poolType = 1;
+#else
+    const UInt32 poolType = 0;
+#endif
     auto createPool = [&](const char *name, const uint32_t *sizes, size_t sizeCount,
                           uint32_t &allocatedCount) -> IOSkywalkPacketBufferPool * {
         for (size_t i = 0; i < sizeCount; ++i) {
             const uint32_t count = sizes[i];
             const IOSkywalkPacketBufferPool::PoolOptions opts = {count, count, 2048, 1, 4096, 0, 0};
-            if (auto *pool = IOSkywalkPacketBufferPool::withName(name, this, 0, &opts)) {
+            if (auto *pool = IOSkywalkPacketBufferPool::withName(name, this, poolType, &opts)) {
                 allocatedCount = count;
                 return pool;
             }
@@ -3805,10 +3843,17 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         ++queuesAdded;
     }
 
+    IOSkywalkPacketQueue *networkQueues[4];
+    for (unsigned i = 0; i < 4; ++i)
+        networkQueues[i] = reinterpret_cast<IOSkywalkPacketQueue *>(queues[i]);
+    stage("registering");
+    registrationAttempted = true;
+    const uint64_t registeredMac = __atomic_load_n(&requestedMac, __ATOMIC_RELAXED);
+#if __IO80211_TARGET == __MAC_26_0
+    // Native Tahoe AWDL Skywalk registration layout, as used by ForbiddenItlwm.
     RegistrationInfo info = {};
     if (!initRegistrationInfo(&info, 1, sizeof(info)))
         return fail(kIOReturnBadArgument);
-    // Native Tahoe AWDL Skywalk registration layout, as used by ForbiddenItlwm.
     auto put32 = [&info](size_t offset, UInt32 value) {
         memcpy(info.bytes + offset, &value, sizeof(value));
     };
@@ -3824,15 +3869,16 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     put32(0x40, 4);
     put32(0x48, 1484);
     put32(0x4c, 1484);
-    const uint64_t registeredMac = __atomic_load_n(&requestedMac, __ATOMIC_RELAXED);
     memcpy(info.bytes + 0x108, &registeredMac, sizeof(address));
-
-    IOSkywalkPacketQueue *networkQueues[4];
-    for (unsigned i = 0; i < 4; ++i)
-        networkQueues[i] = reinterpret_cast<IOSkywalkPacketQueue *>(queues[i]);
-    stage("registering");
-    registrationAttempted = true;
     const IOReturn result = registerEthernetInterface(&info, networkQueues, 4, txPool, rxPool, 0);
+#else
+    // 24H241 uses a 1428-byte MTU (not Tahoe's 1484) and the InfraInterface
+    // queue-array overload; MtkSequoiaAwdlRegistration encodes that layout.
+    uint8_t registrationMac[6];
+    memcpy(registrationMac, &registeredMac, sizeof(registrationMac));
+    const IOReturn result = MtkSequoiaAwdl::registerQueues(*this, networkQueues, txPool, rxPool,
+        registrationMac, MtkSequoiaAwdl::RegistrationFlags::normal);
+#endif
     if (result != kIOReturnSuccess)
         return fail(result);
 

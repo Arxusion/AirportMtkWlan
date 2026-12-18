@@ -105,6 +105,8 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     u_int16_t info = 0, desc = 0;
     int totlen = 0, bodylen = 0, paylen = 0;
 
+/* Drop-point diagnostics: a silent `goto done` here is why the 4-way
+ * handshake can appear to hang on enterprise networks. */
 #define EAPOL_KEY_DROP(reason)                                                  \
     do {                                                                        \
         XYLog("eapol_key_input: DROP %s (plen=%zu type=%u desc=%u info=0x%04x " \
@@ -120,6 +122,8 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     ifp->if_ibytes += mbuf_pkthdr_len(m);
 
     eh = mtod(m, struct ether_header *);
+    XYLog("eapol_key_input: ether_type=0x%04x dhost=%s\n",
+          ntohs(eh->ether_type), ether_sprintf(eh->ether_dhost));
     if (IEEE80211_IS_MULTICAST(eh->ether_dhost)) {
         ifp->if_imcasts++;
         EAPOL_KEY_DROP("multicast dhost");
@@ -134,6 +138,7 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
         EAPOL_KEY_DROP("nombuf header pullup");
     }
     key = mtod(m, struct ieee80211_eapol_key *);
+    XYLog("eapol_key_input: key type=%u desc=%u\n", key->type, key->desc);
 
     if (key->type != EAPOL_KEY)
         EAPOL_KEY_DROP("not EAPOL_KEY");
@@ -181,6 +186,7 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
 
     /* determine message type (see 8.5.3.7) */
     if (info & EAPOL_KEY_REQUEST) {
+        XYLog("eapol_key_input: dispatch EAPOL-Key Request\n");
 #ifndef IEEE80211_STA_ONLY
         /* EAPOL-Key Request frame */
         ieee80211_recv_eapol_key_req(ic, key, ni);
@@ -188,29 +194,39 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     } else if (info & EAPOL_KEY_PAIRWISE) {
         /* 4-Way Handshake */
         if (info & EAPOL_KEY_KEYMIC) {
-            if (info & EAPOL_KEY_KEYACK)
+            if (info & EAPOL_KEY_KEYACK) {
+                XYLog("eapol_key_input: dispatch 4-way msg 3/4\n");
                 ieee80211_recv_4way_msg3(ic, key, ni);
+            }
 #ifndef IEEE80211_STA_ONLY
-            else
+            else {
+                XYLog("eapol_key_input: dispatch 4-way msg 2or4\n");
                 ieee80211_recv_4way_msg2or4(ic, key, ni);
+            }
 #endif
-        } else if (info & EAPOL_KEY_KEYACK)
+        } else if (info & EAPOL_KEY_KEYACK) {
+            XYLog("eapol_key_input: dispatch 4-way msg 1/4\n");
             ieee80211_recv_4way_msg1(ic, key, ni);
-        else
+        } else {
             XYLog("eapol_key_input: DROP pairwise without MIC/ACK\n");
+        }
     } else {
         /* Group Key Handshake */
         if (!(info & EAPOL_KEY_KEYMIC))
             EAPOL_KEY_DROP("group key without MIC");
         if (info & EAPOL_KEY_KEYACK) {
+            XYLog("eapol_key_input: dispatch group msg1 (%s)\n",
+                  key->desc == EAPOL_KEY_DESC_WPA ? "WPA" : "RSN");
             if (key->desc == EAPOL_KEY_DESC_WPA)
                 ieee80211_recv_wpa_group_msg1(ic, key, ni);
             else
                 ieee80211_recv_rsn_group_msg1(ic, key, ni);
         }
 #ifndef IEEE80211_STA_ONLY
-        else
+        else {
+            XYLog("eapol_key_input: dispatch group msg2\n");
             ieee80211_recv_group_msg2(ic, key, ni);
+        }
 #endif
     }
 done:
@@ -233,20 +249,26 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
     
 #ifndef IEEE80211_STA_ONLY
     if (ic->ic_opmode != IEEE80211_M_STA &&
-        ic->ic_opmode != IEEE80211_M_IBSS)
+        ic->ic_opmode != IEEE80211_M_IBSS) {
+        XYLog("4way msg1: DROP opmode=%d\n", ic->ic_opmode);
         return;
+    }
 #endif
     /*
      * Message 1 is always expected while RSN is active since some
      * APs will rekey the PTK by sending Msg1/4 after some time.
      */
     if (ni->ni_rsn_supp_state == RSNA_SUPP_INITIALIZE) {
+        XYLog("4way msg1: DROP supp_state INITIALIZE\n");
         DPRINTF(("unexpected in state: %d\n", ni->ni_rsn_supp_state));
         return;
     }
     /* enforce monotonicity of key request replay counter */
     if (ni->ni_replaycnt_ok &&
         BE_READ_8(key->replaycnt) <= ni->ni_replaycnt) {
+        XYLog("4way msg1: DROP replay cnt=%llu last=%llu\n",
+              (unsigned long long)BE_READ_8(key->replaycnt),
+              (unsigned long long)ni->ni_replaycnt);
         ic->ic_stats.is_rx_eapol_replay++;
         return;
     }
@@ -279,7 +301,7 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
         XYLog("4way msg1: DROP bad PMKID KDE len=%u\n", pmkid[1]);
         return;
     }
-    
+
     if (ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
         /* retrieve the PMK for this (AP,PMKID) */
         pmk = ieee80211_pmksa_find(ic, ni,
@@ -288,6 +310,8 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
             XYLog("4way msg1: DROP no PMK for %s (pmkid=%d akm=0x%x)\n",
                   ether_sprintf(ni->ni_macaddr), pmkid != NULL,
                   ni->ni_rsnakms);
+            DPRINTF(("no PMK available for %s\n",
+                     ether_sprintf(ni->ni_macaddr)));
             return;
         }
         memcpy(ni->ni_pmk, pmk->pmk_key, IEEE80211_PMK_LEN);
@@ -327,7 +351,10 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
               ether_sprintf(ni->ni_macaddr));
     
     /* send message 2 to authenticator using TPTK */
-    (void)ieee80211_send_4way_msg2(ic, ni, key->replaycnt, &tptk);
+    {
+        int rv = ieee80211_send_4way_msg2(ic, ni, key->replaycnt, &tptk);
+        XYLog("4way msg1: sent msg 2/4 rv=%d\n", rv);
+    }
 }
 
 #ifndef IEEE80211_STA_ONLY
@@ -428,29 +455,38 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
     
 #ifndef IEEE80211_STA_ONLY
     if (ic->ic_opmode != IEEE80211_M_STA &&
-        ic->ic_opmode != IEEE80211_M_IBSS)
+        ic->ic_opmode != IEEE80211_M_IBSS) {
+        XYLog("4way msg3: DROP opmode=%d\n", ic->ic_opmode);
         return;
+    }
 #endif
     /* discard if we're not expecting this message */
     if (ni->ni_rsn_supp_state != RSNA_SUPP_PTKNEGOTIATING &&
         ni->ni_rsn_supp_state != RNSA_SUPP_PTKDONE) {
+        XYLog("4way msg3: DROP supp_state=%d\n", ni->ni_rsn_supp_state);
         DPRINTF(("unexpected in state: %d\n", ni->ni_rsn_supp_state));
         return;
     }
     /* enforce monotonicity of key request replay counter */
     if (ni->ni_replaycnt_ok &&
         BE_READ_8(key->replaycnt) <= ni->ni_replaycnt) {
+        XYLog("4way msg3: DROP replay cnt=%llu last=%llu\n",
+              (unsigned long long)BE_READ_8(key->replaycnt),
+              (unsigned long long)ni->ni_replaycnt);
         ic->ic_stats.is_rx_eapol_replay++;
         return;
     }
     /* make sure that a PMK has been selected */
     if (!(ni->ni_flags & IEEE80211_NODE_PMK)) {
+        XYLog("4way msg3: DROP no PMK selected for %s\n",
+              ether_sprintf(ni->ni_macaddr));
         DPRINTF(("no PMK found for %s\n",
                  ether_sprintf(ni->ni_macaddr)));
         return;
     }
     /* check that ANonce matches that of Message 1 */
     if (memcmp(key->nonce, ni->ni_nonce, EAPOL_KEY_NONCE_LEN) != 0) {
+        XYLog("4way msg3: DROP ANonce mismatch\n");
         DPRINTF(("ANonce does not match msg 1/4\n"));
         return;
     }
@@ -463,16 +499,19 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
     /* check Key MIC field using KCK */
     if (ieee80211_eapol_key_check_mic(key, tptk.kck) != 0) {
         XYLog("4way msg3: DROP key MIC failed (wrong PMK/password?)\n");
+        DPRINTF(("key MIC failed\n"));
         ic->ic_stats.is_rx_eapol_badmic++;
         return;
     }
     /* install TPTK as PTK now that MIC is verified */
     memcpy(&ni->ni_ptk, &tptk, sizeof(tptk));
+    XYLog("4way msg3: MIC ok, installing PTK\n");
     
     /* if encrypted, decrypt Key Data field using KEK */
     if ((info & EAPOL_KEY_ENCRYPTED) &&
         ieee80211_eapol_key_decrypt(key, ni->ni_ptk.kek) != 0) {
         XYLog("4way msg3: DROP key data decrypt failed\n");
+        DPRINTF(("decryption failed\n"));
         return;
     }
     
@@ -530,16 +569,19 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
     if (rsnie1 == NULL) {
         XYLog("4way msg3: DROP missing RSN IE (paylen=%d)\n",
               BE_READ_2(key->paylen));
+        DPRINTF(("missing RSN IE\n"));
         return;
     }
     /* key data must be encrypted if GTK is included */
     if (gtk != NULL && !(info & EAPOL_KEY_ENCRYPTED)) {
         XYLog("4way msg3: DROP GTK not encrypted\n");
+        DPRINTF(("GTK not encrypted\n"));
         return;
     }
     /* GTK KDE must be included if IGTK KDE is present */
     if (igtk != NULL && gtk == NULL) {
         XYLog("4way msg3: DROP IGTK without GTK\n");
+        DPRINTF(("IGTK KDE found but GTK KDE missing\n"));
         return;
     }
     /* check that the Install bit is set if using pairwise keys */
@@ -547,6 +589,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
         !(info & EAPOL_KEY_INSTALL)) {
         XYLog("4way msg3: DROP pairwise but Install bit clear (cipher=0x%x)\n",
               ni->ni_rsncipher);
+        DPRINTF(("pairwise cipher but !Install\n"));
         return;
     }
     
@@ -591,8 +634,11 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
               ether_sprintf(ni->ni_macaddr));
     
     /* send message 4 to authenticator */
-    if (ieee80211_send_4way_msg4(ic, ni) != 0)
+    if (ieee80211_send_4way_msg4(ic, ni) != 0) {
+        XYLog("4way msg3: send msg 4/4 FAILED\n");
         return;    /* ..authenticator will retry */
+    }
+    XYLog("4way msg3: sent msg 4/4\n");
     
     /*
      * Only install a new pairwise key if we are still expecting a new key,

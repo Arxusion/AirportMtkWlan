@@ -330,8 +330,11 @@ sendHCIRequest(HciCommandHdr *cmd, uint32_t timeout)
         .wIndex = 0,
         .wLength = (uint16_t)(HCI_COMMAND_HDR_SIZE + cmd->len)
     };
-    
+
     IOReturn result = m_pInterface->deviceRequest(request, cmd, actualLength, timeout);
+    XYLog("HCI cmd op=0x%04x len=%u -> 0x%x actual=%u%s\n",
+          OSSwapLittleToHostInt16(cmd->opcode), cmd->len, result, actualLength,
+          (result == kIOReturnSuccess && actualLength != request.wLength) ? " und ERR" : "");
     if (result == kIOReturnSuccess && actualLength != request.wLength)
         return kIOReturnUnderrun;
     return result;
@@ -350,12 +353,29 @@ controlRequest(uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue, uint16_
         .wIndex = wIndex,
         .wLength = length
     };
-    
-    return m_pDevice->deviceRequest(m_pClient, request, data, actualLength, timeout);
+
+    IOReturn result = m_pDevice->deviceRequest(m_pClient, request, data, actualLength, timeout);
+    if (data && length >= 4 && (bmRequestType & 0x80) && result == kIOReturnSuccess) {
+        uint32_t val = 0;
+        memcpy(&val, data, 4);
+        XYLog("ctrl type=0x%02x req=0x%02x val=0x%04x idx=0x%04x -> 0x%x actual=%u data=0x%08x\n",
+              bmRequestType, bRequest, wValue, wIndex, result, actualLength, val);
+    } else {
+        XYLog("ctrl type=0x%02x req=0x%02x val=0x%04x idx=0x%04x -> 0x%x actual=%u\n",
+              bmRequestType, bRequest, wValue, wIndex, result, actualLength);
+    }
+    return result;
 }
 
 IOReturn USBDeviceController::
 readWMTEvent(void *buf, uint32_t bufSize, uint32_t *size, uint32_t timeout)
+{
+    return readDeviceWMTEvent(m_pDevice, m_pClient, buf, bufSize, size, timeout);
+}
+
+IOReturn USBDeviceController::
+readDeviceWMTEvent(IOUSBHostDevice *dev, IOService *client, void *buf, uint32_t bufSize,
+                   uint32_t *size, uint32_t timeout)
 {
     if (!buf || bufSize == 0) {
         return kIOReturnBadArgument;
@@ -377,7 +397,7 @@ readWMTEvent(void *buf, uint32_t bufSize, uint32_t *size, uint32_t timeout)
     while (true) {
         actualLength = 0;
         memset(tmp, 0, sizeof(tmp));
-        IOReturn ret = m_pDevice->deviceRequest(m_pClient, request, tmp, actualLength, 100);
+        IOReturn ret = dev->deviceRequest(client, request, tmp, actualLength, 100);
         if (ret != kIOReturnSuccess && ret != kIOReturnTimeout) {
             return ret;
         }
@@ -390,6 +410,8 @@ readWMTEvent(void *buf, uint32_t bufSize, uint32_t *size, uint32_t timeout)
             if (actualLength > bufSize) {
                 XYLog("%s buf size too small. buflen: %d act: %d\n", __FUNCTION__, bufSize, actualLength);
             }
+            XYLog("WMT evt ok len=%u hdr=%02x %02x %02x %02x %02x %02x\n",
+                  actualLength, tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5]);
             return kIOReturnSuccess;
         }
         uint64_t now = 0;
@@ -399,6 +421,7 @@ readWMTEvent(void *buf, uint32_t bufSize, uint32_t *size, uint32_t timeout)
         }
         IODelay(500);
     }
+    XYLog("WMT evt timeout (deadline reached)\n");
     return kIOReturnTimeout;
 }
 
@@ -428,6 +451,7 @@ bulkWrite(const void *data, uint32_t length, uint32_t timeout)
         buffer->release();
         return ret;
     }
+    /* Success path: release the descriptor we created (v2.4.6 leak fix). */
     buffer->release();
     return ret;
 }

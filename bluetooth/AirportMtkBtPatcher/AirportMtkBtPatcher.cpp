@@ -18,9 +18,62 @@
 #include <Headers/plugin_start.hpp>
 #include <sys/vnode.h>
 #include <mach/vm_param.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "AirportMtkBtPatcher.hpp"
 #include "MtkBtIds.hpp"
+
+/*
+ * IORegistry-readable bring-up log. SYSLOG only lands in the unified log,
+ * which rotates away; mirror the BT-specific patcher events (VID:PID remap,
+ * routed patches, HCI opcodes) into "MtkBtPatcherLog" on the BT service so a
+ * single boot shows the whole sequence:
+ *     ioreg -w0 -r -l | grep -o '"MtkBtPatcherLog[^;]*'
+ */
+static char       g_btPatchLog[8192];
+static size_t     g_btPatchLogLen = 0;
+static IOLock    *g_btPatchLogLock = nullptr;
+static IOService *g_btPatchLogSvc = nullptr;
+
+static void btPatchLogSetService(IOService *svc)
+{
+    if (!g_btPatchLogLock)
+        g_btPatchLogLock = IOLockAlloc();
+    g_btPatchLogSvc = svc;
+}
+
+static void btPatchLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void btPatchLog(const char *fmt, ...)
+{
+    char line[400];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+
+    IOLog("AirportMtkBtPatcher: %s", line);
+
+    if (!g_btPatchLogLock)
+        return;
+    IOLockLock(g_btPatchLogLock);
+    size_t n = strlen(line);
+    if (g_btPatchLogLen + n + 1 >= sizeof(g_btPatchLog)) {
+        size_t keep = sizeof(g_btPatchLog) / 2;
+        memmove(g_btPatchLog, g_btPatchLog + (g_btPatchLogLen - keep), keep);
+        g_btPatchLogLen = keep;
+    }
+    memcpy(g_btPatchLog + g_btPatchLogLen, line, n);
+    g_btPatchLogLen += n;
+    g_btPatchLog[g_btPatchLogLen] = '\0';
+    if (g_btPatchLogSvc) {
+        OSString *s = OSString::withCString(g_btPatchLog);
+        if (s) {
+            g_btPatchLogSvc->setProperty("MtkBtPatcherLog", s);
+            s->release();
+        }
+    }
+    IOLockUnlock(g_btPatchLogLock);
+}
 
 static CAirportMtkBtPatcher mtkBtPatcher;
 static CAirportMtkBtPatcher *callbackMtkBtPatcher = nullptr;
@@ -79,6 +132,13 @@ static KernelPatcher::KextInfo AirportMtkBtPatcher_IOUsbHostInfo {
 
 static IONotifier *gUsbIfNotifier = nullptr;
 static bool gSkipMt7921Srs = false;
+// Diagnostic opt-in (-mtkbtextscan): skip the legacy-scan/legacy-connection
+// forcing patches so bluetoothd runs its native LE extended scan, and hex-dump
+// the LE scan/connection HCI commands so the extended-scan parameters
+// (interval/window/filter_policy/PHY) can be compared against Linux
+// hci_le_set_ext_scan_param_sync. Default off; the stock MT7922 returns 0
+// scan reports with extended scan so discovery will be broken while enabled.
+static bool gExtScanDiag = false;
 static IOLock *gHciStateLock = nullptr;
 
 static void setUsbVidPidProperties(IOService *svc)
@@ -104,16 +164,27 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
 
     auto *vidObj = OSDynamicCast(OSNumber, dev->getProperty("idVendor"));
     auto *pidObj = OSDynamicCast(OSNumber, dev->getProperty("idProduct"));
-    if (!vidObj || !pidObj)
+    if (!vidObj || !pidObj) {
+        btPatchLog("interface %s: no VID/PID on provider\n", newService->getName());
         return true;
+    }
 
     uint32_t vid = vidObj->unsigned32BitValue();
     uint32_t pid = pidObj->unsigned32BitValue();
+    // Publish the bring-up log on the MediaTek controller only. Every USB
+    // interface publishes through here, and binding to the first one (e.g. a
+    // Logitech receiver) hides the HCI trace we need.
+    if (MtkBtIds::isKnownMtkBtUsbId(vid, pid))
+        btPatchLogSetService(dev);
+    btPatchLog("interface published vid=0x%04x pid=0x%04x dev=%s\n",
+               vid, pid, dev->getName());
     if (MtkBtIds::shouldRemapBamUsbId(vid, pid, !gSkipMt7921Srs)) {
         setUsbVidPidProperties(dev);
         setUsbVidPidProperties(newService);
         SYSLOG(DRV_NAME, "[BAM] Remapped IORegistry 0x%04x:0x%04x -> 0x%04x:0x%04x on %s",
                vid, pid, MtkBtIds::kBamMt7922Vid, MtkBtIds::kBamMt7922Pid, dev->getName());
+        btPatchLog("  -> remapped to 0x%04x:0x%04x\n",
+                   MtkBtIds::kBamMt7922Vid, MtkBtIds::kBamMt7922Pid);
     } else {
         auto *ifVidObj = OSDynamicCast(OSNumber, newService->getProperty("idVendor"));
         auto *ifPidObj = OSDynamicCast(OSNumber, newService->getProperty("idProduct"));
@@ -154,74 +225,60 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
             SYSLOG(DRV_NAME, "[CS] Patched BlueTool SkipBluetoothAutomaticFirmwareUpdate");
         }
     } else if (strcmp(path + 10, "bluetoothd") == 0) {
-        // 1. Disable Extended Scanning (stock MT7922 returns 0 scan reports with extended scan enabled)
-        //    48 8b 08 48 89 c7 ff 91 a8 09 00 00 41 89 c6 88 05
-        //    Replace callq *0x9a8(%rcx) -> xorl %eax, %eax; nop*4
-        static constexpr uint8_t kExtScanFind[] = {
-            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
-            0xff, 0x91, 0xa8, 0x09, 0x00, 0x00,
-            0x41, 0x89, 0xc6, 0x88, 0x05
+        /*
+         * -mtkbtextscan diagnostic mode: skip every legacy-scan forcing patch so
+         * bluetoothd drives the native LE extended scan (0x2041/0x2042) and
+         * extended connection (0x2043). Used to capture why the MTK firmware
+         * returns 0 scan reports with extended scan; discovery is broken while
+         * this flag is set. Default (flag absent) keeps the working legacy path.
+         */
+        if (!gExtScanDiag) {
+        // BTLEAdvFixup (Sequoia 15.8.3 / 24H241): bluetoothd's chip-family check
+        // rejects third-party controllers (MT7921), so LE_InitMultipleAdvertising
+        // has no working route and LE advertising never starts -- bluetoothd then
+        // loops with reason 654 "Exceed max allowed consecutive command disallowed"
+        // (status 0xFFFF, ~48% CPU, BLE discovery dead). Force the "extended
+        // advertising/scanning supported" path, send the per-set random address,
+        // and use extended connections. Offsets: capability queries *0x7c0 (adv
+        // sets) and *0x848 (ext scanning), chipset field at 0x2f8.
+        static constexpr uint8_t kAdvertFind[] = {
+            0x84,0xc0, 0x0f,0x84,0x38,0x01,0x00,0x00, 0xe8,0x10,0x4c,0xf9,0xff,
+            0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xff,0x91,0xc0,0x07,0x00,0x00, 0x41,0x89,0xc6 };
+        static constexpr uint8_t kAdvertRepl[] = {
+            0x84,0xc0, 0x90,0x90,0x90,0x90,0x90,0x90, 0xe8,0x10,0x4c,0xf9,0xff,
+            0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xb8,0x01,0x00,0x00,0x00,0x90, 0x41,0x89,0xc6 };
+        static constexpr uint8_t kScanFind[] = {
+            0x84,0xc0, 0x0f,0x84,0x38,0x01,0x00,0x00, 0xe8,0xba,0x4e,0xf9,0xff,
+            0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xff,0x91,0x48,0x08,0x00,0x00, 0x41,0x89,0xc6 };
+        static constexpr uint8_t kScanRepl[] = {
+            0x84,0xc0, 0x90,0x90,0x90,0x90,0x90,0x90, 0xe8,0xba,0x4e,0xf9,0xff,
+            0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xb8,0x01,0x00,0x00,0x00,0x90, 0x41,0x89,0xc6 };
+        static constexpr uint8_t kRandFind[] = {
+            0x83,0xb8,0xf8,0x02,0x00,0x00,0x03, 0x77,0x23, 0x31,0xff, 0xe8,0x59,0xab,0xd2,0xff };
+        static constexpr uint8_t kRandRepl[] = {
+            0x83,0xb8,0xf8,0x02,0x00,0x00,0x03, 0x77,0x23, 0x90,0x90, 0x90,0x90,0x90,0x90,0x90 };
+        static constexpr uint8_t kConnFind[] = {
+            0x0f,0xb6,0xbd,0x5e,0xff,0xff,0xff, 0xe8,0x00,0xcf,0xd3,0xff };
+        static constexpr uint8_t kConnRepl[] = {
+            0xbf,0x01,0x00,0x00,0x00,0x90,0x90, 0xe8,0x00,0xcf,0xd3,0xff };
+        static constexpr uint8_t kDupFind[] = {
+            0xf6,0x85,0x00,0xfe,0xff,0xff,0x01,0x75,0x0d,0xf6,0x85,0x28,0xfe,0xff,0xff,0x01,
+            0x74,0x04,0x31,0xc0,0xeb,0x0b,0x8b,0x85,0xf8,0xfd,0xff,0xff,0x34,0x01,0x41,0x88,
+            0x07,0x41,0x88,0x47,0x03 };
+        static constexpr uint8_t kDupRepl[] = {
+            0x8b,0x85,0xf8,0xfd,0xff,0xff,0x34,0x01,0x41,0x88,0x07,0x41,0xc6,0x47,0x03,0x00,
+            0xeb,0x13,0x31,0xc0,0xeb,0x0b,0x8b,0x85,0xf8,0xfd,0xff,0xff,0x34,0x01,0x41,0x88,
+            0x07,0x41,0x88,0x47,0x03 };
+        auto apply = [page](const uint8_t *find, const uint8_t *repl, size_t size, const char *what) {
+            if (KernelPatcher::findAndReplace(page, PAGE_SIZE, find, size, repl, size))
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd %s", what);
         };
-        static constexpr uint8_t kScanCallZeroRepl[] = {
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x31, 0xc0, 0x90, 0x90, 0x90, 0x90,
-            0x00, 0x00, 0x00, 0x00, 0x00
-        };
-        static constexpr uint8_t kScanCallZeroMask[] = {
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0x00, 0x00, 0x00, 0x00, 0x00
-        };
-        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
-                kExtScanFind, sizeof(kExtScanFind), nullptr, 0,
-                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
-            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableExtScans");
-        }
-
-        // 2. Disable Scan Enhancements VSC (stock MT7922 returns STATUS 3601 on Apple SRS Scan Enhancement VSC)
-        //    48 8b 08 48 89 c7 ff 91 d8 09 00 00 41 89 c6 88 05
-        //    Replace callq *0x9d8(%rcx) -> xorl %eax, %eax; nop*4
-        static constexpr uint8_t kScanEnhFind[] = {
-            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
-            0xff, 0x91, 0xd8, 0x09, 0x00, 0x00,
-            0x41, 0x89, 0xc6, 0x88, 0x05
-        };
-        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
-                kScanEnhFind, sizeof(kScanEnhFind), nullptr, 0,
-                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
-            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableScanEnhancements");
-        }
-
-        // 2b. Disable Enhanced Connections (LE Extended Create Connection 0x2043 / V2 0x2085).
-        //     Because DisableExtScans forces Legacy LE Scan (0x200B/0x200C), MT7922 strictly
-        //     enforces BT 5.x Legacy vs Extended LE command exclusivity and rejects 0x2043
-        //     with 0x0C (Command Disallowed / STATUS 712), causing bluetoothd to hit
-        //     "Exceed max allowed consecutive command disallowed events" (reason=654) and
-        //     crash-loop every 10s whenever Continuity/AirDrop initiates a BLE connection.
-        //     Forcing legacy LE Create Connection (0x200D) matches legacy scan cleanly.
-        //     48 8b 08 48 89 c7 ff 91 b0 09 00 00 41 89 c6 88 05  (callq *0x9b0(%rcx))
-        //     48 8b 08 48 89 c7 ff 91 b8 09 00 00 41 89 c6 88 05  (callq *0x9b8(%rcx))
-        static constexpr uint8_t kEnhConnFind[] = {
-            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
-            0xff, 0x91, 0xb0, 0x09, 0x00, 0x00,
-            0x41, 0x89, 0xc6, 0x88, 0x05
-        };
-        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
-                kEnhConnFind, sizeof(kEnhConnFind), nullptr, 0,
-                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
-            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableEnhancedConnections");
-        }
-
-        static constexpr uint8_t kEnhConnV2Find[] = {
-            0x48, 0x8b, 0x08, 0x48, 0x89, 0xc7,
-            0xff, 0x91, 0xb8, 0x09, 0x00, 0x00,
-            0x41, 0x89, 0xc6, 0x88, 0x05
-        };
-        if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
-                kEnhConnV2Find, sizeof(kEnhConnV2Find), nullptr, 0,
-                kScanCallZeroRepl, sizeof(kScanCallZeroRepl), kScanCallZeroMask, sizeof(kScanCallZeroMask))) {
-            SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableEnhancedConnectionsV2");
-        }
+        apply(kAdvertFind, kAdvertRepl, sizeof(kAdvertFind), "ForceExtendedAdvertising");
+        apply(kScanFind,   kScanRepl,   sizeof(kScanFind),   "ForceExtendedScanning");
+        apply(kRandFind,   kRandRepl,   sizeof(kRandFind),   "SetRandomAddressPerSet");
+        apply(kConnFind,   kConnRepl,   sizeof(kConnFind),   "ForceExtendedConnection");
+        apply(kDupFind,    kDupRepl,    sizeof(kDupFind),    "DupFilter");
+        }  // !gExtScanDiag (BTLEAdvFixup extended-advertising patches)
 
         // 3. Allow MtkLoadRomPatch to return 0 instead of 0x72 when /etc/bluetool/BT_RAM_CODE_MT7922*
         //    is not present on disk (firmware is already loaded by SimpleMtkBtFw/AirportMtkBtFw).
@@ -467,6 +524,9 @@ bool CAirportMtkBtPatcher::init()
     DBGLOG(DRV_NAME, "%s", __PRETTY_FUNCTION__);
     callbackMtkBtPatcher = this;
     gSkipMt7921Srs = checkKernelArgument("-mtkbtno7921srs");
+    gExtScanDiag = checkKernelArgument("-mtkbtextscan");
+    if (gExtScanDiag)
+        SYSLOG(DRV_NAME, "[DIAG] -mtkbtextscan enabled: native ext scan + HCI hex trace");
     if (!gHciStateLock)
         gHciStateLock = IOLockAlloc();
     if (getKernelVersion() < KernelVersion::Monterey) {
@@ -599,6 +659,7 @@ const uint8_t randomAddressHci[9] = {0x05, 0x20, 0x06, 0x94, 0x50, 0x64, 0xD0, 0
 
 #define MAX_HCI_BUF_LEN                 255
 #define HCI_OP_RESET                    0x0c03
+#define HCI_OP_LE_SET_EVENT_MASK        0x2001
 #define HCI_OP_LE_SET_RANDOM_ADDR       0x2005
 #define HCI_OP_LE_SET_SCAN_PARAM        0x200B
 #define HCI_OP_LE_SET_SCAN_ENABLE       0x200C
@@ -613,6 +674,16 @@ const uint8_t randomAddressHci[9] = {0x05, 0x20, 0x06, 0x94, 0x50, 0x64, 0xD0, 0
 #define HCI_OP_LE_CLEAR_ADV_SETS        0x203D
 #define HCI_OP_LE_SET_EXT_SCAN_PARAMS   0x2041
 #define HCI_OP_LE_SET_EXT_SCAN_ENABLE   0x2042
+#define HCI_OP_LE_CREATE_CONN           0x200D
+#define HCI_OP_LE_EXT_CREATE_CONN       0x2043
+#define HCI_OP_LE_SET_PHY               0x2032
+#define HCI_OP_LE_SET_DATA_LEN          0x2022
+
+// LE Set Event Mask, byte 1 bit 4 (mask bit 12): LE Extended Advertising
+// Report. bluetoothd leaves this bit off for third-party controllers; with the
+// extended-scan path forced on, the MT7921/MT7961 then scans but never reports
+// a single advertisement, so BLE discovery (AirDrop) sees nothing.
+#define HCI_LE_EVENT_MASK_EXT_ADV_REPORT 0x10
 
 struct MtkAdvHandleState {
     uint8_t ownAddrType;
@@ -654,6 +725,10 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     HciCommandHdr *hdr = nullptr;
     uint32_t hdrLen = 0;
     char hciBuf[MAX_HCI_BUF_LEN] = {0};
+    // LE Set Event Mask must be re-sent *after* bluetoothd's own command (which
+    // clears the extended-report bit); the send therefore happens just before the
+    // hook returns, not while the peeked command is being classified.
+    bool needSendEventMask = false;
 
     // Inspect only Class Host-to-Device HCI control requests (bRequest == 0) aimed
     // at our MediaTek Bluetooth controller. Non-BT USB devices (audio DACs, HID,
@@ -661,36 +736,77 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
     const bool isOutHciReq = ((request.bmRequestType & 0xE0) == 0x20) &&
                              request.bRequest == 0 &&
                              isTargetMtkBtHostDevice(that);
+    // -mtkbtextscan: log every HCI (bRequest == 0) control request that reaches
+    // the patcher, with its data/descriptor state, so we can see whether the LE
+    // scan/connection commands are issued at all and why the HCI peek is skipped.
+    if (gExtScanDiag && request.bRequest == 0) {
+        btPatchLog("REQ bmReq=0x%02x wLen=%u data=%p desc=%p target=%d\n",
+                   request.bmRequestType, request.wLength, data, descriptor,
+                   isTargetMtkBtHostDevice(that) ? 1 : 0);
+    }
     if (isOutHciReq) {
         if (data == nullptr) {
             if (descriptor != nullptr) {
-                bool needsPrepare = getKernelVersion() >= KernelVersion::Sequoia;
-                IOReturn status = needsPrepare
-                    ? descriptor->prepare(kIODirectionOut)
-                    : kIOReturnSuccess;
-
-                if (status == kIOReturnSuccess) {
-                    IOByteCount descLen = descriptor->getLength();
-                    if (descLen > 0) {
-                        hdrLen = (uint32_t)descriptor->readBytes(
-                            0, hciBuf, min(descLen, (IOByteCount)MAX_HCI_BUF_LEN));
-                    }
-                    // Complete immediately after copying out our small header: when
-                    // completion != nullptr, oldHostDeviceRequest runs asynchronously
-                    // and owns the descriptor lifetime until the USB transfer finishes.
-                    if (needsPrepare)
+                IOByteCount descLen = descriptor->getLength();
+                if (descLen > 0) {
+                    const void *bytes = nullptr;
+                    /*
+                     * IOBufferMemoryDescriptor: getBytesNoCopy() is safe and
+                     * does not touch prepare state. bluetoothd's control-request
+                     * buffer is a general IOGeneralMemoryDescriptor; on Sequoia
+                     * it arrives unprepared, so wire it for the copy and
+                     * complete it again before forwarding the original request
+                     * (the same sequence BTLEAdvFixup uses on Sequoia).
+                     */
+                    if (auto *memDesc = OSDynamicCast(IOBufferMemoryDescriptor, descriptor))
+                        bytes = memDesc->getBytesNoCopy();
+                    if (bytes != nullptr) {
+                        hdrLen = (uint32_t)min(descLen, (IOByteCount)MAX_HCI_BUF_LEN);
+                        memcpy(hciBuf, bytes, hdrLen);
+                    } else if (descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
+                        hdrLen = (uint32_t)min(descLen, (IOByteCount)MAX_HCI_BUF_LEN);
+                        descriptor->readBytes(0, hciBuf, hdrLen);
                         descriptor->complete(kIODirectionOut);
+                    }
                 }
             }
             if (hdrLen >= 3)
                 hdr = (HciCommandHdr *)hciBuf;
         } else if (request.wLength >= 3) {
-            hdr = (HciCommandHdr *)data;
+            // Copy so the event-mask rewrite below never writes into bluetoothd's
+            // (read-only) command buffer.
             hdrLen = min((uint32_t)request.wLength, (uint32_t)MAX_HCI_BUF_LEN);
+            memcpy(hciBuf, data, hdrLen);
+            hdr = (HciCommandHdr *)hciBuf;
         }
     }
 
     if (hdr && hdrLen >= 3) {
+        // In diagnostic mode suppress the 0xFC6F (WMT event read) flood so the
+        // LE scan/connection DIAG entries below survive in the 16 KiB ring.
+        if (!gExtScanDiag || hdr->opcode != 0xFC6F)
+            btPatchLog("HCI op=0x%04x len=%u bmReq=0x%02x\n",
+                       hdr->opcode, hdr->len, request.bmRequestType);
+        // -mtkbtextscan: hex-dump the first HCI commands (bounded) so the native
+        // extended-scan / WMT-vendor-scan parameters can be captured and compared
+        // against Linux hci_le_set_ext_scan_param_sync. Logging every command
+        // (not just LE opcodes) reveals whether MTK uses WMT vendor scan.
+        static uint32_t sDiagHexCount = 0;
+        if (gExtScanDiag && sDiagHexCount < 80) {
+            ++sDiagHexCount;
+            static const char kHexDig[] = "0123456789abcdef";
+            const uint8_t *raw = reinterpret_cast<const uint8_t *>(hdr);
+            char hex[24 * 3 + 1];
+            uint32_t n = hdrLen < 24 ? hdrLen : 24;
+            uint32_t p = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                hex[p++] = ' ';
+                hex[p++] = kHexDig[raw[i] >> 4];
+                hex[p++] = kHexDig[raw[i] & 0xF];
+            }
+            hex[p] = 0;
+            btPatchLog("DIAG op=0x%04x len=%u:%s\n", hdr->opcode, hdrLen, hex);
+        }
         bool doHexLog = false;
         uint32_t logSeq = 0;
         bool needSendRandomAddr = false;
@@ -712,6 +828,12 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
                 gAdvHandles[i].paramsSet = false;
                 gAdvHandles[i].addrSent = false;
             }
+        } else if (hdr->opcode == HCI_OP_LE_SET_EVENT_MASK && hdr->len == 8 && hdrLen >= 11 &&
+                   (hciBuf[4] & HCI_LE_EVENT_MASK_EXT_ADV_REPORT) == 0) {
+            // bluetoothd omits the LE Extended Advertising Report bit for
+            // third-party controllers, so an extended scan never delivers a
+            // report on the MT7921/MT7961. Re-send the mask with the bit set.
+            needSendEventMask = true;
         } else if (hdr->opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
             // Host already programmed a real random address (CA); never overwrite it
             // with the fallback dummy address on subsequent 0x200B/0x2041 commands.
@@ -835,5 +957,29 @@ IOReturn CAirportMtkBtPatcher::newHostDeviceRequest(void *that, IOService *provi
             }
         }
     }
-    return FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
+    IOReturn result = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(
+        that, provider, request, data, descriptor, length, completion, timeout);
+    // Re-send LE Set Event Mask *after* bluetoothd's own command has been
+    // accepted: the original clears the extended-report bit, so only this second
+    // command leaves the controller reporting extended advertisements.
+    if (needSendEventMask && result == kIOReturnSuccess) {
+        uint8_t maskCmd[11];
+        memcpy(maskCmd, hciBuf, sizeof(maskCmd));
+        maskCmd[4] |= HCI_LE_EVENT_MASK_EXT_ADV_REPORT;
+        StandardUSB::DeviceRequest maskReq = request;
+        maskReq.wLength = sizeof(maskCmd);
+        unsigned int maskLen = sizeof(maskCmd);
+        auto *maskDesc = IOBufferMemoryDescriptor::withBytes(maskCmd, sizeof(maskCmd), kIODirectionOut);
+        if (maskDesc != nullptr) {
+            if (maskDesc->prepare(kIODirectionOut) == kIOReturnSuccess) {
+                unsigned int maskTimeout = timeout > 0 ? min(timeout, 2000U) : 2000U;
+                IOReturn ret = FunctionCast(newHostDeviceRequest, callbackMtkBtPatcher->oldHostDeviceRequest)(
+                    that, provider, maskReq, nullptr, maskDesc, maskLen, nullptr, maskTimeout);
+                maskDesc->complete(kIODirectionOut);
+                btPatchLog("LE event mask: set LE Extended Advertising Report bit ret=0x%x\n", ret);
+            }
+            maskDesc->release();
+        }
+    }
+    return result;
 }

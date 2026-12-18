@@ -26,9 +26,10 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
+#include <kern/thread_call.h>
 
 #include "MtkMwx.hpp"
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/MtkAwdlPeerIdentity.hpp>
 #endif
@@ -185,6 +186,17 @@ public:
     IOTimerEventSource *roleTimer;
     uint32_t roleChecks;
     void watchdogAction(IOTimerEventSource *timer);
+    /*
+     * MT7921 combo workaround: on a warm reboot the BT USB function can fail
+     * SET_ADDRESS and xHCI gives up, leaving Bluetooth absent until a full
+     * power cycle. Reset the BT port once after Wi-Fi init so USB re-enumerates
+     * it. Disable with -mtkbtportresetoff.
+     */
+    static void btPortResetThread(void *arg, void *);
+    bool btPortResetAction();
+    thread_call_t fBtPortResetCall = nullptr;
+    uint32_t btPortResetAttempts = 0;
+    bool btForceReset = false;
     static IOReturn halDebugPollGated(OSObject *, void *, void *, void *, void *);
     uint32_t watchdogBusyCount = 0;
     
@@ -223,7 +235,7 @@ public:
     virtual SInt32 disableVirtualInterface(IO80211VirtualInterface *vif) override;
     bool isMT7922();
     IO80211VirtualInterface *getAwdlInterface() const { return fAwdlIf; }
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
     void observeAwdlAction(mbuf_t, uint32_t channel, int32_t rssi);
     void observeAwdlData(mbuf_t, uint32_t channel, bool batch = false, uint64_t rxTimeUS = 0);
     void flushAwdlRx();

@@ -1,5 +1,9 @@
 #pragma once
+#if __IO80211_TARGET == __MAC_26_0
 #include <Airport/macOS26/IO80211InfraInterface.h>
+#else
+#include <Airport/macOS15/IO80211InfraInterface.h>
+#endif
 #include <HAL/MtkAwdlData.hpp>
 
 // The AWDL workloop serializes packet delivery and changes to the LLW binding.
@@ -22,6 +26,10 @@ class MtkLLWInterface final : public IO80211InfraInterface {
 public:
     const char *getBSDNamePrefix() override { return "llw"; }
     SInt32 initBSDInterfaceParameters(ifnet_init_eparams *, sockaddr_dl **) override;
+#if __IO80211_TARGET == __MAC_26_0
     IOReturn setMacAddress(mloAddrArray &) override { return kIOReturnSuccess; }
+#else
+    IOReturn setMacAddress(ether_addr &) override { return kIOReturnSuccess; }
+#endif
     void stop(IOService *) override;
 };

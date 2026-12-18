@@ -543,6 +543,7 @@ struct mt76_txwi {
 #define	MCU_EXT_CMD_BCN_OFFLOAD			0x000049ed
 #define	MCU_EXT_CMD_RX_AIRTIME_CTRL		0x00004aed
 #define	MCU_EXT_CMD_SET_RX_PATH			0x00004eed
+#define	MCU_EXT_CMD_WF_RF_PIN_CTRL		0x0000bded
 #define	MCU_EXT_CMD_EFUSE_FREE_BLOCK		0x00004fed
 #define	MCU_EXT_CMD_TX_POWER_FEATURE_CTRL	0x000058ed
 #define	MCU_EXT_CMD_RXDCOC_CAL			0x000059ed
@@ -1679,6 +1680,7 @@ enum {
 	MT_NIC_CAP_ANTSWP = 0x16,
 	MT_NIC_CAP_WFDMA_REALLOC,
 	MT_NIC_CAP_6G,
+	MT_NIC_CAP_CHIP_CAP = 0x20,
 };
 
 /* defines for channel bandwidth */

@@ -74,6 +74,9 @@ public:
     virtual void setCurrentApAddress(ether_addr*);
     virtual void setWCL_ADVISORTY_INFO(apple80211_wcl_advisory_info*);
     virtual void * getWCL_TX_RX_LATENCY(apple80211_wcl_tx_rx_latency*);
+    // 24H241 exports this non-virtual (__ZN21IO80211InfraInterface30registerInfraEthernetInterface...).
+    IOReturn registerInfraEthernetInterface(RegistrationInfo *, IOSkywalkPacketQueue **,
+        unsigned int, IOSkywalkPacketBufferPool *, IOSkywalkPacketBufferPool *);
 private: virtual void _abi_0e98() __asm__("__ZN21IO80211InfraInterface13createLQMDataEv"); public:
 private: uint8_t _layout[0x120 - sizeof(IO80211SkywalkInterface)];
 };

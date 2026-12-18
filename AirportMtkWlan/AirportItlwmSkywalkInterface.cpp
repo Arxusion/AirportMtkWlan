@@ -7,7 +7,7 @@
 //
 #include "AirportItlwmV2.hpp"
 #include "AirportItlwmSkywalkInterface.hpp"
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #include <HAL/MtkAwdlDiagnostics.hpp>
 #endif
 #include "CountryLocale.hpp"
@@ -77,6 +77,10 @@ IOReturn AirportItlwmSkywalkInterface::getHE_CAPABILITY(apple80211_he_capability
 IOReturn AirportItlwmSkywalkInterface::getSIB_COEX_STATUS(apple80211_sib_coex_status *d)
 {
     if (!d) return kIOReturnBadArgument;
+    {
+        static unsigned calls = 0;
+        XYLog("getSIB_COEX_STATUS: #%u -> success (zeroed)\n", ++calls);
+    }
     bzero(reinterpret_cast<uint8_t *>(d), 16);
     return kIOReturnSuccess;
 }
@@ -1109,6 +1113,10 @@ getCOLOCATED_NETWORK_SCOPE_ID(apple80211_colocated_network_scope_id *as)
 {
     if (!as)
         return kIOReturnBadArgument;
+    {
+        static unsigned calls = 0;
+        XYLog("getCOLOCATED_NETWORK_SCOPE_ID: #%u -> success\n", ++calls);
+    }
     as->version = APPLE80211_VERSION;
     return kIOReturnSuccess;
 }
@@ -1175,12 +1183,13 @@ IOReturn AirportItlwmSkywalkInterface::getAWDL_RSDB_CAPS(apple80211_rsdb_capabil
 
     memset(cap, 0, sizeof(*cap));
     cap->version = 1;
-#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && __IO80211_TARGET != __MAC_26_0)
+#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && !defined(MTK_NATIVE_AWDL))
     cap->cores = 1;
     cap->rsdb = 0;
     cap->flags = 0;
     return kIOReturnSuccess;
-#elif defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#elif defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    // Native AWDL stack (Tahoe and Sequoia): report probe-mode RSDB state.
     const bool probe = mtk_awdl_diagnostics_enabled();
     cap->cores = probe ? 1 : 2;
     if (probe) {
@@ -1209,10 +1218,12 @@ IOReturn AirportItlwmSkywalkInterface::setVIRTUAL_IF_CREATE(apple80211_virt_if_c
     if (!data)
         return kIOReturnBadArgument;
 
-#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && __IO80211_TARGET != __MAC_26_0)
+#if defined(MTK_WIFI_ONLY) || (defined(AIRPORT_WCL) && !defined(MTK_NATIVE_AWDL))
     XYLog("%s: virtual interface role %u unsupported on this target\n", __FUNCTION__, data->role);
     return kIOReturnUnsupported;
-#elif defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#elif defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    // Native AWDL stack (Tahoe and Sequoia). The factory uses MtkAWDLInterface,
+    // not the bare IO80211VirtualInterface that Issue #45 warned about.
     if (mtk_awdl_diagnostics_enabled()) {
         setProperty("MtkAwdlProbeCreateRequested", true);
         setProperty("MtkAwdlRequestedRole", data->role, 32);

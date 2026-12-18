@@ -1,10 +1,10 @@
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 // Companion ABI and two-queue registration adapted from minhnhan-tran/AirportItlwm
 // bd8061d (GPL-2.0), AirportItlwmAWDLInterface.cpp. MTK owns the radio and gate.
 #include "AirportItlwmV2.hpp"
 #include "MtkAwdlInterface.hpp"
 #include "MtkLLWInterface.hpp"
-#include <Airport/macOS26/IOSkywalkPacketView.h>
+#include <Airport/AWDLCompat.h>
 
 OSDefineMetaClassAndStructors(MtkLLWInterface, IO80211InfraInterface)
 
@@ -28,7 +28,14 @@ bool MtkLLWInterface::setup(IOWorkLoop *wl, const ether_addr &mac)
     loop = wl;
     loop->retain();
     IOSkywalkPacketBufferPool::PoolOptions opts = {1024, 1024, 2048, 1, 4096, 0, 0};
-    pool = IOSkywalkPacketBufferPool::withName("MtkLLWPool", this, 0, &opts);
+    // Sequoia refuses quantum-pool metadata for a network interface; use a
+    // packet pool (type 1) so llw0 attaches, matching the AWDL interface.
+#if __IO80211_TARGET == __MAC_15_2
+    const UInt32 poolType = 1;
+#else
+    const UInt32 poolType = 0;
+#endif
+    pool = IOSkywalkPacketBufferPool::withName("MtkLLWPool", this, poolType, &opts);
     if (!pool) return false;
     queues[0] = itlMakeTxSubmission(pool, 64, 0, this, submit, this, 0);
     queues[1] = itlMakeRxCompletion(pool, 128, 0, this,
@@ -267,7 +274,13 @@ void MtkAWDLInterface::llwWorker(void *context, void *)
     }
     if (child->getBSDInterface()) {
         child->reportLinkStatus(3, 0x80);
+#if __IO80211_TARGET == __MAC_26_0
         child->setLinkState(kIO80211NetworkLinkUp, 0, false, 0, 0);
+#else
+        // 24H241 setLinkState(IO80211LinkState, uint, bool, uint) has no
+        // trailing options word.
+        child->setLinkState(kIO80211NetworkLinkUp, 0, false, 0);
+#endif
         a->setProperty("MtkLLWStatus", "link requested");
     } else {
         a->setProperty("MtkLLWStatus", "BSD attach timeout");

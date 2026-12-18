@@ -88,7 +88,10 @@ static bool
 mwx_offchan_ready(struct mwx_softc *sc, bool allowPeerBusy = false)
 {
     const auto &ic = sc->sc_ic;
-    return sc->sc_hwtype == MWX_HW_MT7922 && sc->sc_awdl_dev_active && sc->sc_awdl_want_dev &&
+    // MT7921 shares MT7922's off-channel engine (mt7921_mcu_set_chan_info); both
+    // chips visit the social channels for AWDL. Only MT7920 has no AWDL radio.
+    return (sc->sc_hwtype == MWX_HW_MT7922 || sc->sc_hwtype == MWX_HW_MT7921) &&
+        sc->sc_awdl_dev_active && sc->sc_awdl_want_dev &&
         (allowPeerBusy || !sc->sc_awdl_peer_busy) &&
         !sc->sc_detaching && !sc->sc_suspended && !sc->sc_sys_suspended && !sc->sc_resetting &&
         !sc->sc_stopping &&
@@ -373,7 +376,8 @@ mwx_offchan_task(void *arg)
 void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *intent)
 {
     auto *sc = com;
-    if (!sc || sc->sc_hwtype != MWX_HW_MT7922 || !getMainWorkLoop()->inGate()) return;
+    if (!sc || (sc->sc_hwtype != MWX_HW_MT7922 && sc->sc_hwtype != MWX_HW_MT7921) ||
+        !getMainWorkLoop()->inGate()) return;
     auto &v = sc->sc_offchan;
     v.disallowCh149 = !mwx_offchan_allowed(sc, 149);
     v.syncEnabled = slots != nullptr;
