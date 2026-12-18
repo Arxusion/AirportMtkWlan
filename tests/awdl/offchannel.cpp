@@ -16,12 +16,13 @@ using std::min;
 #define IEEE80211_NWID_LEN 32
 #include "if_mwxreg.h"
 #define MTK_NATIVE_AWDL 1
+#define MTK_AWDL_HAL 1
 #define AIRPORT_WCL 1
 #define __IO80211_TARGET __MAC_26_0
 #ifndef __MAC_26_0
 #define __MAC_26_0 260000
 #endif
-enum { MWX_HW_MT7922 = 1, IEEE80211_M_STA = 2, IEEE80211_S_RUN = 3,
+enum { MWX_HW_MT7922 = 1, MWX_HW_MT7921 = 99, IEEE80211_M_STA = 2, IEEE80211_S_RUN = 3,
        IFF_RUNNING = 1, LINK_STATE_UP = 1, IEEE80211_CHAN_5GHZ = 1,
        IEEE80211_CHAN_DFS = 2, IEEE80211_CHAN_PASSIVE = 4, MWX_FLAG_SCANNING = 1, MWX_FLAG_BGSCAN = 2 };
 struct ieee80211_channel { int ic_freq, ic_flags; };

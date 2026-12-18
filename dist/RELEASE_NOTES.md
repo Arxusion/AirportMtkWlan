@@ -1,3 +1,26 @@
+## AirportMtkWlan v2.4.7 (Sequoia AWDL & BT Discovery/Warm-Reboot Fixes, Opt-In `llw0` Continuity Camera & `apple80211_wme_ac` ABI Fix)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.7`** fixes the **`apple80211_wme_ac` C++ ABI regression** introduced in `v2.4.5`/`v2.4.6` across both Tahoe and Sequoia builds, integrates **`PR #61`** (`@seaurching`: MT7921 Sequoia `15.8.3`/`24H241` Bluetooth warm-reboot `WMT FUNC_CTRL=0` shutdown, `BTLEAdvFixup` extended advertising + `LE Extended Advertising Report` event-mask bit 12, `WF_RF_PIN_CTRL` shared-antenna routing, `IOGeneralMemoryDescriptor` panic fix, and opt-in `-mtkawdl=1` Sequoia AWDL/AirDrop) while preserving all Tahoe `bluetoothd` legacy-scan and S3-wake patches, and integrates **`PR #60`** (`@netsflex`: opt-in `-mtkllw` `llw0` companion interface with TID 7 Block Ack and unicast MI improvements).
+
+### What's Fixed & New Since v2.4.6
+1. **Fix `apple80211_wme_ac` C++ Symbol Mangling / Vtable ABI (`include/Airport/macOS15 & macOS26/IO80211SkywalkInterface.h`)**:
+   - Restores `apple80211_wme_ac` from `typedef unsigned int` (which changed `recordOutputPacket`, `logTxPacket`, `logTxCompletionPacket`, `notifyQueueState`, and `getTxSubQueue` C++ mangled signatures to `j` / `Ejii` in `v2.4.5`–`v2.4.6`) to `enum apple80211_wme_ac : unsigned int`, matching Apple's `BootKernelExtensions.kc` (`17apple80211_wme_ac`) ABI on both macOS 15 Sequoia and macOS 26 Tahoe.
+2. **MT7921 Sequoia 15.8.3 (`24H241`) Bluetooth Warm-Reboot, Antenna Coex, BLE Discovery & Opt-In AWDL/AirDrop (`PR #61` by `@seaurching`, Issues #58, #59)**:
+   - **Clean Warm-Reboot Shutdown (`AirportMtkBtFw.cpp`, `BtMtk.cpp`)**: Sends MediaTek WMT `FUNC_CTRL=0` disable in `systemWillShutdown()` before reboot/poweroff and triggers `subsystemReset()` + async `IOUSBHostDevice::reset()` (`BtReenumCtx`, bounded to 3 attempts, disable with `-mtkbtfwresetoff`) instead of retrying on stale USB handles across warm reboots.
+   - **OS-Scoped `bluetoothd` Patches (`AirportMtkBtPatcher.cpp`)**: Applies `BTLEAdvFixup` extended advertising/scanning/connection patches + `HCI_LE_EVENT_MASK_EXT_ADV_REPORT` (bit 12) on Sequoia (`< Tahoe`), while keeping Tahoe's legacy-scan (`DisableExtScans` / `DisableScanEnhancements` / `DisableEnhancedConnections` / `V2`) and S3-wake (`3b`/`3c`/`3d`) patches intact on macOS 26 Tahoe (`-mtkbtextscan` disables scan forcing for HCI hex capture).
+   - **Safe `IOGeneralMemoryDescriptor` Read & Opt-In 2M PHY (`AirportMtkBtPatcher.cpp`, `BtMtk.cpp`)**: Uses `IOBufferMemoryDescriptor::getBytesNoCopy()` when available and falls back to `prepare`/`readBytes`/`complete` for `IOGeneralMemoryDescriptor` without touching invalid `prepare()` state; adds `-mtkbt2mphy` opt-in (`1M` default for antenna-sharing coexistence).
+   - **Shared 2.4 GHz RF Pin Mux (`SimpleMtkWlan/hal_mwx/MtkMwx.cpp`)**: Issues `WF_RF_PIN_CTRL(INIT)` gated on `chip_cap` bit 3 so shared 2.4 GHz antenna switches cleanly route BT RX/TX.
+   - **Sequoia `15.8.3` Opt-In `awdl0` / AirDrop (`AirportMtkWlan/`, `include/Airport/macOS15/`)**: Enables bidirectional AirDrop on MT7921 (`24H241`, verified ~2.5 MB/s) explicitly when `-mtkawdl=1` is present in `boot-args`, keeping default Sequoia boots and `WIFI_ONLY` builds protected by the Issue `#45` rejection guard (`docs/awdl-sequoia-24H241.md`).
+3. **Opt-In `llw0` Continuity Camera Companion Interface & AWDL Hardening (`PR #60` by `@netsflex`, `docs/llw0-camera.md`)**:
+   - Registers an opt-in `llw0` companion interface on the AWDL workloop when `-mtkllw` is set, adding TID 7 Block Ack (`MtkMwxLLWBa.inc`), scoped IPv6 NDP reply matching (`MtkLLWSetup.hpp`), serialized `MtkAwdlPeerCache`, and tracked unicast MI transmissions (`MtkAwdlUnicastMI.hpp`) verified for wireless iPhone microphone capture on MT7922 Tahoe.
+
+---
+
 ## AirportMtkWlan v2.4.6 (Automatic Bluetooth NVRAM Setup, AWDL RX BA Session Reset & Diagnostic Grabber Updates)
 
 > [!CAUTION]

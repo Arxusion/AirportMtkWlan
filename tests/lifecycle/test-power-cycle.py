@@ -102,6 +102,7 @@ struct ieee80211com {
 struct mwx_node { uint16_t wcid; };
 struct mwx_vif { mwx_node vif_mn; };
 struct mwx_softc {
+    struct { uint64_t chip_cap; } sc_capa;
     ieee80211com sc_ic;
     mwx_vif sc_vif;
     void *sc_ih;
@@ -203,6 +204,7 @@ static int mt7921_mcu_uni_add_dev(mwx_softc *, mwx_vif *, mwx_node *, int en) {
 static int mt7921_mcu_set_tx(mwx_softc *, mwx_vif *) { return 0; }
 static int mt7921_mcu_set_sniffer(mwx_softc *, int) { return 0; }
 static int mt7921_mcu_set_beacon_filter(mwx_softc *, int) { return 0; }
+static int mwx_mcu_wf_rf_pin_ctrl(mwx_softc *, int) { return 0; }
 static int mt7921_mcu_hw_scan_cancel(mwx_softc *) { calls.push_back("scan_cancel"); return 0; }
 static int mt7921_mcu_set_associated_bss(mwx_softc *, int en) {
     calls.push_back(en ? "bss_on" : "bss_off");

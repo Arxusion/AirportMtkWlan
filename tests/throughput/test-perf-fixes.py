@@ -55,6 +55,7 @@ static bool mtk_awdl_diagnostics_enabled() { return awdl_diag_armed; }
 #define le32toh(x) (x)
 #define AIRPORT_WCL 1
 #define MTK_NATIVE_AWDL 1
+#define MTK_AWDL_HAL 1
 #define __IO80211_TARGET 260000
 #define __MAC_26_0 260000
 

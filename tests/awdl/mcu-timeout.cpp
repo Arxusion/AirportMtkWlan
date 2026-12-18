@@ -127,6 +127,7 @@ static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t, void *payload, size_t len, 
 #define DEVNAME(sc) "test"
 #define MSEC_TO_NSEC(x) (uint64_t(x) * 1000000)
 #define MTK_NATIVE_AWDL 1
+#define MTK_AWDL_HAL 1
 #define AIRPORT_WCL 1
 #define __IO80211_TARGET __MAC_26_0
 static uint32_t mwx_awdl_send_command(mwx_softc *, uint32_t, void *, size_t, const char *, bool * = nullptr);

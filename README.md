@@ -13,20 +13,21 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ## Which Download Should You Pick?
 
-`v2.4.6` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
+`v2.4.7` ships two installers inside one unified [Latest Release](https://github.com/Arxusion/AirportMtkWlan/releases/latest):
 
-| Track | Release Asset (`v2.4.6`) | What's Included | Best For |
+| Track | Release Asset (`v2.4.7`) | What's Included | Best For |
 |---|---|---|---|
-| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.6.zip`** | `AirportMtkWlan.kext` (Tahoe with `awdl0` / Sequoia Wi-Fi 6), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay (macOS 26 Tahoe) |
-| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.6.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
+| **Full Suite (Recommended)** | **`AirportMtkWlan-Installer-v2.4.7.zip`** | `AirportMtkWlan.kext` (Tahoe with `awdl0` / Sequoia Wi-Fi 6 + opt-in `-mtkawdl=1`), unified Bluetooth (`AirportMtkBtFw` + `AirportMtkBtPatcher`), `SimpleMtkWlan.kext`, and Graphical Installer | Full native Wi-Fi 6 + Bluetooth Continuity + bidirectional AirDrop / AirPlay |
+| **Wi-Fi Only** | **`AirportMtkWlan-WiFi-Installer-v2.4.7.zip`** | `AirportMtkWlan.kext` (`WIFI_ONLY=1`, AWDL disabled), `SimpleMtkWlan.kext`, and Graphical Installer | Minimal daily Wi-Fi setup with zero AWDL overhead and untouched Bluetooth |
 
 > [!CAUTION]
 > **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
 > Before booting `AirportMtkWlan.kext`, **completely remove `SimpleMtkWlan.kext`** (and legacy `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`) from `EFI/OC/Kexts/`, disable or remove it in `EFI/OC/config.plist`, and remove any copy from `/Library/Extensions/` (then run `sudo kmutil clear-staging` if `/Library/Extensions/` had it). Running or leaving both kexts active breaks Wi-Fi attach and kext loading.
 
 > [!TIP]
-> **Verified AirDrop & AWDL status (`v2.4.6`)**:
-> - **Strategy B Multi-Channel Off-Channel AWDL (`PR #54`)**: Supports cross-channel AirDrop and non-social 5 GHz AP channels (`149`/`157`/`161` etc.) via probe-then-commit `AwayProbeTracker`, 4096-entry Skywalk TX pool, DataMode home/away airtime scheduling, and bidirectional off-channel Block Ack.
+> **Verified AirDrop & AWDL status (`v2.4.7`)**:
+> - **Strategy B Multi-Channel Off-Channel AWDL (`PR #54`) & Sequoia Bring-Up (`PR #61`)**: Supports cross-channel AirDrop and non-social 5 GHz AP channels (`149`/`157`/`161` etc.) on Tahoe by default, plus opt-in MT7921 Sequoia 15.8.3 (`24H241`) `awdl0` bidirectional AirDrop (~2.5 MB/s) when `-mtkawdl=1` is set (`docs/awdl-sequoia-24H241.md`).
+> - **Opt-In Continuity Camera `llw0` (`PR #60`)**: Adds opt-in `llw0` companion interface (`-mtkllw`, TID 7 Block Ack & unicast MI tracking) for wireless iPhone microphone capture (`docs/llw0-camera.md`).
 > - **MT7922 / RZ616 (`14c3:7922`, `14c3:0616`)**: HE80 + HW TX A-MSDU enabled by default — **693 Mbps TX / 579 Mbps RX** peak in iOS 27 testing (`PR #44`), **62.44 MB/s** (`PR #54`) and **500 MB `Mac ↔ iPhone` AirDrop transfers in under 1 minute both ways** with working sleep/wake (`#43`, `#54`).
 > - **MT7921 / RZ608 (`14c3:7961`, `14c3:0608`) & MT7920 (`14c3:7920`)**: MT7921 automatically defaults AWDL to VHT80 2SS (`amtk_awdl_he=0`, `amtk_awdl_amsdu=0`) with zero boot-args needed (`#39`) — bidirectional AirDrop verified (`Mac ↔ iPhone` and `Mac ↔ iPad`). MT7920 (`14c3:7920`) + Foxconn BT (`0489:e134/e135/e158`) supported with `1a` firmware (`PR #50`).
 
@@ -60,7 +61,7 @@ Built on OpenBSD's `mwx(4)` hardware driver and `net80211` stack, `AirportMtkWla
 
 ### Option A — Graphical OpenCore Installer (Recommended)
 
-Download either **`AirportMtkWlan-Installer-v2.4.6.zip`** (Full Suite: Wi-Fi + Bluetooth + Tahoe AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.6.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
+Download either **`AirportMtkWlan-Installer-v2.4.7.zip`** (Full Suite: Wi-Fi + Bluetooth + AWDL/AirDrop) or **`AirportMtkWlan-WiFi-Installer-v2.4.7.zip`** (Wi-Fi Only) from [Releases](https://github.com/Arxusion/AirportMtkWlan/releases).
 
 1. Launch **`AirportMtkWlan Installer.app`**.
 2. Pick your EFI partition (or click **Mount System EFI** / **Browse...** to point at `EFI/OC`).
@@ -166,7 +167,10 @@ Accepts either `<string>` or `<data>` (`mtk-*` and `nmx-*` prefixes both work):
 | `-mtkwcldbg` | off | Enables verbose WCL / 802.1X / DPS association trace logging (silenced by default) |
 | `bt_pcie_srs=1 bt-transport-override=0` | required on Tahoe | Enables native `SRS_7922` extended Continuity BLE advertising for `AirportMtkBt*` |
 | `-mtkbtno7921srs` / `-smbtcompatoff` | off | Falls back non-BAM MT7921 BT to BCM mode / disables `AirportMtkBtPatcher` |
+| `-mtkbt2mphy` | off | Opt-in LE 2M default connection PHY (`HCI_OP_LE_SET_DEFAULT_PHY`) |
 | `-mtknoawdl` | off | Keeps `awdl0` disabled when running the Full Suite kext |
+| `-mtkawdl=1` | off | Opt-in Sequoia 15.8.3 (`24H241`) native `awdl0` / AirDrop (`PR #61`) |
+| `-mtkllw` | off | Opt-in `llw0` companion interface for Continuity Camera wireless mic (`PR #60`) |
 | `-mtkawdlforce` | off | Arms `awdl0` on unverified Tahoe minor builds if vtable checks pass |
 | `amtk_awdl_he=0\|1` | `1` (MT7922) / `0` (MT7921) | Enables single-channel HE80 negotiation with automatic VHT fallback |
 | `amtk_awdl_amsdu=0\|1` | `1` (MT7922) / `0` (MT7921) | Enables `3839 B` HW TX A-MSDU inside AWDL A-MPDU frames |
@@ -218,7 +222,7 @@ Standing on the shoulders of open-source work preserved in this repository:
 * **[zxystd (钟先耀)](https://github.com/OpenIntelWireless/itlwm)** — Upstream `net80211` / `AirportItlwm`.
 * **[pengubow](https://github.com/pengubow/SimpleMtkWlan)** & **[flxxxxddd](https://github.com/flxxxxddd/SimpleMtkWlan)** — Upstream MediaTek WCL adaptations.
 * **[yusufcanyavic](https://github.com/yusufcanyavic/YYavicWiFi)** — 256-entry RX BlockAck reorder window, HE STA TLVs, and RX A-MSDU reassembly (`GPL-3.0-or-later`).
-* **Community contributors** — `Giraffe12311` (RX WTBL BA, raw cacheable RX ring, TX A-MPDU & A-MSDU validation), `yuanshuai2017` (HE80 AWDL, HW TX A-MSDU, BT `STATUS 712` fix), `XiaoweiTSN` (Strategy B multi-channel AWDL, Tahoe BT S3 wake & `bluetoothd` patches, lifecycle/DMA hardening), `IceFire-Fox` (MT7920 `14c3:7920` Wi-Fi + BT support), `kagaminehaku` (cold-boot ROM patch semaphore contention & `PATCH_IS_DL` attach recovery), `SevenStar77777`, `netsflex`, `yunssahn`, and `prisolyc`.
+* **Community contributors** — `seaurching` (802.1X/WCL enterprise & Sequoia `24H241` AWDL/AirDrop + warm-reboot BT fixes), `netsflex` (opt-in `llw0` Continuity Camera mic & unicast MI hardening), `Giraffe12311` (RX WTBL BA, raw cacheable RX ring, TX A-MPDU & A-MSDU validation), `yuanshuai2017` (HE80 AWDL, HW TX A-MSDU, BT `STATUS 712` fix), `XiaoweiTSN` (Strategy B multi-channel AWDL, Tahoe BT S3 wake & `bluetoothd` patches, lifecycle/DMA hardening), `IceFire-Fox` (MT7920 `14c3:7920` Wi-Fi + BT support), `kagaminehaku` (cold-boot ROM patch semaphore contention & `PATCH_IS_DL` attach recovery), `SevenStar77777`, `yunssahn`, and `prisolyc`.
 * **OpenBSD & Linux `mt76`** (`mwx(4)`) and **[Acidanthera](https://github.com/acidanthera)** (`MacKernelSDK`, `OpenCore`).
 
 See [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md) for full details.

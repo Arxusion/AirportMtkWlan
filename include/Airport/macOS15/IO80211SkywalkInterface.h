@@ -25,8 +25,13 @@ typedef UInt64 IO80211FlowQueueHash;
 class IO80211Peer;
 class CCPipe;
 class IO80211APIUserClient;
-/* IO80211 passes WME ACs as a 32-bit value (BK=0..VO=3) in the ABI. */
-typedef unsigned int apple80211_wme_ac;
+/* IO80211 exports WME ACs using C++ enum apple80211_wme_ac (32-bit unsigned). */
+enum apple80211_wme_ac : unsigned int {
+    APPLE80211_WME_AC_ENUM_BE = 0,
+    APPLE80211_WME_AC_ENUM_BK = 1,
+    APPLE80211_WME_AC_ENUM_VI = 2,
+    APPLE80211_WME_AC_ENUM_VO = 3
+};
 struct apple80211_interface_availability;
 struct apple80211_cca_report;
 struct apple80211_stat_report;

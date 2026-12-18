@@ -36,6 +36,14 @@ using __le16=u16; using __be16=u16; using __le32=u32;
 using IOReturn=int;
 constexpr int kIOReturnSuccess=0, kIOReturnTimeout=-1, kMillisecondScale=1;
 #define XYLog(...) ((void)0)
+static int mockWant2mPhy = 0;
+static bool PE_parse_boot_argn(const char *arg, void *out, int len) {
+    if (!strcmp(arg, "-mtkbt2mphy") && len >= (int)sizeof(int)) {
+        memcpy(out, &mockWant2mPhy, sizeof(int));
+        return mockWant2mPhy != 0;
+    }
+    return false;
+}
 #define OSSwapHostToLittleInt16(x) (x)
 #define OSSwapLittleToHostInt16(x) (x)
 #define OSSwapBigToHostInt16(x) __builtin_bswap16(x)
@@ -46,7 +54,8 @@ void absolutetime_to_nanoseconds(uint64_t value,uint64_t *out) { *out=value; }
 '''
 prelude += hci[hci.index("typedef struct"):hci.index("/* ---- HCI Events")]
 for name in ["HCI_COMMAND_HDR_SIZE", "HCI_INIT_TIMEOUT", "HCI_CMD_TIMEOUT",
-             "HCI_OP_RESET", "HCI_OP_READ_LOCAL_VERSION", "HCI_OP_READ_BD_ADDR", "HCI_EV_CMD_COMPLETE"]:
+             "HCI_OP_RESET", "HCI_OP_READ_LOCAL_VERSION", "HCI_OP_READ_BD_ADDR", "HCI_EV_CMD_COMPLETE",
+             "HCI_OP_LE_SET_DEFAULT_PHY", "HCI_LE_SET_PHY_1M", "HCI_LE_SET_PHY_2M"]:
     prelude += re.search(r"^#define\s+" + name + r"\s+.*$", hci, re.M)[0] + "\n"
 for name in ["BTMTK_CMD_BUF_SIZE", "BTMTK_WMT_EVENT_SIZE", "BTMTK_HCI_WMT_OPCODE", "HCI_EV_WMT",
              "MTK_BT_READ_DEV_ID", "MTK_EP_RST_OPT", "MTK_EP_RST_IN_OUT_OPT"]:
@@ -81,6 +90,7 @@ struct BtMtk {
     USBDeviceController *m_pUSBDeviceController;
     u32 m_devId = 0, m_fwVersion = 0, m_fwFlavor = 0;
     char m_loadedFirmwareName[64] = {};
+    const char *m_status = "init";
     int fwSetupCalls = 0, uhwWriteCalls = 0, resetCalls = 0;
     int fwFailBefore = 0, enableFailBefore = 0, verifyFailBefore = 0;
     bool resetSucceeds = true;
@@ -170,7 +180,7 @@ int main() {
         }
         BtMtk bt{&usb};assert(!bt.enableBluetoothProtocol(true));++cases;
     }
-    // Production setupUsb() + setup79xxOnce() bounded subsystem-reset recovery tests.
+    // Production setupUsb() + setup79xxOnce() BTSYS reset for USB re-enumeration tests.
     {
         // Healthy boot / S3 wake: succeeds on first try without calling subsystemReset.
         auto usb = ready();
@@ -178,41 +188,46 @@ int main() {
         BtMtk bt{&usb};
         assert(bt.setupUsb());
         assert(bt.fwSetupCalls == 1 && bt.resetCalls == 0 && bt.uhwWriteCalls == 1);
+        assert(strcmp(bt.m_status, "ok") == 0);
         assert(strcmp(bt.m_loadedFirmwareName, "BT_RAM_CODE_MT7922_1_1_hdr.bin") == 0);
         ++cases;
     }
     {
-        // First firmware setup fails -> triggers one subsystemReset and succeeds on retry.
+        // Opt-in -mtkbt2mphy sends HCI_OP_LE_SET_DEFAULT_PHY (0x2031) after HCI handoff.
+        auto usb = ready();
+        usb.events.push_back(complete(0x2031, 1));
+        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
+        mockWant2mPhy = 1;
+        BtMtk bt{&usb};
+        assert(bt.setupUsb());
+        mockWant2mPhy = 0;
+        assert((usb.sent == std::vector<u16>{0xfc6f, 0x0c03, 0x1001, 0x1009, 0x2031}));
+        ++cases;
+    }
+    {
+        // Firmware setup fails -> calls subsystemReset once and returns false for USB re-enum.
         auto usb = ready();
         usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
         BtMtk bt{&usb};
         bt.fwFailBefore = 1;
-        assert(bt.setupUsb());
-        assert(bt.fwSetupCalls == 2 && bt.resetCalls == 1 && bt.uhwWriteCalls == 1);
-        ++cases;
-    }
-    {
-        // First HCI verification fails -> triggers one subsystemReset and succeeds on retry.
-        auto usb = ready();
-        usb.events.push_front({0x0e, 4, 1, 0x03, 0x0c, 0x0c}); // first HCI_OP_RESET rejected
-        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
-        BtMtk bt{&usb};
-        assert(bt.setupUsb());
-        assert(bt.fwSetupCalls == 2 && bt.resetCalls == 1 && bt.uhwWriteCalls == 2);
-        ++cases;
-    }
-    {
-        // Persistent failure must stop after one subsystemReset (no infinite retry).
-        auto usb = ready();
-        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
-        BtMtk bt{&usb};
-        bt.fwFailBefore = 99;
         assert(!bt.setupUsb());
-        assert(bt.fwSetupCalls == 2 && bt.resetCalls == 1);
+        assert(bt.fwSetupCalls == 1 && bt.resetCalls == 1 && bt.uhwWriteCalls == 0);
+        assert(strcmp(bt.m_status, "reset-for-reenum") == 0);
         ++cases;
     }
     {
-        // Failed subsystemReset must abort recovery immediately.
+        // HCI verification fails -> calls subsystemReset once and returns false for USB re-enum.
+        auto usb = ready();
+        usb.events.push_front({0x0e, 4, 1, 0x03, 0x0c, 0x0c}); // HCI_OP_RESET rejected
+        usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
+        BtMtk bt{&usb};
+        assert(!bt.setupUsb());
+        assert(bt.fwSetupCalls == 1 && bt.resetCalls == 1 && bt.uhwWriteCalls == 1);
+        assert(strcmp(bt.m_status, "reset-for-reenum") == 0);
+        ++cases;
+    }
+    {
+        // Failed subsystemReset still aborts cleanly and reports reset-for-reenum.
         auto usb = ready();
         usb.wmt = {0xe4, 5, 2, 6, 1, 0, 0};
         BtMtk bt{&usb};
@@ -220,6 +235,7 @@ int main() {
         bt.resetSucceeds = false;
         assert(!bt.setupUsb());
         assert(bt.fwSetupCalls == 1 && bt.resetCalls == 1);
+        assert(strcmp(bt.m_status, "reset-for-reenum") == 0);
         ++cases;
     }
     printf("PASS: %u production WMT/HCI handoff cases\n",cases);
