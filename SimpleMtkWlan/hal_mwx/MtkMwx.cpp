@@ -14726,7 +14726,8 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	counts.ch6Allowed = mwx_offchan_allowed(com, 6);
 	counts.rxBaDiag.head = com->sc_awdl_reorder[0].head;
 	counts.rxBaDiag.queued = com->sc_awdl_reorder[0].queued;
-	counts.visitsAvailable = counts.offchan && com->sc_hwtype == MWX_HW_MT7922 &&
+	counts.visitsAvailable = counts.offchan &&
+	    (com->sc_hwtype == MWX_HW_MT7922 || com->sc_hwtype == MWX_HW_MT7921) &&
 	    !com->sc_offchan.paused && com->sc_offchan.home;
 	counts.dwellMs = com->sc_offchan.dwellMs;
 	counts.homeMs = com->sc_offchan.homeMs;
