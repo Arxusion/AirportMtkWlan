@@ -776,8 +776,14 @@ IOReturn MtkAWDLInterface::submitNativeAction(IO80211Controller *controller, con
                                             size_t length, uint32_t channel, int32_t rssi)
 {
     auto *pool = itlGetMgmtFramePool(controller);
-    auto *buffer = pool ? pool->getBuffer() : nullptr;
-    if (!buffer)
+    // A third-party controller may not have Apple's controller glue set up, in
+    // which case getMgmtFramePool() returns a garbage pointer; dispatching
+    // getBuffer() on it panics. Kernel pointers live at 0xffffff80_00000000
+    // and up, so anything below (or misaligned) is not a usable pool.
+    if (!pool || reinterpret_cast<uintptr_t>(pool) < 0xffffff8000000000ULL)
+        return kIOReturnNoResources;
+    auto *buffer = pool->getBuffer();
+    if (!buffer || (reinterpret_cast<uintptr_t>(buffer) & 0xF))
         return kIOReturnNoResources;
     auto *body = buffer->getBytesNoCopy();
     const size_t bodyLength = length - MtkAwdl::actionHeaderLength;
