@@ -21,19 +21,6 @@
 #include <HAL/MtkDriverInfo.hpp>
 #include <HAL/MtkDriverController.hpp>
 
-/*
- * The HAL-side AWDL engine (channel visiting, peer radio, off-channel task)
- * was written for Tahoe and gated to __MAC_26_0, which left Sequoia's
- * getAwdlChannel() returning 0: awdl0 came up but never learned the channel,
- * so no AW availability-window-start event was ever posted and AirDrop saw no
- * peers. The engine is OS-agnostic (MtkAwdl:: / MwxOffchannel), so build it
- * for Sequoia as well.
- */
-#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && \
-    (__IO80211_TARGET == __MAC_26_0 || __IO80211_TARGET == __MAC_15_2)
-#define MTK_AWDL_HAL 1
-#endif
-
 struct mwx_softc;
 struct pci_attach_args;
 
@@ -64,7 +51,7 @@ public:
 
     void clearScanningFlags() override;
     void debugPoll() override;
-#if defined(MTK_AWDL_HAL)
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
     IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool) override;
     void flushAwdlData() override;
     uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr, uint8_t *windowChannel = nullptr) override;
