@@ -198,23 +198,65 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
     return true;
 }
 
+/*
+ * #62: bluetoothd pages are patched in memory as they are validated. When the
+ * kernel validates a page again while it still holds the patches, the modified
+ * code fails the signature check and the process is killed with SIGBUS
+ * ("Page has restart bit set"). Keep each patched page's original and patched
+ * bytes: restore the original before the native validator runs, then put the
+ * patched bytes back once it passed. Mirrors BTLEAdvFixup's handling.
+ */
+namespace {
+constexpr size_t kMaxPatchedPages = 16;
+struct PatchedPageRecord {
+    vnode_t vp;
+    uint32_t vid;
+    uint64_t offset;
+    uint8_t original[PAGE_SIZE];
+    uint8_t patched[PAGE_SIZE];
+};
+PatchedPageRecord g_patchedPages[kMaxPatchedPages];
+size_t g_patchedPageNext = 0;
+IOLock *g_patchedPagesLock = nullptr;
+uint8_t g_pageScratch[PAGE_SIZE];
+
+PatchedPageRecord *findPatchedPage(vnode_t vp, uint32_t vid, uint64_t offset)
+{
+    for (size_t i = 0; i < kMaxPatchedPages; ++i) {
+        auto &r = g_patchedPages[i];
+        if (r.vp == vp && r.vid == vid && r.offset == offset)
+            return &r;
+    }
+    return nullptr;
+}
+}  // namespace
+
 static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_object_offset_t pageOffset,
                                   const void *data, int *validatedP, int *taintedP, int *nxP)
 {
+    void *page = const_cast<void *>(data);
+    char path[PATH_MAX] = {};
+    int pathLen = PATH_MAX;
+    const bool relevant = vp && data &&
+        vn_getpath(vp, path, &pathLen) == 0 &&
+        strncmp(path, "/usr/sbin/", 10) == 0 &&
+        (strcmp(path + 10, "BlueTool") == 0 || strcmp(path + 10, "bluetoothd") == 0);
+
+    PatchedPageRecord *again = nullptr;
+    if (relevant && g_patchedPagesLock) {
+        IOLockLock(g_patchedPagesLock);
+        again = findPatchedPage(vp, vnode_vid(vp), pageOffset);
+        if (again)
+            memcpy(page, again->original, PAGE_SIZE);
+        memcpy(g_pageScratch, page, PAGE_SIZE);
+    }
+
     FunctionCast(patchedCsValidatePage, callbackMtkBtPatcher->oldCsValidatePage)(
         vp, pager, pageOffset, data, validatedP, taintedP, nxP);
 
-    if (!vp || !data)
+    if (!relevant)
         return;
 
-    char path[PATH_MAX];
-    int pathLen = PATH_MAX;
-    if (vn_getpath(vp, path, &pathLen) != 0)
-        return;
-    if (strncmp(path, "/usr/sbin/", 10) != 0)
-        return;
-
-    void *page = const_cast<void *>(data);
     if (strcmp(path + 10, "BlueTool") == 0) {
         // Skip Broadcom USB DFU serial flash update without needing /etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
         static constexpr char kSkipFind[51] = "/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate";
@@ -571,6 +613,23 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
             }
         }
     }
+
+    if (g_patchedPagesLock) {
+        // Put the patched bytes back (including any other hook in this chain,
+        // e.g. BlueToolFixup) once the page passed validation.
+        if (again && validatedP && *validatedP && !(taintedP && *taintedP))
+            memcpy(page, again->patched, PAGE_SIZE);
+        if (!again) {
+            auto &record = g_patchedPages[g_patchedPageNext];
+            g_patchedPageNext = (g_patchedPageNext + 1) % kMaxPatchedPages;
+            record.vp = vp;
+            record.vid = vnode_vid(vp);
+            record.offset = pageOffset;
+            memcpy(record.original, g_pageScratch, PAGE_SIZE);
+            memcpy(record.patched, page, PAGE_SIZE);
+        }
+        IOLockUnlock(g_patchedPagesLock);
+    }
 }
 
 bool CAirportMtkBtPatcher::_randomAddressInit = false;
@@ -585,6 +644,8 @@ bool CAirportMtkBtPatcher::init()
         SYSLOG(DRV_NAME, "[DIAG] -mtkbtextscan enabled: native ext scan + HCI hex trace");
     if (!gHciStateLock)
         gHciStateLock = IOLockAlloc();
+    if (!g_patchedPagesLock)
+        g_patchedPagesLock = IOLockAlloc();
     if (getKernelVersion() < KernelVersion::Monterey) {
         lilu.onKextLoadForce(&AirportMtkBtPatcher_IOBluetoothInfo, 1,
         [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
