@@ -246,7 +246,11 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
     if (relevant && g_patchedPagesLock) {
         IOLockLock(g_patchedPagesLock);
         again = findPatchedPage(vp, vnode_vid(vp), pageOffset);
-        if (again)
+        // Only write the page back when the bytes actually differ. A memcpy of
+        // identical bytes still dirties a clean decmpfs page; the pager then
+        // cannot reconcile it with the compressed chunk on a later page-in and
+        // APFS raises "compressed data hash mismatch" -> SIGBUS (restart bit).
+        if (again && memcmp(page, again->original, PAGE_SIZE) != 0)
             memcpy(page, again->original, PAGE_SIZE);
         memcpy(g_pageScratch, page, PAGE_SIZE);
     }
@@ -617,9 +621,17 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
     if (g_patchedPagesLock) {
         // Put the patched bytes back (including any other hook in this chain,
         // e.g. BlueToolFixup) once the page passed validation.
-        if (again && validatedP && *validatedP && !(taintedP && *taintedP))
-            memcpy(page, again->patched, PAGE_SIZE);
-        if (!again) {
+        if (again) {
+            if (validatedP && *validatedP && !(taintedP && *taintedP) &&
+                memcmp(page, again->patched, PAGE_SIZE) != 0)
+                memcpy(page, again->patched, PAGE_SIZE);
+        } else if (memcmp(g_pageScratch, page, PAGE_SIZE) != 0) {
+            // Only remember pages we actually modified. Recording (and later
+            // restoring) an unmodified page would dirty a clean decmpfs page
+            // and trip APFS "compressed data hash mismatch" on page-in; it also
+            // churns this small ring with the thousands of untouched pages,
+            // evicting real patch records so a re-validated patched page sees
+            // its patched bytes and fails the signature check.
             auto &record = g_patchedPages[g_patchedPageNext];
             g_patchedPageNext = (g_patchedPageNext + 1) % kMaxPatchedPages;
             record.vp = vp;
