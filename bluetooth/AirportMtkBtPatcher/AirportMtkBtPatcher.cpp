@@ -139,6 +139,14 @@ static bool gSkipMt7921Srs = false;
 // hci_le_set_ext_scan_param_sync. Default off; the stock MT7922 returns 0
 // scan reports with extended scan so discovery will be broken while enabled.
 static bool gExtScanDiag = false;
+// AAC-LC instead of Apple AAC-ELD on Sequoia (default on, -mtkbtnoaaclc disables).
+// AirPods get only silence from the MT7921 host with AAC-ELD (vendor codec
+// 004C:8001, which relies on bluetoothd's BT-clock timesync; HCI_Read_Clock
+// returns handle 0x0000 on MT7921, so bluetoothd logs "Failed to read BT clock"),
+// send AVRCP Pause ~3 s after START and reset when playback resumes. iPhone and
+// Android use plain AAC-LC with the same AirPods. bluetoothd's own
+// "A2DP" -> "DisableAACELD" preference is honoured only on internal builds.
+static bool gForceAacLc = true;
 static IOLock *gHciStateLock = nullptr;
 
 static void setUsbVidPidProperties(IOService *svc)
@@ -381,6 +389,31 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
                 apply(kDupFind,    kDupRepl,    sizeof(kDupFind),    "DupFilter");
             }
         }  // !gExtScanDiag
+
+        // ForceAacLc (Sequoia 15.8.3 / 24H241 x86_64): skip Apple AAC-ELD in
+        // A2DP codec selection and do not register the local AAC-ELD source
+        // endpoint, so AAC-LC (codec 2) is negotiated with AirPods.
+        if (gForceAacLc && getKernelVersion() < KernelVersion::Tahoe) {
+            // Selection: testb $1,%r15b; jne no_eld -> jmp no_eld
+            static constexpr uint8_t kAacSelFind[] = {
+                0x44,0x8a,0x7d,0xbe, 0x41,0xf6,0xc7,0x01, 0x75,0x2f,
+                0x80,0xbb,0x58,0x01,0x00,0x00,0x00, 0x74,0x26 };
+            static constexpr uint8_t kAacSelRepl[] = {
+                0x44,0x8a,0x7d,0xbe, 0x41,0xf6,0xc7,0x01, 0xeb,0x2f,
+                0x80,0xbb,0x58,0x01,0x00,0x00,0x00, 0x74,0x26 };
+            // Local endpoints: movb %al,-0x29(%rbp); testb %al,%al; jne no_eld_sep
+            //               -> movb $1,-0x29(%rbp); jmp no_eld_sep (same as the pref path)
+            static constexpr uint8_t kAacSepFind[] = {
+                0x88,0x45,0xd7, 0x84,0xc0, 0x0f,0x85,0x6f,0x01,0x00,0x00 };
+            static constexpr uint8_t kAacSepRepl[] = {
+                0xc6,0x45,0xd7,0x01, 0xe9,0x71,0x01,0x00,0x00, 0x90,0x90 };
+            if (KernelPatcher::findAndReplace(page, PAGE_SIZE, kAacSelFind, sizeof(kAacSelFind),
+                                              kAacSelRepl, sizeof(kAacSelRepl)))
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd ForceAacLc (codec selection)");
+            if (KernelPatcher::findAndReplace(page, PAGE_SIZE, kAacSepFind, sizeof(kAacSepFind),
+                                              kAacSepRepl, sizeof(kAacSepRepl)))
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd ForceAacLc (local AAC-ELD endpoint)");
+        }
 
         // 3. Allow MtkLoadRomPatch to return 0 instead of 0x72 when /etc/bluetool/BT_RAM_CODE_MT7922*
         //    is not present on disk (firmware is already loaded by SimpleMtkBtFw/AirportMtkBtFw).
@@ -652,6 +685,9 @@ bool CAirportMtkBtPatcher::init()
     callbackMtkBtPatcher = this;
     gSkipMt7921Srs = checkKernelArgument("-mtkbtno7921srs");
     gExtScanDiag = checkKernelArgument("-mtkbtextscan");
+    gForceAacLc = !checkKernelArgument("-mtkbtnoaaclc");
+    if (gForceAacLc && getKernelVersion() < KernelVersion::Tahoe)
+        SYSLOG(DRV_NAME, "[AAC] Forcing AAC-LC instead of AAC-ELD (-mtkbtnoaaclc disables)");
     if (gExtScanDiag)
         SYSLOG(DRV_NAME, "[DIAG] -mtkbtextscan enabled: native ext scan + HCI hex trace");
     if (!gHciStateLock)
