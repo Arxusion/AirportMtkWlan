@@ -34,12 +34,43 @@ static char       g_btPatchLog[8192];
 static size_t     g_btPatchLogLen = 0;
 static IOLock    *g_btPatchLogLock = nullptr;
 static IOService *g_btPatchLogSvc = nullptr;
+static IONotifier *g_btPatchLogTermNotifier = nullptr;
+
+static bool onBtPatchLogSvcTerminated(void *target, void *refCon, IOService *newService, IONotifier *notifier)
+{
+    IOService *toRelease = nullptr;
+    if (g_btPatchLogLock) {
+        IOLockLock(g_btPatchLogLock);
+        if (g_btPatchLogSvc && g_btPatchLogSvc == newService) {
+            toRelease = g_btPatchLogSvc;
+            g_btPatchLogSvc = nullptr;
+        }
+        IOLockUnlock(g_btPatchLogLock);
+    }
+    if (toRelease)
+        toRelease->release();
+    return true;
+}
 
 static void btPatchLogSetService(IOService *svc)
 {
     if (!g_btPatchLogLock)
-        g_btPatchLogLock = IOLockAlloc();
-    g_btPatchLogSvc = svc;
+        return;
+    if (svc && svc->isInactive())
+        svc = nullptr;
+    if (svc)
+        svc->retain();
+    IOService *old = nullptr;
+    IOLockLock(g_btPatchLogLock);
+    if (g_btPatchLogSvc != svc) {
+        old = g_btPatchLogSvc;
+        g_btPatchLogSvc = svc;
+    } else {
+        old = svc;
+    }
+    IOLockUnlock(g_btPatchLogLock);
+    if (old)
+        old->release();
 }
 
 static void btPatchLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -65,7 +96,7 @@ static void btPatchLog(const char *fmt, ...)
     memcpy(g_btPatchLog + g_btPatchLogLen, line, n);
     g_btPatchLogLen += n;
     g_btPatchLog[g_btPatchLogLen] = '\0';
-    if (g_btPatchLogSvc) {
+    if (g_btPatchLogSvc && !g_btPatchLogSvc->isInactive()) {
         OSString *s = OSString::withCString(g_btPatchLog);
         if (s) {
             g_btPatchLogSvc->setProperty("MtkBtPatcherLog", s);
@@ -694,6 +725,8 @@ bool CAirportMtkBtPatcher::init()
         gHciStateLock = IOLockAlloc();
     if (!g_patchedPagesLock)
         g_patchedPagesLock = IOLockAlloc();
+    if (!g_btPatchLogLock)
+        g_btPatchLogLock = IOLockAlloc();
     if (getKernelVersion() < KernelVersion::Monterey) {
         lilu.onKextLoadForce(&AirportMtkBtPatcher_IOBluetoothInfo, 1,
         [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
@@ -717,6 +750,20 @@ void CAirportMtkBtPatcher::free()
     if (gUsbIfNotifier) {
         gUsbIfNotifier->remove();
         gUsbIfNotifier = nullptr;
+    }
+    if (g_btPatchLogTermNotifier) {
+        g_btPatchLogTermNotifier->remove();
+        g_btPatchLogTermNotifier = nullptr;
+    }
+    if (g_btPatchLogLock) {
+        IOLockLock(g_btPatchLogLock);
+        IOService *old = g_btPatchLogSvc;
+        g_btPatchLogSvc = nullptr;
+        IOLockUnlock(g_btPatchLogLock);
+        if (old)
+            old->release();
+        IOLockFree(g_btPatchLogLock);
+        g_btPatchLogLock = nullptr;
     }
     if (gHciStateLock) {
         IOLockFree(gHciStateLock);
@@ -790,6 +837,14 @@ void CAirportMtkBtPatcher::processKext(KernelPatcher &patcher, size_t index, mac
             };
             routeIfSafe(patcher, index, hostDeviceRequest, address, size);
 
+            if (g_btPatchLogTermNotifier == nullptr) {
+                OSDictionary *devMatching = IOService::serviceMatching("IOUSBHostDevice");
+                if (devMatching) {
+                    g_btPatchLogTermNotifier = IOService::addMatchingNotification(
+                        gIOTerminatedNotification, devMatching, onBtPatchLogSvcTerminated, this, nullptr, 0);
+                    devMatching->release();
+                }
+            }
             if (gUsbIfNotifier == nullptr) {
                 OSDictionary *matching = IOService::serviceMatching("IOUSBHostInterface");
                 if (matching) {

@@ -1,3 +1,27 @@
+## AirportMtkWlan v2.4.8 (Bluetooth `decmpfs` & UAF Panic Fixes, AirPods AAC-LC, AWDL `HomeOnly` RX Filter Fix & Boot Safety)
+
+> [!CAUTION]
+> **`AirportMtkWlan.kext` does NOT work alongside `SimpleMtkWlan.kext`.**
+> If you previously installed `SimpleMtkWlan.kext` (or `SimpleMtkBtFw` / `SimpleMtkBtPatcher` / `MtkWireless*` / `mtkwm.kext`), **remove it completely** from `EFI/OC/Kexts/`, `EFI/OC/config.plist`, and `/Library/Extensions/` (plus `sudo kmutil clear-staging` if it was in `/Library/Extensions`).
+
+### Overview
+**`v2.4.8`** merges community fixes for `bluetoothd` APFS `decmpfs` page-dirtying crashes (**`PR #68`** by `@seaurching`) and Sequoia AirPods AAC-ELD silence (**`PR #66`** by `@meivenn`), fixes the `AirportMtkBtPatcher` USB reset/re-enumeration use-after-free kernel panic (**`#56`**), fixes missing AWDL multicast RX in the associated `HomeOnly` path (**`#65`**, verified by `@ZaydelJmz`), and makes the `v2.4.7` MT7921-specific `BTSYS_RST` / hardcoded xHCI `HS10` port-reset paths **opt-in** to prevent boot freezes and warm-reboot regressions on MT7922 and other motherboards (**`#41`**, **`#46`**, **`#55`**, **`#65`**).
+
+### What's Fixed & New Since v2.4.7
+1. **Keep `bluetoothd` Pages Code-Sign Valid & Stop Dirtying APFS `decmpfs` Pages (`PR #68` by `@seaurching`, `AirportMtkBtPatcher.cpp`)**:
+   - Restores original bytes only when they actually differ and skips recording/restoring unmodified pages in the 16-entry `g_patchedPages` ring, preventing APFS `"compressed data hash mismatch"` → `SIGBUS` crash loops on `bluetoothd` and preserving real patch records across re-validation.
+2. **Force AAC-LC Instead of Apple AAC-ELD for AirPods on Sequoia (`PR #66` by `@meivenn`, `AirportMtkBtPatcher.cpp`, `#51`)**:
+   - Stops `bluetoothd` from picking the silent `AVDTP_CODEC_APPLE_AACELD` (`004C:8001`) vendor codec with AirPods on macOS 15 Sequoia (`< Tahoe`), restoring normal AirPods playback without 3-second auto-pause or ACL disconnects (`-mtkbtnoaaclc` disables).
+3. **Fix `AirportMtkBtPatcher` `g_btPatchLogSvc` Use-After-Free Kernel Panic (`AirportMtkBtPatcher.cpp`, `#56`)**:
+   - Allocates `g_btPatchLogLock` in `init()`, retains/releases `g_btPatchLogSvc` properly across swaps, clears it on `gIOTerminatedNotification` for `IOUSBHostDevice`, and checks `!isInactive()` before calling `setProperty("MtkBtPatcherLog", ...)`. Fixes the `CR2: 0x268` panic in `btPatchLog` ← `newHostDeviceRequest` after USB reset/re-enumeration.
+4. **Clear `MT_WF_RFCR` AWDL RX Drop Bits in Associated `HomeOnly` Path (`SimpleMtkWlan/hal_mwx/MtkMwx.cpp`, `#65`)**:
+   - Clears `awdlRxBits` when associated on an allowed AWDL channel with `sc->sc_awdl_dev_active` (recording original bits in `sc->sc_offchan_filter_bits` so `mwx_offchan_release_filter()` restores them on disable), fixing `MtkAwdlRxDataMulticast = 0` in `HomeOnly` mode.
+5. **Make `resetBtSubsystem()` & Hardcoded xHCI `HS10` Port Reset Opt-In (`AirportMtkWlan/AirportItlwmV2.cpp`, `#41`, `#46`, `#55`, `#65`)**:
+   - `v2.4.7` ran `MtkMwx::resetBtSubsystem()` during `start()` and again 15 s later alongside a hardcoded write to `AppleUSBXHCIPCI` BAR0 offset `0x490` (`HS10` / `0x14a00000`) whenever VIDs `0x0e8d`/`0x13d3` were absent — unsafe on arbitrary motherboards and non-MT7921 cards.
+   - Both are now **opt-in** (`-mtkbtsubsysreset` and `-mtkbtportreset`), and Foxconn VID `0x0489` is also recognized in the `btPresent` check when opted in.
+
+---
+
 ## AirportMtkWlan v2.4.7 (Sequoia AWDL & BT Discovery/Warm-Reboot Fixes, Opt-In `llw0` Continuity Camera & `apple80211_wme_ac` ABI Fix)
 
 > [!CAUTION]

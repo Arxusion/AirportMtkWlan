@@ -190,7 +190,7 @@ public:
      * MT7921 combo workaround: on a warm reboot the BT USB function can fail
      * SET_ADDRESS and xHCI gives up, leaving Bluetooth absent until a full
      * power cycle. Reset the BT port once after Wi-Fi init so USB re-enumerates
-     * it. Disable with -mtkbtportresetoff.
+     * it. Opt-in via -mtkbtportreset (disable with -mtkbtportresetoff).
      */
     static void btPortResetThread(void *arg, void *);
     bool btPortResetAction();

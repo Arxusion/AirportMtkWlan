@@ -757,7 +757,8 @@ bool AirportItlwm::btPortResetAction()
             while (IOService *dev = OSDynamicCast(IOService, iter->getNextObject())) {
                 OSNumber *vid = OSDynamicCast(OSNumber, dev->getProperty("idVendor"));
                 if (vid && (vid->unsigned32BitValue() == 0x0e8d ||
-                            vid->unsigned32BitValue() == 0x13d3)) {
+                            vid->unsigned32BitValue() == 0x13d3 ||
+                            vid->unsigned32BitValue() == 0x0489)) {
                     btPresent = true;
                     break;
                 }
@@ -991,17 +992,14 @@ bool AirportItlwm::start(IOService *provider)
     }
 
     /*
-     * Linux btmtk-style BT subsystem reset. After a warm reboot the MT7921
-     * BT core can be left in reset, so its USB function never enumerates and
-     * AirportMtkBtFw has nothing to bind to. Toggle BTSYS_RST through the
-     * CONN/HIF remap window (the same registers btmtk.c writes over USB
-     * UHW), then let the delayed port reset re-enumerate the device.
-     * Disable with -mtknobtsubsysreset.
+     * Linux btmtk-style BT subsystem reset. Opt-in via -mtkbtsubsysreset
+     * because writing MT7921 BTSYS_RST registers unconditionally during start()
+     * can freeze/wedge MT7922 and other cards on boot or warm reboot.
      */
     {
-        int disableBtSubsysReset = 0;
-        if (!PE_parse_boot_argn("-mtknobtsubsysreset", &disableBtSubsysReset,
-                                sizeof(disableBtSubsysReset))) {
+        int enableBtSubsysReset = 0;
+        if (PE_parse_boot_argn("-mtkbtsubsysreset", &enableBtSubsysReset,
+                               sizeof(enableBtSubsysReset)) && enableBtSubsysReset) {
             int btResetRv = -1;
             uint32_t btDevId = 0xffffffff, btMisc = 0, rguWf = 0, connV3 = 0;
             if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
@@ -1191,12 +1189,18 @@ bool AirportItlwm::start(IOService *provider)
     else
         OSSafeReleaseNULL(roleTimer);
     {
+        int enableBtPortReset = 0;
         int disableBtPortReset = 0;
         int forceBtPortReset = 0;
         btForceReset = PE_parse_boot_argn("-mtkbtforceportreset", &forceBtPortReset,
                                          sizeof(forceBtPortReset)) && forceBtPortReset;
         setProperty("MtkBtPortResetForce", static_cast<unsigned long long>(btForceReset ? 1 : 0), 32);
-        if (!PE_parse_boot_argn("-mtkbtportresetoff", &disableBtPortReset,
+        // Opt-in only: btPortResetAction() pokes hardcoded AppleUSBXHCIPCI BAR0
+        // port HS10 (0x490) and re-runs resetBtSubsystem(), which is unsafe on
+        // arbitrary motherboards and non-MT7921 cards.
+        if (PE_parse_boot_argn("-mtkbtportreset", &enableBtPortReset,
+                               sizeof(enableBtPortReset)) && enableBtPortReset &&
+            !PE_parse_boot_argn("-mtkbtportresetoff", &disableBtPortReset,
                                 sizeof(disableBtPortReset))) {
             fBtPortResetCall = thread_call_allocate(btPortResetThread, this);
             if (fBtPortResetCall) {

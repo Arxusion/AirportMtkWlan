@@ -14484,6 +14484,17 @@ uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windo
 		sc->sc_awdl_assoc_channel = channel;
 		allowed = ItlAWDL::fixedScheduleChannel(channel) &&
 		    !(associated->ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS));
+		if (allowed && sc->sc_awdl_dev_active) {
+			constexpr uint32_t awdlRxBits = MT_WF_RFCR_DROP_OTHER_BSS |
+			    MT_WF_RFCR_DROP_A3_BSSID | MT_WF_RFCR_DROP_A3_MAC |
+			    MT_WF_RFCR_DROP_A2_BSSID | MT_WF_RFCR_DROP_MCAST |
+			    MT_WF_RFCR_DROP_BCAST | MT_WF_RFCR_DROP_MCAST_FILTERED;
+			const uint32_t curFilter = mwx_read(sc, MT_WF_RFCR(0));
+			if (curFilter & awdlRxBits) {
+				sc->sc_offchan_filter_bits |= curFilter & awdlRxBits;
+				mwx_write(sc, MT_WF_RFCR(0), curFilter & ~awdlRxBits);
+			}
+		}
 	} else {
 		sc->sc_awdl_assoc_channel = 0;
 		int standalone = 1;
