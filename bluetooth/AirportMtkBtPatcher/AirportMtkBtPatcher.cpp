@@ -178,6 +178,7 @@ static bool gExtScanDiag = false;
 // Android use plain AAC-LC with the same AirPods. bluetoothd's own
 // "A2DP" -> "DisableAACELD" preference is honoured only on internal builds.
 static bool gForceAacLc = true;
+static bool gFixA2dpClock = true;
 static IOLock *gHciStateLock = nullptr;
 
 static void setUsbVidPidProperties(IOService *svc)
@@ -444,6 +445,26 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
             if (KernelPatcher::findAndReplace(page, PAGE_SIZE, kAacSepFind, sizeof(kAacSepFind),
                                               kAacSepRepl, sizeof(kAacSepRepl)))
                 SYSLOG(DRV_NAME, "[CS] Patched bluetoothd ForceAacLc (local AAC-ELD endpoint)");
+        }
+
+        // A2dpClock (Sequoia 15.8.3 / 24H241 x86_64): before each A2DP start bluetoothd
+        // reads the controller's native clock and uses it as the base of the RTP
+        // timestamps. MT7921 answers HCI_Read_Clock (which = 0) with handle 0, so the
+        // completion finds no link, logs "Failed to read BT clock" and drops the valid
+        // clock. Timestamps then restart from ~0 at every AVDTP START, i.e. they jump
+        // backwards. The link is only looked up for that check, not used afterwards, so
+        // always take the success path. The HCI status is still checked by the handler.
+        if (gFixA2dpClock && getKernelVersion() < KernelVersion::Tahoe) {
+            // testl %r14d,%r14d; je ok -> jmp ok
+            static constexpr uint8_t kClkFind[] = {
+                0x41,0x89,0xc6, 0x48,0x8d,0x7d,0xef, 0xe8,0xcb,0x50,0xe9,0xff,
+                0x45,0x85,0xf6, 0x74,0x25, 0x48,0x8d,0x05,0x8b,0x09,0x68,0x00, 0x48,0x8b,0x18 };
+            static constexpr uint8_t kClkRepl[] = {
+                0x41,0x89,0xc6, 0x48,0x8d,0x7d,0xef, 0xe8,0xcb,0x50,0xe9,0xff,
+                0x45,0x85,0xf6, 0xeb,0x25, 0x48,0x8d,0x05,0x8b,0x09,0x68,0x00, 0x48,0x8b,0x18 };
+            if (KernelPatcher::findAndReplace(page, PAGE_SIZE, kClkFind, sizeof(kClkFind),
+                                              kClkRepl, sizeof(kClkRepl)))
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd A2dpClock");
         }
 
         // 3. Allow MtkLoadRomPatch to return 0 instead of 0x72 when /etc/bluetool/BT_RAM_CODE_MT7922*
@@ -717,6 +738,7 @@ bool CAirportMtkBtPatcher::init()
     gSkipMt7921Srs = checkKernelArgument("-mtkbtno7921srs");
     gExtScanDiag = checkKernelArgument("-mtkbtextscan");
     gForceAacLc = !checkKernelArgument("-mtkbtnoaaclc");
+    gFixA2dpClock = !checkKernelArgument("-mtkbtnoclkfix");
     if (gForceAacLc && getKernelVersion() < KernelVersion::Tahoe)
         SYSLOG(DRV_NAME, "[AAC] Forcing AAC-LC instead of AAC-ELD (-mtkbtnoaaclc disables)");
     if (gExtScanDiag)
