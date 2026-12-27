@@ -71,12 +71,18 @@ void btFwLogBind(IOUSBHostDevice *dev)
 {
     if (!g_btLogLock)
         g_btLogLock = IOLockAlloc();
+    if (!g_btLogLock) {
+        g_btLogDev = dev;
+        return;
+    }
+    IOLockLock(g_btLogLock);
     g_btLogDev = dev;
+    IOLockUnlock(g_btLogLock);
 }
 
 static void btFwLogPublish(void)
 {
-    if (!g_btLogDev || g_btLogLen == 0)
+    if (!g_btLogDev || g_btLogDev->isInactive() || g_btLogLen == 0)
         return;
     OSString *str = OSString::withCString(g_btLog);
     if (str) {

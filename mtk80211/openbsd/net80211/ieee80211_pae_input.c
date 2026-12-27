@@ -730,11 +730,16 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
         
         /* check that the IGTK KDE is valid */
         if (igtk[1] != 4 + 24) {
+            XYLog("4way msg3: IGTK KDE invalid len=%u (expected %u) gmcipher=%u kid=%u\n",
+                  igtk[1], 4 + 24, ni->ni_rsngroupmgmtcipher,
+                  igtk[1] >= 8 ? LE_READ_2(&igtk[6]) : 0);
             reason = IEEE80211_REASON_AUTH_LEAVE;
             goto deauth;
         }
         kid = LE_READ_2(&igtk[6]);
         if (kid != 4 && kid != 5) {
+            XYLog("4way msg3: unsupported IGTK id %u (gmcipher=%u)\n",
+                  kid, ni->ni_rsngroupmgmtcipher);
             DPRINTF(("unsupported IGTK id %u\n", kid));
             reason = IEEE80211_REASON_AUTH_LEAVE;
             goto deauth;
@@ -1025,11 +1030,16 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
     if (igtk != NULL) {    /* implies MFP */
         /* check that the IGTK KDE is valid */
         if (igtk[1] != 4 + 24) {
+            XYLog("group msg1: IGTK KDE invalid len=%u (expected %u) gmcipher=%u kid=%u\n",
+                  igtk[1], 4 + 24, ni->ni_rsngroupmgmtcipher,
+                  igtk[1] >= 8 ? LE_READ_2(&igtk[6]) : 0);
             reason = IEEE80211_REASON_AUTH_LEAVE;
             goto deauth;
         }
         kid = LE_READ_2(&igtk[6]);
         if (kid != 4 && kid != 5) {
+            XYLog("group msg1: unsupported IGTK id %u (gmcipher=%u)\n",
+                  kid, ni->ni_rsngroupmgmtcipher);
             DPRINTF(("unsupported IGTK id %u\n", kid));
             reason = IEEE80211_REASON_AUTH_LEAVE;
             goto deauth;
