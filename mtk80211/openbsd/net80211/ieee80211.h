@@ -626,6 +626,7 @@ enum {
     IEEE80211_ELEMID_FILS_INDICATION = 240,
     IEEE80211_ELEMID_DILS           = 241,
     IEEE80211_ELEMID_FRAGMENT       = 242,
+    IEEE80211_ELEMID_RSNXE          = 244,
     IEEE80211_ELEMID_EXTENSION      = 255,
 };
 
@@ -687,6 +688,33 @@ enum {
 	IEEE80211_CATEG_VENDOR			= 127
 	/* 128-255 error */
 };
+
+/* Public, unprotected and self-protected Action categories do not use PMF.
+ * The category octet of encrypted Action frames is not available until RX. */
+static inline int
+ieee80211_robust_mgmt(unsigned subtype, unsigned category, int encrypted)
+{
+    if (subtype == IEEE80211_FC0_SUBTYPE_DISASSOC ||
+        subtype == IEEE80211_FC0_SUBTYPE_DEAUTH)
+        return 1;
+    if (subtype != IEEE80211_FC0_SUBTYPE_ACTION)
+        return 0;
+    if (encrypted)
+        return 1;
+    switch (category) {
+    case IEEE80211_CATEG_PUB:
+    case IEEE80211_CATEG_HT:
+    case IEEE80211_CATEG_UNPROT_WNM:
+    case IEEE80211_CATEG_SELF_PROT:
+    case 20: /* Unprotected DMG */
+    case 21: /* VHT */
+    case 22: /* S1G */
+    case IEEE80211_CATEG_VENDOR:
+        return 0;
+    default:
+        return 1;
+    }
+}
 
 /*
  * Block Ack Action field values (see 802.11-2012 8.5.5 Table 8-202).
@@ -971,6 +999,7 @@ enum ieee80211_edca_ac {
  */
 #define IEEE80211_AUTH_ALG_OPEN			0x0000
 #define IEEE80211_AUTH_ALG_SHARED		0x0001
+#define IEEE80211_AUTH_ALG_FT			0x0002
 #define IEEE80211_AUTH_ALG_SAE			0x0003
 #define IEEE80211_AUTH_ALG_LEAP			0x0080
 
@@ -1208,6 +1237,7 @@ struct ieee80211_eapol_key {
 
 	u_int8_t	info[2];
 #define EAPOL_KEY_VERSION_MASK	0x7
+#define EAPOL_KEY_DESC_AKM_DEFINED 0		/* SAE uses AES-CMAC and AES key wrap */
 #define EAPOL_KEY_DESC_V1	1
 #define EAPOL_KEY_DESC_V2	2
 #define EAPOL_KEY_DESC_V3	3		/* 11r */

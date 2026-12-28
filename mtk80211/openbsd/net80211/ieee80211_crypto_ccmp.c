@@ -38,8 +38,7 @@
  */
 
 /*
- * This code implements the CTR with CBC-MAC protocol (CCMP) defined in
- * IEEE Std 802.11-2007 section 8.3.3.
+ * Software CCMP-128/256 and GCMP-128/256.
  */
 
 #include <sys/param.h>
@@ -61,6 +60,7 @@
 #include <net80211/ieee80211_crypto.h>
 
 #include <crypto/aes.h>
+#include "ieee80211_gcm.h"
 
 /* CCMP software crypto context */
 struct ieee80211_ccmp_ctx {
@@ -76,10 +76,16 @@ ieee80211_ccmp_set_key(struct ieee80211com *ic, struct ieee80211_key *k)
 {
 	struct ieee80211_ccmp_ctx *ctx;
 
+	if (!ieee80211_is_aes_cipher(k->k_cipher) ||
+	    k->k_len != ieee80211_cipher_keylen(k->k_cipher))
+		return EINVAL;
 	ctx = (struct ieee80211_ccmp_ctx *)malloc(sizeof(*ctx), 0, 0);
 	if (ctx == NULL)
 		return ENOMEM;
-	AES_Setkey(&ctx->aesctx, k->k_key, 16);
+	if (AES_Setkey(&ctx->aesctx, k->k_key, k->k_len) != 0) {
+		free(ctx);
+		return EINVAL;
+	}
 	k->k_priv = ctx;
 	return 0;
 }
@@ -94,18 +100,13 @@ ieee80211_ccmp_delete_key(struct ieee80211com *ic, struct ieee80211_key *k)
 	k->k_priv = NULL;
 }
 
-/*-
- * Counter with CBC-MAC (CCM) - see RFC3610.
- * CCMP uses the following CCM parameters: M = 8, L = 2
- */
+/* The AAD is identical. GCMP omits the priority octet from the nonce. */
 static void
-ieee80211_ccmp_phase1(AES_CTX *ctx, const struct ieee80211_frame *wh,
-    u_int64_t pn, int lm, u_int8_t b[16], u_int8_t a[16], u_int8_t s0[16])
+ieee80211_aes_header(const struct ieee80211_frame *wh, uint64_t pn,
+    uint8_t auth[32], uint8_t nonce[13])
 {
-	u_int8_t auth[32], nonce[13];
-	u_int8_t *aad;
-	u_int8_t tid = 0;
-	int la, i;
+	uint8_t *aad, tid = 0;
+	int la;
 
 	/* construct AAD (additional authenticated data) */
 	aad = &auth[2];	/* skip l(a), will be filled later */
@@ -135,7 +136,7 @@ ieee80211_ccmp_phase1(AES_CTX *ctx, const struct ieee80211_frame *wh,
 		aad += IEEE80211_ADDR_LEN;
 	}
 	if (ieee80211_has_qos(wh)) {
-		/* 
+		/*
 		 * XXX 802.11-2012 11.4.3.3.3 g says the A-MSDU present bit
 		 * must be set here if both STAs are SPP A-MSDU capable.
 		 */
@@ -161,170 +162,6 @@ ieee80211_ccmp_phase1(AES_CTX *ctx, const struct ieee80211_frame *wh,
 	auth[0] = la >> 8;
 	auth[1] = la & 0xff;
 	memset(aad, 0, 30 - la);	/* pad AAD with zeros */
-
-	/* construct first block B_0 */
-	b[ 0] = 89;	/* Flags = 64*Adata + 8*((M-2)/2) + (L-1) */
-	memcpy(&b[1], nonce, 13);
-	b[14] = lm >> 8;
-	b[15] = lm & 0xff;
-	AES_Encrypt(ctx, b, b);
-
-	for (i = 0; i < 16; i++)
-		b[i] ^= auth[i];
-	AES_Encrypt(ctx, b, b);
-	for (i = 0; i < 16; i++)
-		b[i] ^= auth[16 + i];
-	AES_Encrypt(ctx, b, b);
-
-	/* construct S_0 */
-	a[ 0] = 1;	/* Flags = L' = (L-1) */
-	memcpy(&a[1], nonce, 13);
-	a[14] = a[15] = 0;
-	AES_Encrypt(ctx, a, s0);
-}
-
-mbuf_t
-ieee80211_ccmp_encrypt(struct ieee80211com *ic, mbuf_t m0,
-    struct ieee80211_key *k)
-{
-	struct ieee80211_ccmp_ctx *ctx = (struct ieee80211_ccmp_ctx *)k->k_priv;
-	const struct ieee80211_frame *wh;
-	const u_int8_t *src;
-	u_int8_t *ivp, *mic, *dst;
-	u_int8_t a[16], b[16], s0[16], s[16];
-	mbuf_t n0, m, n;
-	int hdrlen, left, moff, noff, len;
-	u_int16_t ctr;
-	int i, j;
-    mbuf_t temp;
-    unsigned int max_chunks = 1;
-
-    mbuf_get(MBUF_DONTWAIT, mbuf_type(m0), &n0);
-	if (n0 == NULL)
-		goto nospace;
-	if (m_dup_pkthdr(n0, m0, MBUF_DONTWAIT))
-		goto nospace;
-    mbuf_pkthdr_setlen(n0, mbuf_pkthdr_len(n0) + IEEE80211_CCMP_HDRLEN);
-    mbuf_setlen(n0, mbuf_get_mhlen());
-	if (mbuf_pkthdr_len(n0) >= mbuf_get_minclsize() - IEEE80211_CCMP_MICLEN) {
-        mbuf_mclget(MBUF_DONTWAIT, mbuf_type(n0), &n0);
-		if (mbuf_flags(n0) & MBUF_EXT)
-            mbuf_setlen(n0, MCLBYTES);
-	}
-	if (mbuf_len(n0) > mbuf_pkthdr_len(n0))
-        mbuf_setlen(n0, mbuf_pkthdr_len(n0));
-
-	/* copy 802.11 header */
-	wh = mtod(m0, struct ieee80211_frame *);
-	hdrlen = ieee80211_get_hdrlen(wh);
-	memcpy(mtod(n0, caddr_t), wh, hdrlen);
-
-	k->k_tsc++;	/* increment the 48-bit PN */
-
-	/* construct CCMP header */
-	ivp = mtod(n0, u_int8_t *) + hdrlen;
-	ivp[0] = k->k_tsc;		/* PN0 */
-	ivp[1] = k->k_tsc >> 8;		/* PN1 */
-	ivp[2] = 0;			/* Rsvd */
-	ivp[3] = k->k_id << 6 | IEEE80211_WEP_EXTIV;	/* KeyID | ExtIV */
-	ivp[4] = k->k_tsc >> 16;	/* PN2 */
-	ivp[5] = k->k_tsc >> 24;	/* PN3 */
-	ivp[6] = k->k_tsc >> 32;	/* PN4 */
-	ivp[7] = k->k_tsc >> 40;	/* PN5 */
-
-	/* construct initial B, A and S_0 blocks */
-	ieee80211_ccmp_phase1(&ctx->aesctx, wh, k->k_tsc,
-	    mbuf_pkthdr_len(m0) - hdrlen, b, a, s0);
-
-	/* construct S_1 */
-	ctr = 1;
-	a[14] = ctr >> 8;
-	a[15] = ctr & 0xff;
-	AES_Encrypt(&ctx->aesctx, a, s);
-
-	/* encrypt frame body and compute MIC */
-	j = 0;
-	m = m0;
-	n = n0;
-	moff = hdrlen;
-	noff = hdrlen + IEEE80211_CCMP_HDRLEN;
-	left = mbuf_pkthdr_len(m0) - moff;
-	while (left > 0) {
-		if (moff == mbuf_len(m)) {
-			/* nothing left to copy from m */
-			m = mbuf_next(m);
-			moff = 0;
-		}
-		if (noff == mbuf_len(n)) {
-			/* n is full and there's more data to copy */
-            temp = NULL;
-            mbuf_get(MBUF_DONTWAIT, mbuf_type(n), &temp);
-			if (temp == NULL)
-				goto nospace;
-            mbuf_setnext(n, temp);
-			n = mbuf_next(n);
-            mbuf_setlen(n, mbuf_get_mlen());
-			if (left >= mbuf_get_minclsize() - IEEE80211_CCMP_MICLEN) {
-                mbuf_mclget(MBUF_DONTWAIT, mbuf_type(n), &n);
-				if (mbuf_flags(n) & MBUF_EXT)
-                    mbuf_setlen(n, MCLBYTES);
-			}
-			if (mbuf_len(n) > left)
-                mbuf_setlen(n, left);
-			noff = 0;
-		}
-		len = min(mbuf_len(m) - moff, mbuf_len(n) - noff);
-
-		src = mtod(m, u_int8_t *) + moff;
-		dst = mtod(n, u_int8_t *) + noff;
-		for (i = 0; i < len; i++) {
-			/* update MIC with clear text */
-			b[j] ^= src[i];
-			/* encrypt message */
-			dst[i] = src[i] ^ s[j];
-			if (++j < 16)
-				continue;
-			/* we have a full block, encrypt MIC */
-			AES_Encrypt(&ctx->aesctx, b, b);
-			/* construct a new S_ctr block */
-			ctr++;
-			a[14] = ctr >> 8;
-			a[15] = ctr & 0xff;
-			AES_Encrypt(&ctx->aesctx, a, s);
-			j = 0;
-		}
-
-		moff += len;
-		noff += len;
-		left -= len;
-	}
-	if (j != 0)	/* partial block, encrypt MIC */
-		AES_Encrypt(&ctx->aesctx, b, b);
-
-	/* reserve trailing space for MIC */
-	if (mbuf_trailingspace(n) < IEEE80211_CCMP_MICLEN) {
-        temp = NULL;
-        mbuf_get(MBUF_DONTWAIT, mbuf_type(n), &temp);
-		if (temp == NULL)
-			goto nospace;
-        mbuf_setnext(n, temp);
-		n = mbuf_next(n);
-        mbuf_setlen(n, 0);
-	}
-	/* finalize MIC, U := T XOR first-M-bytes( S_0 ) */
-	mic = mtod(n, u_int8_t *) + mbuf_len(n);
-	for (i = 0; i < IEEE80211_CCMP_MICLEN; i++)
-		mic[i] = b[i] ^ s0[i];
-    mbuf_setlen(n, mbuf_len(n) + IEEE80211_CCMP_MICLEN);
-    mbuf_pkthdr_setlen(n0, mbuf_pkthdr_len(n0) + IEEE80211_CCMP_MICLEN);
-
-	mbuf_freem(m0);
-	return n0;
- nospace:
-	ic->ic_stats.is_tx_nombuf++;
-	mbuf_freem(m0);
-	mbuf_freem(n0);
-	return NULL;
 }
 
 int
@@ -333,17 +170,16 @@ ieee80211_ccmp_get_pn(uint64_t *pn, uint64_t **prsc, mbuf_t m,
 {
    struct ieee80211_frame *wh;
    int hdrlen;
-   const u_int8_t *ivp;
+   u_int8_t ivp[IEEE80211_CCMP_HDRLEN];
 
+   if (mbuf_len(m) < sizeof(*wh))
+       return EINVAL;
    wh = mtod(m, struct ieee80211_frame *);
    hdrlen = ieee80211_get_hdrlen(wh);
-   if (mbuf_pkthdr_len(m) < hdrlen + IEEE80211_CCMP_HDRLEN)
+   if (mbuf_len(m) < hdrlen || mbuf_copydata(m, hdrlen, sizeof(ivp), ivp))
        return EINVAL;
 
-   ivp = (u_int8_t *)wh + hdrlen;
-
-   /* check that ExtIV bit is set */
-   if (!(ivp[3] & IEEE80211_WEP_EXTIV))
+   if (ivp[2] != 0 || ivp[3] != ((k->k_id << 6) | IEEE80211_WEP_EXTIV))
        return EINVAL;
 
    /* retrieve last seen packet number for this frame type/priority */
@@ -366,159 +202,159 @@ ieee80211_ccmp_get_pn(uint64_t *pn, uint64_t **prsc, mbuf_t m,
    return 0;
 }
 
-mbuf_t
-ieee80211_ccmp_decrypt(struct ieee80211com *ic, mbuf_t m0,
-    struct ieee80211_key *k)
+/* CCM uses L=2 and authenticates plaintext. GCM authenticates ciphertext. */
+static int
+ieee80211_aes_body(AES_CTX *aes, const struct ieee80211_frame *wh, uint64_t pn,
+    mbuf_t src, size_t in, mbuf_t dst, size_t out, size_t len, bool decrypt,
+    bool gcmp, size_t miclen, uint8_t tag[16])
 {
-	struct ieee80211_ccmp_ctx *ctx = (struct ieee80211_ccmp_ctx *)k->k_priv;
-	struct ieee80211_frame *wh;
-	u_int64_t pn, *prsc;
-    const u_int8_t *src;
-	u_int8_t *dst;
-	u_int8_t mic0[IEEE80211_CCMP_MICLEN];
-	u_int8_t a[16], b[16], s0[16], s[16];
-	mbuf_t n0, m, n;
-	int hdrlen, left, moff, noff, len;
-	u_int16_t ctr;
-	int i, j;
-    mbuf_t temp;
-    unsigned int max_chunks = 1;
-
-	wh = mtod(m0, struct ieee80211_frame *);
-    hdrlen = ieee80211_get_hdrlen(wh);
-    if (mbuf_pkthdr_len(m0) < hdrlen + IEEE80211_CCMP_HDRLEN +
-        IEEE80211_CCMP_MICLEN) {
-        mbuf_freem(m0);
-        return NULL;
+    uint8_t auth[32], nonce[13], ctr[16] = {}, mac[16], mask[16];
+    struct ieee80211_gcm g;
+    ieee80211_aes_header(wh, pn, auth, nonce);
+    unsigned counter = 0;
+    if (gcmp) {
+        ieee80211_gcm_init(&g, aes, nonce + 1);
+        ieee80211_gcm_update(&g, auth + 2, auth[1]);
+        ieee80211_gcm_pad(&g);
+        memcpy(ctr, nonce + 1, 12);
+        counter = 1;
+    } else {
+        mac[0] = 0x41 | (((miclen - 2) / 2) << 3);
+        memcpy(mac + 1, nonce, 13);
+        mac[14] = len >> 8;
+        mac[15] = len;
+        AES_Encrypt(aes, mac, mac);
+        for (unsigned j = 0; j < sizeof(auth); j += 16) {
+            for (unsigned i = 0; i < 16; ++i)
+                mac[i] ^= auth[j + i];
+            AES_Encrypt(aes, mac, mac);
+        }
+        ctr[0] = 1;
+        memcpy(ctr + 1, nonce, 13);
+        AES_Encrypt(aes, ctr, mask);
     }
-    
-    /*
-     * Get the frame's Packet Number (PN) and a pointer to our last-seen
-     * Receive Sequence Counter (RSC) which we can use to detect replays.
-     */
-    if (ieee80211_ccmp_get_pn(&pn, &prsc, m0, k) != 0) {
-        mbuf_freem(m0);
-        return NULL;
+    for (size_t pos = 0; pos < len; pos += 16) {
+        uint8_t block[16], stream[16];
+        const size_t n = len - pos < 16 ? len - pos : 16;
+        if (mbuf_copydata(src, in + pos, n, block))
+            return EINVAL;
+        ++counter;
+        ctr[14] = counter >> 8;
+        ctr[15] = counter;
+        AES_Encrypt(aes, ctr, stream);
+        if (gcmp && decrypt)
+            ieee80211_gcm_update(&g, block, n);
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t input = block[i];
+            block[i] ^= stream[i];
+            if (!gcmp)
+                mac[i] ^= decrypt ? block[i] : input;
+        }
+        if (!gcmp)
+            AES_Encrypt(aes, mac, mac);
+        else if (!decrypt)
+            ieee80211_gcm_update(&g, block, n);
+        if (mbuf_copyback(dst, out + pos, n, block, MBUF_DONTWAIT))
+            return ENOBUFS;
+    }
+    if (gcmp)
+        ieee80211_gcm_final(&g, auth[1], len, tag);
+    else
+        for (size_t i = 0; i < miclen; ++i)
+            tag[i] = mac[i] ^ mask[i];
+    return 0;
+}
+
+/* Return a new packet only after validating the entire frame and its MIC. */
+static mbuf_t
+ieee80211_aes_packet(struct ieee80211com *ic, mbuf_t m, struct ieee80211_key *k,
+    bool decrypt)
+{
+    struct ieee80211_ccmp_ctx *ctx = (struct ieee80211_ccmp_ctx *)k->k_priv;
+    const struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+    const bool gcmp = k->k_cipher == IEEE80211_CIPHER_GCMP ||
+        k->k_cipher == IEEE80211_CIPHER_GCMP_256;
+    const size_t miclen = k->k_cipher == IEEE80211_CIPHER_CCMP ? 8 : 16;
+    const size_t overhead = IEEE80211_CCMP_HDRLEN + miclen;
+    const size_t total = mbuf_pkthdr_len(m);
+    const size_t hdr = mbuf_len(m) >= sizeof(*wh) ? ieee80211_get_hdrlen(wh) : 0;
+    const size_t in = hdr + (decrypt ? IEEE80211_CCMP_HDRLEN : 0);
+    const size_t out = hdr + (decrypt ? 0 : IEEE80211_CCMP_HDRLEN);
+    const size_t len = total - hdr - (decrypt ? overhead : 0);
+    uint64_t pn, *rsc = NULL;
+    uint8_t tag[16], received[16];
+    mbuf_t result = NULL;
+
+    if (!ctx || !hdr || mbuf_len(m) < hdr || total < hdr + (decrypt ? overhead : 0) ||
+        len > 0xffff || k->k_id > 3 || !(wh->i_fc[1] & IEEE80211_FC1_PROTECTED))
+        goto fail;
+    if (decrypt) {
+        if (ieee80211_ccmp_get_pn(&pn, &rsc, m, k) ||
+            mbuf_copydata(m, total - miclen, miclen, received))
+            goto fail;
+        if (pn <= *rsc) {
+            ic->ic_stats.is_ccmp_replays++;
+            goto fail;
+        }
+    } else {
+        if (k->k_tsc >= 0xffffffffffffULL)
+            goto fail;
+        pn = ++k->k_tsc;
     }
 
-	if (pn <= *prsc) {
-		/* replayed frame, discard */
-		ic->ic_stats.is_ccmp_replays++;
-		mbuf_freem(m0);
-		return NULL;
-	}
+    if (mbuf_allocpacket(MBUF_DONTWAIT, out + len + (decrypt ? 0 : miclen),
+        NULL, &result) || m_dup_pkthdr(result, m, MBUF_DONTWAIT))
+        goto nospace;
+    mbuf_pkthdr_setlen(result, 0);
+    if (mbuf_copyback(result, 0, hdr, wh, MBUF_DONTWAIT))
+        goto nospace;
+    if (!decrypt) {
+        uint8_t iv[8];
+        iv[0] = pn;
+        iv[1] = pn >> 8;
+        iv[2] = 0;
+        iv[3] = (k->k_id << 6) | IEEE80211_WEP_EXTIV;
+        for (unsigned i = 0; i < 4; ++i)
+            iv[4 + i] = pn >> (16 + 8 * i);
+        if (mbuf_copyback(result, hdr, sizeof(iv), iv, MBUF_DONTWAIT))
+            goto nospace;
+    }
+    if (ieee80211_aes_body(&ctx->aesctx, wh, pn, m, in, result, out,
+        len, decrypt, gcmp, miclen, tag))
+        goto fail;
+    if (decrypt) {
+        if (timingsafe_bcmp(received, tag, miclen)) {
+            ic->ic_stats.is_ccmp_dec_errs++;
+            goto fail;
+        }
+        mtod(result, struct ieee80211_frame *)->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
+        *rsc = pn;
+    } else if (mbuf_copyback(result, out + len, miclen, tag, MBUF_DONTWAIT))
+        goto nospace;
+    mbuf_pkthdr_setlen(result, out + len + (decrypt ? 0 : miclen));
+    mbuf_freem(m);
+    return result;
 
-    mbuf_get(MBUF_DONTWAIT, mbuf_type(m0), &n0);
-	if (n0 == NULL)
-		goto nospace;
-	if (m_dup_pkthdr(n0, m0, MBUF_DONTWAIT))
-		goto nospace;
-    
-    mbuf_pkthdr_setlen(n0, mbuf_pkthdr_len(n0) - (IEEE80211_CCMP_HDRLEN + IEEE80211_CCMP_MICLEN));
-    mbuf_setlen(n0, mbuf_get_mhlen());
-	if (mbuf_pkthdr_len(n0) >= mbuf_get_minclsize()) {
-        mbuf_mclget(MBUF_DONTWAIT, mbuf_type(n0), &n0);
-		if (mbuf_flags(n0) & MBUF_EXT)
-            mbuf_setlen(n0, MCLBYTES);
-	}
-	if (mbuf_len(n0) > mbuf_pkthdr_len(n0))
-        mbuf_setlen(n0, mbuf_pkthdr_len(n0));
+nospace:
+    if (decrypt)
+        ic->ic_stats.is_rx_nombuf++;
+    else
+        ic->ic_stats.is_tx_nombuf++;
+fail:
+    if (result)
+        mbuf_freem(result);
+    mbuf_freem(m);
+    return NULL;
+}
 
-	/* construct initial B, A and S_0 blocks */
-	ieee80211_ccmp_phase1(&ctx->aesctx, wh, pn,
-	    mbuf_pkthdr_len(n0) - hdrlen, b, a, s0);
+mbuf_t
+ieee80211_ccmp_encrypt(struct ieee80211com *ic, mbuf_t m, struct ieee80211_key *k)
+{
+    return ieee80211_aes_packet(ic, m, k, false);
+}
 
-	/* copy 802.11 header and clear protected bit */
-	memcpy(mtod(n0, caddr_t), wh, hdrlen);
-	wh = mtod(n0, struct ieee80211_frame *);
-	wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
-
-	/* construct S_1 */
-	ctr = 1;
-	a[14] = ctr >> 8;
-	a[15] = ctr & 0xff;
-	AES_Encrypt(&ctx->aesctx, a, s);
-
-	/* decrypt frame body and compute MIC */
-	j = 0;
-	m = m0;
-	n = n0;
-	moff = hdrlen + IEEE80211_CCMP_HDRLEN;
-	noff = hdrlen;
-	left = mbuf_pkthdr_len(n0) - noff;
-	while (left > 0) {
-		if (moff == mbuf_len(m)) {
-			/* nothing left to copy from m */
-			m = mbuf_next(m);
-			moff = 0;
-		}
-		if (noff == mbuf_len(n)) {
-			/* n is full and there's more data to copy */
-            temp = NULL;
-            mbuf_get(MBUF_DONTWAIT, mbuf_type(n), &temp);
-			if (temp == NULL)
-				goto nospace;
-            mbuf_setnext(n, temp);
-			n = mbuf_next(n);
-            mbuf_setlen(n, mbuf_get_mlen());
-			if (left >= mbuf_get_minclsize()) {
-                mbuf_mclget(MBUF_DONTWAIT, mbuf_type(n), &n);
-				if (mbuf_flags(n) & MBUF_EXT)
-                    mbuf_setlen(n, MCLBYTES);
-			}
-			if (mbuf_len(n) > left)
-                mbuf_setlen(n, left);
-			noff = 0;
-		}
-		len = min(mbuf_len(m) - moff, mbuf_len(n) - noff);
-
-		src = mtod(m, u_int8_t *) + moff;
-		dst = mtod(n, u_int8_t *) + noff;
-		for (i = 0; i < len; i++) {
-			/* decrypt message */
-			dst[i] = src[i] ^ s[j];
-			/* update MIC with clear text */
-			b[j] ^= dst[i];
-			if (++j < 16)
-				continue;
-			/* we have a full block, encrypt MIC */
-			AES_Encrypt(&ctx->aesctx, b, b);
-			/* construct a new S_ctr block */
-			ctr++;
-			a[14] = ctr >> 8;
-			a[15] = ctr & 0xff;
-			AES_Encrypt(&ctx->aesctx, a, s);
-			j = 0;
-		}
-
-		moff += len;
-		noff += len;
-		left -= len;
-	}
-	if (j != 0)	/* partial block, encrypt MIC */
-		AES_Encrypt(&ctx->aesctx, b, b);
-
-	/* finalize MIC, U := T XOR first-M-bytes( S_0 ) */
-	for (i = 0; i < IEEE80211_CCMP_MICLEN; i++)
-		b[i] ^= s0[i];
-
-	/* check that it matches the MIC in received frame */
-	mbuf_copydata(m, moff, IEEE80211_CCMP_MICLEN, mic0);
-	if (timingsafe_bcmp(mic0, b, IEEE80211_CCMP_MICLEN) != 0) {
-		ic->ic_stats.is_ccmp_dec_errs++;
-		mbuf_freem(m0);
-		mbuf_freem(n0);
-		return NULL;
-	}
-
-	/* update last seen packet number (MIC is validated) */
-	*prsc = pn;
-
-	mbuf_freem(m0);
-	return n0;
- nospace:
-	ic->ic_stats.is_rx_nombuf++;
-	mbuf_freem(m0);
-	mbuf_freem(n0);
-	return NULL;
+mbuf_t
+ieee80211_ccmp_decrypt(struct ieee80211com *ic, mbuf_t m, struct ieee80211_key *k)
+{
+    return ieee80211_aes_packet(ic, m, k, true);
 }

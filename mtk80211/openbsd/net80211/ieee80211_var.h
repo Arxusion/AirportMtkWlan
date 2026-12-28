@@ -83,6 +83,11 @@
 #include <net80211/ieee80211_ioctl.h>		/* for ieee80211_stats */
 #include <net80211/ieee80211_node.h>
 #include <net80211/ieee80211_proto.h>
+#include <net80211/ieee80211_ft.h>
+#include <net80211/ieee80211_transition.h>
+#ifdef AIRPORT_WCL
+#include <WCL/WCLJoinCandidates.hpp>
+#endif
 
 #include <IOKit/IOLib.h>
 
@@ -451,7 +456,10 @@ struct ieee80211com {
 #ifdef AIRPORT_WCL
     bool ic_wcl_mac_reconfig;
     bool ic_wcl_enterprise;
+    bool ic_wcl_personal_transition;
     bool ic_wcl_join_requested;
+    bool ic_wcl_auth_completed;  /* observed AUTH -> ASSOC for this attempt */
+    AirportWCL::JoinCandidates ic_wcl_candidates;
     bool ic_wcl_scan_requested;
     bool ic_wcl_scan_active;
     bool ic_wcl_scan_cache_ok;
@@ -463,7 +471,6 @@ struct ieee80211com {
     uint8_t ic_wcl_scan_target_lengths[10];
     uint8_t ic_wcl_scan_targets[10][32];
     bool ic_wcl_scan_wildcard;
-    uint16_t ic_wcl_join_chan;
     uint8_t ic_wcl_apple_ie;
     uint8_t ic_wcl_hotspot_flag;
     uint32_t ic_wcl_scan_away_time_ms;
@@ -557,8 +564,12 @@ struct ieee80211com {
 	u_int8_t		ic_globalcnt[EAPOL_KEY_NONCE_LEN];
 	u_int8_t		ic_nonce[EAPOL_KEY_NONCE_LEN];
 	u_int8_t		ic_psk[IEEE80211_PMK_LEN];
+	struct ieee80211_ft	ic_ft;
+	struct ieee80211_transition_policy ic_transition;
 	char			ic_sae_password[64];
 	uint8_t			ic_sae_password_len;
+	uint8_t			ic_sae_identifier[254];
+	uint8_t			ic_sae_identifier_len;
 	CTimeout*		ic_rsn_timeout;
 	int			ic_tkip_micfail;
 	u_int64_t		ic_tkip_micfail_last_tsc;
@@ -641,6 +652,9 @@ struct ieee80211_ess {
 
 	/* wpakey */
 	u_int8_t		psk[IEEE80211_PMK_LEN];
+    /* Private to the auto-join profile. Never copied to an ioctl result. */
+    char            sae_password[64];
+    uint8_t         sae_password_len;
 	u_int			rsnprotos;
 	u_int			rsnakms;
 	u_int			rsnciphers;
@@ -725,6 +739,24 @@ struct ieee80211_ess {
 #define IEEE80211_EVT_DRIVER_RESET_BEGIN 8
 #define IEEE80211_EVT_SCAN_ABORTED 9
 #define IEEE80211_EVT_STATE_CHANGED 10
+#define IEEE80211_EVT_RSN_KEYS_READY 11
+// Snapshot the peer and phase before SCAN can retire the station. The
+// synchronous STA_ASSOC_DONE callback borrows this value only for the call.
+struct ieee80211_wcl_assoc_result {
+    enum class Auth : uint8_t { Unreported, Succeeded, Failed };
+    Auth auth;
+    uint16_t status;
+    uint8_t bssid[IEEE80211_ADDR_LEN];
+
+    ieee80211_wcl_assoc_result(const ieee80211com *ic, const ieee80211_node *ni, uint16_t code)
+        : auth(ic->ic_state == IEEE80211_S_AUTH && code ? Auth::Failed :
+               ic->ic_wcl_auth_completed ? Auth::Succeeded : Auth::Unreported),
+          status(code)
+    {
+        IEEE80211_ADDR_COPY(bssid, ni->ni_bssid);
+    }
+};
+
 struct ieee80211_beacon_event {
     const struct ieee80211_node *node;
     const uint8_t *ies;
@@ -765,6 +797,9 @@ enum ieee80211_phymode ieee80211_chan2mode(struct ieee80211com *,
 void	ieee80211_disable_wep(struct ieee80211com *); 
 void	ieee80211_disable_rsn(struct ieee80211com *); 
 int	ieee80211_add_ess(struct ieee80211com *, struct ieee80211_join *);
+int ieee80211_add_ess_with_sae(struct ieee80211com *, struct ieee80211_join *,
+    const char *, size_t);
+void ieee80211_clear_sae_credentials(struct ieee80211com *);
 void	ieee80211_del_ess(struct ieee80211com *, char *, int, int);
 void	ieee80211_set_ess(struct ieee80211com *, struct ieee80211_ess *,
 	    struct ieee80211_node *);

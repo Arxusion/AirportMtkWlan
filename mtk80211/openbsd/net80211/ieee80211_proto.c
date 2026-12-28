@@ -540,45 +540,57 @@ ieee80211_gtk_rekey_timeout(void *arg)
 	timeout_add_sec(&ic->ic_rsn_timeout, 3600);
 }
 
+#endif	/* IEEE80211_STA_ONLY */
+
+/* Default retry interval 201 TU. The final wait ends at 1000 TU. */
 void
 ieee80211_sa_query_timeout(void *arg)
 {
-	struct ieee80211_node *ni = (struct ieee80211_node *)arg;
-	struct ieee80211com *ic = ni->ni_ic;
-	int s;
-
-	s = splnet();
-	if (++ni->ni_sa_query_count >= 3) {
-		ni->ni_flags &= ~IEEE80211_NODE_SA_QUERY;
-		ni->ni_flags |= IEEE80211_NODE_SA_QUERY_FAILED;
-	} else	/* retry SA Query Request */
-		ieee80211_sa_query_request(ic, ni);
-	splx(s);
+    struct ieee80211_node *ni = (struct ieee80211_node *)arg;
+    struct ieee80211com *ic = ni->ni_ic;
+    int s = splnet();
+    if (!(ni->ni_flags & IEEE80211_NODE_SA_QUERY) ||
+        !(ni->ni_flags & IEEE80211_NODE_TXMGMTPROT) ||
+        (ic->ic_opmode == IEEE80211_M_STA &&
+         (ic->ic_bss != ni || ic->ic_state != IEEE80211_S_RUN))) {
+        ni->ni_flags &= ~IEEE80211_NODE_SA_QUERY;
+    } else if (ni->ni_sa_query_count >= IEEE80211_SA_QUERY_ATTEMPTS) {
+        ni->ni_flags &= ~IEEE80211_NODE_SA_QUERY;
+        ni->ni_flags |= IEEE80211_NODE_SA_QUERY_FAILED;
+        if (ic->ic_opmode == IEEE80211_M_STA)
+            ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+    } else
+        ieee80211_sa_query_request(ic, ni);
+    splx(s);
 }
 
-/*
- * Request that a SA Query Request frame be sent to a specified peer STA
- * to which the STA is associated.
- */
 void
 ieee80211_sa_query_request(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
-	/* MLME-SAQuery.request */
-
-	if (!(ni->ni_flags & IEEE80211_NODE_SA_QUERY)) {
-		ni->ni_flags |= IEEE80211_NODE_SA_QUERY;
-		ni->ni_flags &= ~IEEE80211_NODE_SA_QUERY_FAILED;
-		ni->ni_sa_query_count = 0;
-	}
-	/* generate new Transaction Identifier */
-	ni->ni_sa_query_trid++;
-
-	/* send SA Query Request */
-	IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_SA_QUERY,
-	    IEEE80211_ACTION_SA_QUERY_REQ, 0);
-	timeout_add_msec(&ni->ni_sa_query_to, 10);
+    if (!(ni->ni_flags & IEEE80211_NODE_TXMGMTPROT))
+        return;
+    if (!(ni->ni_flags & IEEE80211_NODE_SA_QUERY)) {
+        if (!ni->ni_sa_query_to)
+            timeout_set(&ni->ni_sa_query_to, ieee80211_sa_query_timeout, ni);
+        if (!ni->ni_sa_query_to)
+            return;
+        ni->ni_flags |= IEEE80211_NODE_SA_QUERY;
+        ni->ni_flags &= ~IEEE80211_NODE_SA_QUERY_FAILED;
+        ni->ni_sa_query_count = 0;
+    }
+    if (ni->ni_sa_query_count >= IEEE80211_SA_QUERY_ATTEMPTS)
+        return;
+    uint16_t trid;
+    arc4random_buf(&trid, sizeof(trid));
+    ni->ni_sa_query_trid[ni->ni_sa_query_count++] = trid;
+    const int delay = ni->ni_sa_query_count == IEEE80211_SA_QUERY_ATTEMPTS ? 200 : 206;
+    if (!timeout_add_msec(&ni->ni_sa_query_to, delay)) {
+        ni->ni_flags &= ~IEEE80211_NODE_SA_QUERY;
+        return;
+    }
+    IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_SA_QUERY,
+        IEEE80211_ACTION_SA_QUERY_REQ, trid);
 }
-#endif	/* IEEE80211_STA_ONLY */
 
 void
 ieee80211_ht_negotiate_chw(struct ieee80211com *ic, struct ieee80211_node *ni)
@@ -1200,6 +1212,37 @@ ieee80211_auth_open_confirm(struct ieee80211com *ic,
 }
 #endif
 
+#ifdef AIRPORT_WCL
+// Only an unfinished association owns a candidate list. FT can still fail
+// while entering RUN, before AssocComplete releases the list. Re-enter SCAN
+// to retire the firmware station and per-peer state while keeping the same
+// join deadline and security profile.
+bool
+ieee80211_wcl_candidate_failed(struct ieee80211com *ic, uint16_t status)
+{
+    auto &list = ic->ic_wcl_candidates;
+    auto *ni = ic->ic_bss;
+    if (!ic->ic_wcl_join_requested || list.count < 2 || !ni ||
+        (ic->ic_state != IEEE80211_S_AUTH && ic->ic_state != IEEE80211_S_ASSOC &&
+         ic->ic_state != IEEE80211_S_RUN))
+        return false;
+    if (!IEEE80211_ADDR_EQ(ni->ni_bssid, ic->ic_des_bssid) || !list.current(ni->ni_bssid))
+        return true; // Already retired, waiting for the asynchronous scan.
+
+    ieee80211_wcl_assoc_result result(ic, ni, status ? status : IEEE80211_STATUS_UNSPECIFIED);
+    const bool more = list.rejectCurrent();
+    ic->ic_mgt_timer = 0;
+    XYLog("WCL join candidate failed status=%u retry=%d\n", unsigned(status), int(more));
+    const int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);
+    if (!more || error) {
+        ic->ic_assoc_status = result.status;
+        if (ic->ic_event_handler)
+            ic->ic_event_handler(ic, IEEE80211_EVT_STA_ASSOC_DONE, &result);
+    }
+    return true;
+}
+#endif
+
 void
 ieee80211_try_another_bss(struct ieee80211com *ic)
 {
@@ -1229,8 +1272,7 @@ ieee80211_try_another_bss(struct ieee80211com *ic)
 		return;
 
 	/* Should not happen but seriously, don't try the same AP again. */
-	if (memcmp(selbs->ni_macaddr, ic->ic_bss->ni_macaddr,
-	    IEEE80211_NWID_LEN) == 0)
+	if (IEEE80211_ADDR_EQ(selbs->ni_macaddr, ic->ic_bss->ni_macaddr))
 		return;
 
 	if (ifp->if_flags & IFF_DEBUG)
@@ -1337,6 +1379,12 @@ ieee80211_auth_open(struct ieee80211com *ic, const struct ieee80211_frame *wh,
 			    &ic->ic_bss->ni_pairwise_key);
 		}
 		if (status != 0) {
+#ifdef AIRPORT_WCL
+            if (ni == ic->ic_bss && ieee80211_wcl_candidate_failed(ic, status)) {
+                ic->ic_stats.is_rx_auth_fail++;
+                return;
+            }
+#endif
 			if (ifp->if_flags & IFF_DEBUG)
 				XYLog("%s: open authentication failed "
 				    "(status %d) for %s\n", ifp->if_xname,
@@ -1430,15 +1478,30 @@ ieee80211_newstate(struct ieee80211com *ic, enum ieee80211_state nstate,
 	struct ieee80211_node *ni;
 	enum ieee80211_state ostate;
 	u_int rate;
+	int join_send_error = 0;
 #ifndef IEEE80211_STA_ONLY
 	int s;
 #endif
 
 	ostate = ic->ic_state;
+	if (ostate == IEEE80211_S_RUN && nstate != ostate && ic->ic_bss &&
+	    (ic->ic_bss->ni_flags & IEEE80211_NODE_SA_QUERY)) {
+		timeout_del(&ic->ic_bss->ni_sa_query_to);
+		ic->ic_bss->ni_flags &= ~IEEE80211_NODE_SA_QUERY;
+	}
 	if (ifp->if_flags & IFF_DEBUG)
 		XYLog("%s: %s -> %s\n", ifp->if_xname,
 		    ieee80211_state_name[ostate], ieee80211_state_name[nstate]);
 	ic->ic_state = nstate;			/* state transition */
+#ifdef AIRPORT_WCL
+    // Reassociation from RUN need not have an authentication result.
+    // Carry a completed authentication through the transition into RUN.
+    if (nstate != IEEE80211_S_RUN)
+        ic->ic_wcl_auth_completed = nstate == IEEE80211_S_ASSOC && ostate == IEEE80211_S_AUTH;
+#endif
+    if (nstate == IEEE80211_S_INIT ||
+        (nstate == IEEE80211_S_SCAN && ic->ic_ft.phase != FT_ROAM_PENDING))
+        ieee80211_ft_clear(ic);
 	if (ic->ic_auth_comeback_pending)
 		ic->ic_mgt_timer = 0;
 	ic->ic_auth_comeback_pending = false;
@@ -1591,6 +1654,21 @@ justcleanup:
 		ni->ni_rsn_supp_state = RSNA_SUPP_INITIALIZE;
 		if (ic->ic_flags & IEEE80211_F_RSNON)
 			ieee80211_crypto_clear_groupkeys(ic);
+        if (ic->ic_opmode == IEEE80211_M_STA &&
+            ieee80211_is_sae_akm((enum ieee80211_akm)ni->ni_rsnakms) &&
+            (ostate == IEEE80211_S_SCAN ||
+             (ostate == IEEE80211_S_RUN && mgt == IEEE80211_FC0_SUBTYPE_DEAUTH) ||
+             ((ostate == IEEE80211_S_AUTH || ostate == IEEE80211_S_ASSOC) &&
+              mgt == IEEE80211_FC0_SUBTYPE_AUTH)) &&
+            ieee80211_sae_auth_start(ic, ni)) {
+            ic->ic_assoc_status = IEEE80211_STATUS_UNSPECIFIED;
+#ifdef AIRPORT_WCL
+            if (ieee80211_wcl_candidate_failed(ic, ic->ic_assoc_status))
+                break;
+#endif
+            ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+            break;
+        }
 		switch (ostate) {
 		case IEEE80211_S_INIT:
 			if (ifp->if_flags & IFF_DEBUG)
@@ -1599,13 +1677,7 @@ justcleanup:
 				    ieee80211_state_name[nstate]);
 			break;
 		case IEEE80211_S_SCAN:
-			if (ni->ni_rsnakms & IEEE80211_AKM_SAE) {
-				if (ieee80211_sae_start(ic, ni) != 0) {
-					XYLog("%s: failed to start SAE, aborting auth\n", ifp->if_xname);
-					break;
-				}
-			}
-			IEEE80211_SEND_MGMT(ic, ni,
+			join_send_error = IEEE80211_SEND_MGMT(ic, ni,
 			    IEEE80211_FC0_SUBTYPE_AUTH, 1);
 			break;
 		case IEEE80211_S_AUTH:
@@ -1613,7 +1685,7 @@ justcleanup:
 			switch (mgt) {
 			case IEEE80211_FC0_SUBTYPE_AUTH:
 				if (ic->ic_opmode == IEEE80211_M_STA) {
-					IEEE80211_SEND_MGMT(ic, ni,
+					join_send_error = IEEE80211_SEND_MGMT(ic, ni,
 					    IEEE80211_FC0_SUBTYPE_AUTH,
 					    IEEE80211_AUTH_OPEN_REQUEST);
 				}
@@ -1654,8 +1726,9 @@ justcleanup:
 				    ieee80211_state_name[nstate]);
 			break;
 		case IEEE80211_S_AUTH:
-			IEEE80211_SEND_MGMT(ic, ni,
-			    IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
+            join_send_error = IEEE80211_SEND_MGMT(ic, ni,
+                ic->ic_ft.phase == FT_REASSOCIATING ?
+                IEEE80211_FC0_SUBTYPE_REASSOC_REQ : IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
 			break;
 		case IEEE80211_S_RUN:
 			ieee80211_stop_ampdu_tx(ic, ni, mgt);
@@ -1713,9 +1786,22 @@ justcleanup:
                     (ni->ni_flags & IEEE80211_NODE_HE) ?
                     " HE enabled" : "");
 			}
+            /* The HAL has now created the target AP's firmware peer. */
+            if (ic->ic_ft.phase == FT_INSTALLING && ieee80211_ft_install_keys(ic, ni)) {
+                ic->ic_assoc_status = IEEE80211_STATUS_UNSPECIFIED;
+                ieee80211_ft_clear(ic);
+#ifdef AIRPORT_WCL
+                if (ieee80211_wcl_candidate_failed(ic, ic->ic_assoc_status))
+                    break;
+#endif
+                ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+                break;
+            }
 #if defined(AIRPORT_WCL)
-            if (ic->ic_event_handler)
-                (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_ASSOC_DONE, NULL);
+            if (ic->ic_event_handler && ostate == IEEE80211_S_ASSOC) {
+                ieee80211_wcl_assoc_result result(ic, ni, IEEE80211_STATUS_SUCCESS);
+                (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_ASSOC_DONE, &result);
+            }
             if (!(ic->ic_flags & IEEE80211_F_RSNON)) {
 #elif defined(USE_APPLE_SUPPLICANT)
             {
@@ -1743,6 +1829,13 @@ justcleanup:
 		}
 		break;
 	}
+#ifdef AIRPORT_WCL
+    // A management request that failed to enqueue has no watchdog deadline.
+    if (join_send_error)
+        ieee80211_wcl_candidate_failed(ic, IEEE80211_STATUS_UNSPECIFIED);
+#else
+    (void)join_send_error;
+#endif
 	return 0;
 }
 
@@ -1766,6 +1859,11 @@ ieee80211_set_link_state(struct ieee80211com *ic, int nstate)
 		break;
 	}
     link_state = nstate;
+    if (nstate == LINK_STATE_UP && ic->ic_bss && ic->ic_bss->ni_port_valid &&
+        ic->ic_bss->ni_rsnakms == IEEE80211_AKM_FT_SAE && ic->ic_ft.phase == FT_FOUR_WAY) {
+        memcpy(ic->ic_ft.previous, ic->ic_bss->ni_bssid, IEEE80211_ADDR_LEN);
+        ic->ic_ft.phase = FT_CONNECTED;
+    }
     if (link_state != ifp->if_link_state) {
         ifp->if_link_state = link_state;
         if (link_state == LINK_STATE_UP) {
@@ -1776,6 +1874,13 @@ ieee80211_set_link_state(struct ieee80211com *ic, int nstate)
             ifp->controller->setLinkStatus(kIONetworkLinkValid);
         }
     }
+#if defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+    /* WCL may have raised the link at FirstBeacon, before the controlled
+     * port opened. A duplicate link status will not reach handleWCLLink. */
+    if (link_state == LINK_STATE_UP && (ic->ic_flags & IEEE80211_F_RSNON) &&
+        ic->ic_bss && ic->ic_bss->ni_port_valid && ic->ic_event_handler)
+        ic->ic_event_handler(ic, IEEE80211_EVT_RSN_KEYS_READY, NULL);
+#endif
 //	if (nstate != ifp->if_link_state) {
 //		ifp->if_link_state = nstate;
 //		if (LINK_STATE_IS_UP(nstate)) {

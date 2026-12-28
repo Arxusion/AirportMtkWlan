@@ -11,6 +11,7 @@ src = r'''
 #include <cstring>
 
 #include "AirportMtkWlan/CountryLocale.hpp"
+#include "AirportMtkWlan/WCL/WCLJoinCandidates.hpp"
 #include "mtk80211/openbsd/net80211/ieee80211_11d.h"
 
 namespace AirportWCL {

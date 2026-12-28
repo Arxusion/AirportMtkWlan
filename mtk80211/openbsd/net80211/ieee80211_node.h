@@ -252,11 +252,15 @@ struct ieee80211_rxinfo {
 	u_int32_t		rxi_tstamp;
 	int             rxi_rssi;
     uint8_t         rxi_chan;
+    uint8_t         rxi_keyid;
+    uint16_t        rxi_cipher;
+    uint64_t        rxi_pn;
 };
 #define IEEE80211_RXI_HWDEC		0x00000001
 #define IEEE80211_RXI_AMPDU_DONE	0x00000002
 #define IEEE80211_RXI_HWDEC_SAME_PN    0x00000004
 #define IEEE80211_RXI_SAME_SEQ         0x00000008
+#define IEEE80211_RXI_PN_VALID         0x00000010
 
 /* Block Acknowledgement Record */
 struct ieee80211_tx_ba {
@@ -415,9 +419,15 @@ struct ieee80211_node {
 
 	/* WPA3 SAE */
 	struct ieee80211_sae	*ni_sae;
+	uint8_t			ni_rsnxe[18]; /* complete AP RSNXE, including EID */
+	bool			ni_sae_h2e_only;
+	bool			ni_sae_pk; /* authenticated SAE-PK exchange */
+	bool			ni_sae_pk_required; /* profile prohibits ordinary SAE */
+	bool			ni_personal_transition; /* profile at (re)association */
 
 	/* SA Query */
-	u_int16_t		ni_sa_query_trid;
+#define IEEE80211_SA_QUERY_ATTEMPTS 5
+	u_int16_t		ni_sa_query_trid[IEEE80211_SA_QUERY_ATTEMPTS];
 	CTimeout*		ni_sa_query_to;
 	int			ni_sa_query_count;
 

@@ -90,8 +90,8 @@ public:
     virtual IOReturn setWakeOnMagicPacket( bool active ) override;
     
     void releaseAll();
-    void joinSSID(const char *ssid, const char *pwd);
-    void associateSSID(const char *ssid, const char *pwd);
+    bool joinSSID(const char *ssid, size_t ssidLen, const char *pwd, size_t passwordLen);
+    bool associateSSID(const char *ssid, size_t ssidLen, const char *pwd, size_t passwordLen);
     void watchdogAction(IOTimerEventSource *timer);
     
     bool initPCIPowerManagment(IOPCIDevice *provider);
@@ -124,10 +124,4 @@ public:
     bool magicPacketEnabled;
     bool magicPacketSupported;
     
-    //connect params
-    struct ieee80211_wpaparams wpa;
-    struct ieee80211_wpapsk psk;
-    struct ieee80211_nwkey nwkey;
-    struct ieee80211_join join;
-    struct ieee80211_nwid nwid;
 };

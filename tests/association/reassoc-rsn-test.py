@@ -37,6 +37,8 @@ code = f"""
 #define IEEE80211_F_WEPON 0x02
 #define IEEE80211_NODE_TXRXPROT 0x04
 #define IEEE80211_NODE_TXMGMTPROT 0x08
+#define IEEE80211_NODE_RXMGMTPROT 0x10
+#define IEEE80211_NODE_SA_QUERY 0x20
 #define RSNA_SUPP_PTKSTART 1
 
 struct ieee80211_key {{ int cipher; }};
@@ -65,7 +67,7 @@ static void apply_assoc_resp_security(ieee80211com *ic, ieee80211_node *ni, int 
 int main() {{
     ieee80211com ic{{IEEE80211_F_RSNON, test_delete_key}};
     ieee80211_node ni{{
-        IEEE80211_NODE_TXRXPROT | IEEE80211_NODE_TXMGMTPROT | 0x100,
+        IEEE80211_NODE_TXRXPROT | IEEE80211_NODE_TXMGMTPROT | IEEE80211_NODE_RXMGMTPROT | IEEE80211_NODE_SA_QUERY | 0x100,
         1, 1, 99, {{1}}
     }};
 
@@ -78,7 +80,7 @@ int main() {{
     // Reassoc clears pairwise RX/TX protection & replay state so EAPOL 1/4 isn't dropped.
     apply_assoc_resp_security(&ic, &ni, 1);
     assert(ni.ni_rsn_supp_state == RSNA_SUPP_PTKSTART);
-    assert((ni.ni_flags & (IEEE80211_NODE_TXRXPROT | IEEE80211_NODE_TXMGMTPROT)) == 0);
+    assert((ni.ni_flags & (IEEE80211_NODE_TXRXPROT | IEEE80211_NODE_TXMGMTPROT | IEEE80211_NODE_RXMGMTPROT | IEEE80211_NODE_SA_QUERY)) == 0);
     assert((ni.ni_flags & 0x100) == 0x100);
     assert(ni.ni_port_valid == 0);
     assert(ni.ni_replaycnt_ok == 0);

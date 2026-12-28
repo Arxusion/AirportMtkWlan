@@ -106,14 +106,13 @@ void AirportItlwmSkywalkInterface::stopWCL()
     if (!wasStopping && fHalService) {
         ieee80211com *ic = fHalService->get80211Controller();
         ic->ic_wcl_join_requested = false;
-        ic->ic_wcl_join_chan = 0;
+        ic->ic_wcl_candidates = {};
         ic->ic_wcl_apple_ie = 0;
         ic->ic_wcl_hotspot_flag = 0;
         ic->ic_wcl_scan_requested = false;
         ic->ic_wcl_scan_target_count = 0;
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
-        explicit_bzero(ic->ic_sae_password, sizeof(ic->ic_sae_password));
-        ic->ic_sae_password_len = 0;
+        ieee80211_clear_sae_credentials(ic);
         if (ic->ic_bss)
             ieee80211_sae_free(ic->ic_bss);
     }
@@ -125,7 +124,7 @@ IOReturn AirportItlwmSkywalkInterface::stopWCLGated(
     auto self = static_cast<AirportItlwmSkywalkInterface *>(arg);
     if (self->instance)
         self->instance->setEAPOLTransport(false);
-    self->portAuthorized = false;
+    self->wclRsnPending = self->portAuthorized = false;
     self->updateWCLLinkQuality(true);
     self->wclStopping = true;
     return kIOReturnSuccess;
@@ -225,6 +224,13 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandImpl(OSObject *, void *a0, void
               (unsigned)self->wclAssociatedBeacons);
     }
     switch (uintptr_t(a1)) {
+        case 16: {
+            auto *legacy = static_cast<apple80211_assoc_data *>(a2);
+            AirportWCL::JoinRequest join = {};
+            if (!legacy || !AirportWCL::decodeLegacyJoin(*legacy, join))
+                return kIOReturnBadArgument;
+            return self->startWCLJoin(join);
+        }
         case 13: return self->copyWCLChannels(a2);
         case 14: return self->copyWCLTrafficCounters(a2);
         case 15:
@@ -490,8 +496,7 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
     metadata->capability = node->ni_capinfo;
     metadata->flags = AirportWCL::SSIDPresent | AirportWCL::RSSIValid;
     memcpy(metadata + 1, ies, length);
-    metadata->ieLength = uint32_t(AirportWCL::selectWPA2TransitionMode(
-        reinterpret_cast<uint8_t *>(metadata + 1), length));
+    metadata->ieLength = uint32_t(length);
     size_t messageSize = sizeof(*metadata) + metadata->ieLength;
     if (assocNotified && IEEE80211_ADDR_EQ(node->ni_bssid, joinBSSID)) {
         wclBssValid = messageSize <= sizeof(wclBssInfo);
@@ -630,41 +635,90 @@ IOReturn AirportItlwmSkywalkInterface::accessWCLRSN(apple80211_rsn_ie_data *data
 IOReturn AirportItlwmSkywalkInterface::beginWCLJoin(apple80211AssocCandidates *request)
 {
     AirportWCL::JoinRequest join;
-    if (!AirportWCL::decodeJoin(request, 0x2cc, join)) {
+    if (!AirportWCL::decodeJoin(request, AirportWCL::joinPrefixSize, join)) {
         return kIOReturnBadArgument;
     }
     return startWCLJoin(join);
 }
 
+/* These optional controller properties are indexed by the exact SSID bytes.
+ * Neither dictionary contains passphrases or derived keys. */
+static OSObject *personalSSIDOption(IOService *controller, const AirportWCL::JoinRequest &join,
+                                    const char *name)
+{
+    auto *ids = OSDynamicCast(OSDictionary, controller->getProperty(name));
+    if (!ids || join.ssidLength > sizeof(join.ssid)) return nullptr;
+    static const char digits[] = "0123456789abcdef";
+    char ssid[65] = {};
+    for (unsigned i = 0; i < join.ssidLength; ++i) {
+        ssid[2 * i] = digits[join.ssid[i] >> 4];
+        ssid[2 * i + 1] = digits[join.ssid[i] & 15];
+    }
+    return ids->getObject(ssid);
+}
+
+/* WCL has no independent password-identifier field. Never infer one from
+ * the password or send it to other networks. */
+static bool loadSAEIdentifier(IOService *controller, const AirportWCL::JoinRequest &join,
+                              uint8_t *value, size_t capacity, size_t &length)
+{
+    auto *entry = personalSSIDOption(controller, join, "SAEPasswordIdentifiers");
+    if (!entry) return true;
+    auto *identifier = OSDynamicCast(OSString, entry);
+    if (!identifier || !identifier->getLength() ||
+        identifier->getLength() > capacity)
+        return false;
+    length = identifier->getLength();
+    memcpy(value, identifier->getCStringNoCopy(), length);
+    return true;
+}
+
 IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &join)
 {
-    bool was_sae = (join.upperAuth & (APPLE80211_AUTHTYPE_WPA3_SAE | APPLE80211_AUTHTYPE_WPA3_FT_SAE)) != 0;
-    if (join.rsnLength) {
-        join.rsnLength = AirportWCL::selectWPA2TransitionMode(join.rsn, join.rsnLength);
+    ieee80211com *ic = fHalService->get80211Controller();
+    ieee80211_rsnparams rsn = {};
+    if (auto *option = personalSSIDOption(instance, join, "SAETransitionDisable")) {
+        auto *mask = OSDynamicCast(OSNumber, option);
+        if (!mask || !mask->unsigned64BitValue() || mask->unsigned64BitValue() > 3 ||
+            !ic->ic_transition.remember(join.ssid, join.ssidLength, mask->unsigned8BitValue())) {
+            explicit_bzero(&join, sizeof(join));
+            return kIOReturnBadArgument;
+        }
     }
-    if (was_sae) {
-        // If selectWPA2TransitionMode downgraded transition network to WPA2-PSK, map to PSK
-        bool still_sae = false;
-        for (size_t i = 0; i + 4 <= join.rsnLength; i++) {
-            if (join.rsn[i] == 0 && join.rsn[i+1] == 0x0f && join.rsn[i+2] == 0xac && join.rsn[i+3] == 8) {
-                still_sae = true;
-                break;
-            }
-        }
-        if (!still_sae) {
-            join.upperAuth &= ~(APPLE80211_AUTHTYPE_WPA3_SAE | APPLE80211_AUTHTYPE_WPA3_FT_SAE);
-            join.upperAuth |= APPLE80211_AUTHTYPE_WPA2_PSK;
-        }
+    const bool hasRSN = join.rsnLength && join.rsn[0] == IEEE80211_ELEMID_RSN;
+    const bool mfp = (ic->ic_caps & IEEE80211_C_MFP) != 0;
+    if (!AirportWCL::validRSNOverride(join.rsn, join.rsnLength) ||
+        (hasRSN && (ieee80211_parse_rsn(ic, join.rsn, &rsn) || !rsn.rsn_akms)) ||
+        !AirportWCL::preparePersonalJoin(join, hasRSN,
+            rsn.rsn_akms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE),
+            rsn.rsn_akms & (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK | IEEE80211_AKM_FT_PSK),
+            mfp && (rsn.rsn_caps & IEEE80211_RSNCAP_MFPC))) {
+        explicit_bzero(&join, sizeof(join));
+        return kIOReturnBadArgument;
+    }
+    const bool sae = join.upperAuth & (APPLE80211_AUTHTYPE_WPA3_SAE | APPLE80211_AUTHTYPE_WPA3_FT_SAE);
+    if (!sae && ic->ic_transition.get(join.ssid, join.ssidLength)) {
+        explicit_bzero(&join, sizeof(join));
+        return kIOReturnUnsupported;
+    }
+    if (sae && (!mfp || (join.rsnLength && (!hasRSN ||
+        !(rsn.rsn_ciphers & IEEE80211_AES_CIPHERS) ||
+        !ieee80211_is_aes_cipher(rsn.rsn_groupcipher))))) {
+        explicit_bzero(&join, sizeof(join));
+        return kIOReturnUnsupported;
     }
     auto auth = AirportWCL::classifyLegacyAuth(join);
-    XYLog("WCL join ssid_len=%u bssid=%s chanspec=0x%x auth lower=%u upper=0x%x -> %s, key len=%u type=%u%s, rsn_ie len=%u\n",
-          join.ssidLength, ether_sprintf(join.bssid), join.channelSpec, join.lowerAuth, join.upperAuth,
+    XYLog("WCL join ssid_len=%u bssid=%s chanspec=0x%x candidates=%u auth lower=%u upper=0x%x -> %s, key len=%u type=%u%s, rsn_ie len=%u\n",
+          join.ssidLength, ether_sprintf(join.bssid), join.channelSpec, unsigned(join.candidates.count),
+          join.lowerAuth, join.upperAuth,
           AirportWCL::legacyAuthName(auth), join.keyLength, join.keyCipher,
           AirportWCL::isPassphrase(join) ? " (passphrase)" : "", join.rsnLength);
     bool personal = auth == AirportWCL::LegacyAuth::Personal;
     bool enterprise = auth == AirportWCL::LegacyAuth::Enterprise;
     bool supported = auth != AirportWCL::LegacyAuth::Invalid;
-    ieee80211com *ic = fHalService->get80211Controller();
+    if (enterprise && hasRSN &&
+        !(rsn.rsn_akms & (IEEE80211_AKM_8021X | IEEE80211_AKM_SHA256_8021X)))
+        supported = false;
     // Applying a private MAC restarts firmware asynchronously. WCL can issue
     // the association before that restart has completed; keep one request
     // until the HAL reports READY rather than making the user retry it.
@@ -681,14 +735,31 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         explicit_bzero(&join, sizeof(join));
         return !supported ? kIOReturnUnsupported : kIOReturnBusy;
     }
-    if (ic->ic_state == IEEE80211_S_RUN || ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
-        leaveWCLNetwork("rejoin-preempt");
-    ieee80211_disable_rsn(ic);
-    ieee80211_disable_wep(ic);
-    explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+    uint8_t identifier[sizeof(ic->ic_sae_identifier)] = {};
+    size_t identifierLen = 0;
+    if (sae && !loadSAEIdentifier(instance, join, identifier, sizeof(identifier), identifierLen)) {
+        explicit_bzero(&join, sizeof(join));
+        return kIOReturnBadArgument;
+    }
+    const bool roam = sae && portAuthorized && (!hasRSN || (rsn.rsn_akms & IEEE80211_AKM_FT_SAE)) &&
+        ieee80211_ft_prepare_rejoin(ic, join.ssid, join.ssidLength, join.bssid,
+            join.key, join.keyLength, identifier, identifierLen);
+    if (!roam) {
+        if (ic->ic_state == IEEE80211_S_RUN || ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
+            leaveWCLNetwork("rejoin-preempt");
+        ieee80211_disable_rsn(ic);
+        ieee80211_disable_wep(ic);
+    } else {
+        /* No deauthentication of the current AP before FT. The normal scan
+         * transition retires its PTK and group keys before the next peer. */
+        XYLog("WCL join: FT-SAE candidate, checking mobility domain during scan\n");
+        instance->setEAPOLTransport(false);
+        handleWCLLink(false);
+    }
     clearWCLPMKSA();
     ic->ic_flags &= ~(IEEE80211_F_AUTO_JOIN | IEEE80211_F_PSK);
     ic->ic_wcl_enterprise = enterprise;
+    ic->ic_wcl_personal_transition = personal && join.personalTransition;
 
     if (personal || enterprise) {
         ieee80211_wpaparams wpa = {};
@@ -716,13 +787,23 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
                               APPLE80211_AUTHTYPE_WPA3_ENTERPRISE |
                               APPLE80211_AUTHTYPE_WPA3_FT_ENTERPRISE))
             wpa.i_akms |= IEEE80211_WPA_AKM_SHA256_8021X;
-        if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA3_SAE | APPLE80211_AUTHTYPE_WPA3_FT_SAE))
-            wpa.i_akms |= IEEE80211_WPA_AKM_SAE;
-        wpa.i_ciphers = IEEE80211_WPA_CIPHER_CCMP | IEEE80211_WPA_CIPHER_TKIP;
-        if (join.rsnLength >= 8 && join.rsn[0] == IEEE80211_ELEMID_RSN &&
-            join.rsn[4] == 0 && join.rsn[5] == 0x0f && join.rsn[6] == 0xac) {
-            if (join.rsn[7] == 2) wpa.i_groupcipher = IEEE80211_WPA_CIPHER_TKIP;
-            if (join.rsn[7] == 4) wpa.i_groupcipher = IEEE80211_WPA_CIPHER_CCMP;
+        if (sae) {
+            wpa.i_akms = IEEE80211_WPA_AKM_SAE | IEEE80211_WPA_AKM_FT_SAE;
+            if (hasRSN && !(rsn.rsn_akms & IEEE80211_AKM_SAE))
+                wpa.i_akms = IEEE80211_WPA_AKM_FT_SAE;
+            else if (hasRSN && !(rsn.rsn_akms & IEEE80211_AKM_FT_SAE))
+                wpa.i_akms = IEEE80211_WPA_AKM_SAE;
+        }
+        wpa.i_ciphers = IEEE80211_AES_CIPHERS;
+        if (!sae)
+            wpa.i_ciphers |= IEEE80211_WPA_CIPHER_TKIP;
+        if (hasRSN) {
+            wpa.i_ciphers &= rsn.rsn_ciphers;
+            wpa.i_groupcipher = rsn.rsn_groupcipher;
+            if (!wpa.i_ciphers) {
+                explicit_bzero(&join, sizeof(join));
+                return kIOReturnUnsupported;
+            }
         }
         int error = ieee80211_ioctl_setwpaparms(ic, &wpa);
         if (error && error != ENETRESET) {
@@ -730,27 +811,25 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
             return kIOReturnBadArgument;
         }
         if (personal) {
-            if (AirportWCL::isPassphrase(join)) {
+            if (sae) {
+                ic->ic_sae_identifier_len = identifierLen;
+                memcpy(ic->ic_sae_identifier, identifier, identifierLen);
+                memcpy(ic->ic_sae_password, join.key, join.keyLength);
+                ic->ic_sae_password_len = (uint8_t)join.keyLength;
+            } else if (AirportWCL::isPassphrase(join)) {
                 char passphrase[64] = {};
                 size_t passlen = join.keyLength < sizeof(passphrase) ? join.keyLength : sizeof(passphrase) - 1;
                 memcpy(passphrase, join.key, passlen);
                 passphrase[passlen] = '\0';
 
-                // Save passphrase for SAE Dragonfly Hunting-and-Pecking
-                memcpy(ic->ic_sae_password, passphrase, passlen + 1);
-                ic->ic_sae_password_len = (uint8_t)passlen;
-
-                // Also derive PSK for WPA2-PSK fallback
                 pbkdf2_sha1(passphrase, join.ssid, join.ssidLength, 4096,
                             ic->ic_psk, sizeof(ic->ic_psk));
                 explicit_bzero(passphrase, sizeof(passphrase));
             } else {
                 memcpy(ic->ic_psk, join.key, sizeof(ic->ic_psk));
             }
-            ic->ic_flags |= IEEE80211_F_PSK;
-            XYLog("WCL join PSK key check %02x (SAE=%d)\n",
-                  ieee80211_key_check(ic->ic_psk, sizeof(ic->ic_psk)),
-                  (join.upperAuth & (APPLE80211_AUTHTYPE_WPA3_SAE | APPLE80211_AUTHTYPE_WPA3_FT_SAE)) != 0);
+            if (!sae)
+                ic->ic_flags |= IEEE80211_F_PSK;
         } else if (join.keyLength >= IEEE80211_PMK_LEN) {
             bool cached = true;
             if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA2 |
@@ -784,14 +863,14 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     memcpy(ic->ic_des_essid, join.ssid, sizeof(ic->ic_des_essid));
     memcpy(ic->ic_des_bssid, join.bssid, 6);
     memcpy(joinBSSID, join.bssid, 6);
-    ic->ic_flags |= IEEE80211_F_DESBSSID;
+    static const uint8_t anyBSSID[6] = {};
+    if (IEEE80211_ADDR_EQ(join.bssid, anyBSSID))
+        ic->ic_flags &= ~IEEE80211_F_DESBSSID;
+    else
+        ic->ic_flags |= IEEE80211_F_DESBSSID;
+    ic->ic_wcl_candidates = join.candidates;
     ic->ic_wcl_join_requested = true;
     ic->ic_wcl_scan_requested = false;
-    {
-        unsigned joinCh = AirportWCL::chanspecIndex(join.channelSpec);
-        ic->ic_wcl_join_chan = (joinCh > 0 && joinCh <= IEEE80211_CHAN_MAX &&
-            ic->ic_channels[joinCh].ic_flags) ? uint16_t(joinCh) : 0;
-    }
     {
         uint8_t hsFlag = AirportWCL::instantHotspotFlag(join.assocFlags);
         ic->ic_wcl_hotspot_flag = hsFlag;
@@ -802,6 +881,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     explicit_bzero(&join, sizeof(join));
     wclBssValid = false;
     joinPending = true;
+    wclRsnPending = false;
     assocNotified = firstBeaconNotified = portAuthorized = false;
     wclFirstBeaconPending = false;
     wclAssociatedBeacons = 0;
@@ -819,14 +899,13 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         joinPending = false;
         joinTimer->cancelTimeout();
         ic->ic_wcl_join_requested = false;
-        ic->ic_wcl_join_chan = 0;
+        ic->ic_wcl_candidates = {};
         ic->ic_wcl_apple_ie = 0;
         ic->ic_wcl_hotspot_flag = 0;
         clearWCLPMKSA();
         ic->ic_wcl_enterprise = false;
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
-        explicit_bzero(ic->ic_sae_password, sizeof(ic->ic_sae_password));
-        ic->ic_sae_password_len = 0;
+        ieee80211_clear_sae_credentials(ic);
         if (ic->ic_bss)
             ieee80211_sae_free(ic->ic_bss);
         return kIOReturnError;
@@ -869,27 +948,68 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
           event.peers[0].bssid[3], event.peers[0].bssid[4], event.peers[0].bssid[5],
           sizeof(event), firstBeaconNotified ? 1 : 0, portAuthorized ? 1 : 0,
           wclBssValid ? 1 : 0);
+    // ConnectComplete may synchronously start another WCL request. Retire
+    // this attempt before notifying WCL so we cannot erase its replacement.
+    if (status) {
+        wclRsnPending = portAuthorized = false;
+        updateWCLLinkQuality(true);
+        ieee80211com *ic = fHalService->get80211Controller();
+        ic->ic_wcl_join_requested = false;
+        ic->ic_wcl_candidates = {};
+        clearWCLPMKSA();
+        ic->ic_wcl_enterprise = false;
+        explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+        ieee80211_clear_sae_credentials(ic);
+        if (ic->ic_bss) ieee80211_sae_free(ic->ic_bss);
+    }
     if (instance && instance->getAwdlInterface()) {
         instance->enableVirtualInterface(instance->getAwdlInterface());
     }
     postMessage(AirportWCL::ConnectComplete, &event, sizeof(event), true);
-    if (status) {
-        portAuthorized = false;
-        updateWCLLinkQuality(true);
-        ieee80211com *ic = fHalService->get80211Controller();
-        ic->ic_wcl_join_requested = false;
-        clearWCLPMKSA();
-        ic->ic_wcl_enterprise = false;
-        explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+#if __IO80211_TARGET == __MAC_26_0
+    // FT or a fast four-way exchange can open the port before FirstBeacon.
+    // Arm only after ConnectComplete, then check both possible event orders.
+    if (!status && driverStatus == kIOReturnSuccess && !wclStopping && !joinPending) {
+        auto ic = fHalService ? fHalService->get80211Controller() : nullptr;
+        wclRsnPending = ic && ic->ic_wcl_join_requested && (ic->ic_flags & IEEE80211_F_RSNON);
+        reportWCLKeysIfReady();
     }
+#endif
+}
+
+void AirportItlwmSkywalkInterface::reportWCLKeysIfReady()
+{
+#if __IO80211_TARGET == __MAC_26_0
+    if (!wclRsnPending || wclStopping || joinPending || !wclLinkIndicated || !wclBssValid)
+        return;
+    auto ic = fHalService ? fHalService->get80211Controller() : nullptr;
+    auto ni = ic ? ic->ic_bss : nullptr;
+    // LinkStatus alone can start EAPOL. Only the current BSS's controlled
+    // port and the installed keys establish that authentication completed.
+    if (!ni || !ic->ic_wcl_join_requested || ic->ic_state != IEEE80211_S_RUN ||
+        !(ic->ic_flags & IEEE80211_F_RSNON) || !IEEE80211_ADDR_EQ(joinBSSID, ni->ni_bssid) ||
+        ni->ni_rsnprotos != IEEE80211_PROTO_RSN || ni->ni_rsn_supp_state != RNSA_SUPP_PTKDONE ||
+        !ni->ni_port_valid || !ieee80211_rsn_keys_ready(ic, ni))
+        return;
+
+    wclRsnPending = false; // postMessage may synchronously re-enter the driver.
+    AirportWCL::SupplicantEvent event = {};
+    event.status = 0xe0820406; // Keyed
+    event.reason = 0xe0822c00; // Initial key installation
+    XYLog("reportWCLKeysIfReady: post SupplicantEvent keyed (initial)\n");
+    postMessage(AirportWCL::Supplicant, &event, sizeof(event), true);
+#endif
 }
 
 void AirportItlwmSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventSource *)
 {
     auto self = OSDynamicCast(AirportItlwmSkywalkInterface, owner);
-    if (self && !self->wclStopping) {
+    if (self && !self->wclStopping && self->joinPending) {
         self->finishWCLJoin(1, 1004, kIOReturnTimeout);
-        self->leaveWCLNetwork("join-timeout");
+        // A synchronous ConnectComplete handler may already be joining
+        // another candidate set. Its timer and credentials belong to it.
+        if (!self->joinPending && !self->wclStopping)
+            self->leaveWCLNetwork("join-timeout");
     }
 }
 
@@ -909,7 +1029,7 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork(const char *reason)
                             IEEE80211_REASON_AUTH_LEAVE);
     }
     instance->setEAPOLTransport(false);
-    portAuthorized = false;
+    wclRsnPending = portAuthorized = false;
     updateWCLLinkQuality(true);
     joinPending = false;
     joinDeferred = false;
@@ -917,7 +1037,7 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork(const char *reason)
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     joinTimer->cancelTimeout();
     ic->ic_wcl_join_requested = false;
-    ic->ic_wcl_join_chan = 0;
+    ic->ic_wcl_candidates = {};
     ic->ic_wcl_apple_ie = 0;
     ic->ic_wcl_hotspot_flag = 0;
     wclAssociatedBeacons = 0;
@@ -930,9 +1050,6 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork(const char *reason)
         ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
     ieee80211_disable_rsn(ic);
     ieee80211_disable_wep(ic);
-    explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
-    explicit_bzero(ic->ic_sae_password, sizeof(ic->ic_sae_password));
-    ic->ic_sae_password_len = 0;
     if (ic->ic_bss)
         ieee80211_sae_free(ic->ic_bss);
     clearWCLPMKSA();
@@ -961,6 +1078,7 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
           portAuthorized ? 1 : 0);
     portAuthorized = up;
     if (!up && wclLinkIndicated) {
+        wclRsnPending = false;
         AirportWCL::LinkStatusEvent event = {};
         memcpy(event.bssid, joinBSSID, sizeof(event.bssid));
         event.reason = 255;
@@ -981,9 +1099,10 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
     if (wclStopping)
         return;
     // Firmware initialization runs on systq, outside the native PostOffice gate.
-    // Serialize only lifecycle notifications; never run synchronous WCL ioctls here.
+    // Serialize lifecycle and key notifications; never run synchronous WCL ioctls here.
     if ((code == IEEE80211_EVT_DRIVER_RESET_BEGIN || code == IEEE80211_EVT_DRIVER_READY ||
-         code == IEEE80211_EVT_DRIVER_STOPPED || code == IEEE80211_EVT_SCAN_ABORTED) &&
+         code == IEEE80211_EVT_DRIVER_STOPPED || code == IEEE80211_EVT_SCAN_ABORTED ||
+         code == IEEE80211_EVT_RSN_KEYS_READY) &&
         !instance->getWorkQueue()->inGate()) {
         _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(12),
                                 reinterpret_cast<void *>(uintptr_t(code)));
@@ -998,7 +1117,14 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
               assocNotified ? 1 : 0, firstBeaconNotified ? 1 : 0,
               portAuthorized ? 1 : 0, wclBssValid ? 1 : 0);
     switch (code) {
+        case IEEE80211_EVT_RSN_KEYS_READY:
+            reportWCLKeysIfReady();
+            break;
         case IEEE80211_EVT_STATE_CHANGED:
+            if (joinPending && ic->ic_state == IEEE80211_S_AUTH && ic->ic_bss &&
+                ic->ic_wcl_candidates.count > 1 &&
+                ic->ic_wcl_candidates.current(ic->ic_bss->ni_bssid))
+                memcpy(joinBSSID, ic->ic_bss->ni_bssid, sizeof(joinBSSID));
             instance->setEAPOLTransport(!wclStopping && ic->ic_wcl_enterprise &&
                                       ic->ic_state == IEEE80211_S_RUN);
             if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bss) {
@@ -1014,7 +1140,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             deferWCLCountryUpdate();
             break;
         case IEEE80211_EVT_DRIVER_RESET_BEGIN: {
-            portAuthorized = false;
+            wclRsnPending = portAuthorized = false;
             updateWCLLinkQuality(true);
             if (ic->ic_wcl_mac_reconfig) {
                 break;
@@ -1032,12 +1158,15 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 instance->setEAPOLTransport(false);
                 finishWCLScan(ic->ic_wcl_mac_reconfig ? kIOReturnAborted : kIOReturnOffline);
                 finishWCLJoin(1, 0, kIOReturnOffline);
-                portAuthorized = false;
+                wclRsnPending = portAuthorized = false;
                 updateWCLLinkQuality(true);
                 ic->ic_wcl_join_requested = false;
+                ic->ic_wcl_candidates = {};
                 clearWCLPMKSA();
                 ic->ic_wcl_enterprise = false;
                 explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+                ieee80211_clear_sae_credentials(ic);
+                if (ic->ic_bss) ieee80211_sae_free(ic->ic_bss);
             }
             // An address application is requested by WCL itself, not a new
             // adapter reset. Replaying firmware-load events here rotates the
@@ -1176,22 +1305,45 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
         case IEEE80211_EVT_SCAN_ABORTED:
             finishWCLScan(kIOReturnAborted);
             break;
-        case IEEE80211_EVT_STA_ASSOC_DONE:
-            if (joinPending && !assocNotified) {
-                AirportWCL::AssociationEvent event = {};
-                event.status = ic->ic_assoc_status;
-                memcpy(event.bssid, joinBSSID, 6);
-                assocNotified = !event.status;
-                XYLog("handleWCLEvent: STA_ASSOC_DONE -> post AssocComplete status=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
-                      unsigned(event.status), event.bssid[0], event.bssid[1], event.bssid[2],
-                      event.bssid[3], event.bssid[4], event.bssid[5]);
-                postMessage(AirportWCL::AssocComplete, &event, sizeof(event), true);
-                if (event.status)
-                    finishWCLJoin(event.status, 0, kIOReturnError);
-            }
+        case IEEE80211_EVT_STA_ASSOC_DONE: {
+            const auto *result = static_cast<const ieee80211_wcl_assoc_result *>(data);
+            if (!result || !joinPending || joinDeferred || assocNotified || !ic->ic_wcl_join_requested)
+                break;
+            if ((ic->ic_flags & IEEE80211_F_DESBSSID) &&
+                !IEEE80211_ADDR_EQ(result->bssid, ic->ic_des_bssid))
+                break;
+            // A terminal rejection may already have retired the station.
+            // A successful association must still own the live RUN peer.
+            if (!result->status && (ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss ||
+                !IEEE80211_ADDR_EQ(result->bssid, ic->ic_bss->ni_bssid) ||
+                (ic->ic_wcl_candidates.count > 1 && !ic->ic_wcl_candidates.current(result->bssid))))
+                break;
+
+            using Auth = ieee80211_wcl_assoc_result::Auth;
+            AirportWCL::AssociationEvent event = {};
+            event.status = result->status;
+            event.hasAuthStatus = result->auth != Auth::Unreported;
+            memcpy(event.bssid, result->bssid, sizeof(event.bssid));
+            const auto driverStatus = result->status ? kIOReturnError : kIOReturnSuccess;
+            auto &phase = result->auth == Auth::Failed ? event.auth : event.assoc;
+            phase.status = driverStatus;
+
+            memcpy(joinBSSID, result->bssid, sizeof(joinBSSID));
+            ic->ic_wcl_candidates = {};
+            assocNotified = !result->status;
+            if (result->status)
+                ic->ic_wcl_join_requested = false;
+            XYLog("handleWCLEvent: STA_ASSOC_DONE -> post AssocComplete size=%lu status=%u authValid=%u auth=0x%x assoc=0x%x\n",
+                  sizeof(event), unsigned(event.status), unsigned(event.hasAuthStatus),
+                  unsigned(event.auth.status), unsigned(event.assoc.status));
+            postMessage(AirportWCL::AssocComplete, &event, sizeof(event), true);
+            // A synchronous callback may have cancelled or replaced this join.
+            if (result->status && !wclStopping && joinPending && !joinDeferred && !ic->ic_wcl_join_requested)
+                finishWCLJoin(result->status, event.extendedCode, driverStatus);
             break;
+        }
         case IEEE80211_EVT_STA_DEAUTH: {
-            portAuthorized = false;
+            wclRsnPending = portAuthorized = false;
             updateWCLLinkQuality(true);
             AirportWCL::DeauthEvent event = {};
             event.reason = ic->ic_deauth_reason;

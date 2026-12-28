@@ -132,6 +132,9 @@ extern	int ieee80211_send_eapol_key_req(struct ieee80211com *,
 		struct ieee80211_node *, u_int16_t, u_int64_t);
 extern	int ieee80211_pwrsave(struct ieee80211com *, mbuf_t,
 		struct ieee80211_node *);
+#ifdef AIRPORT_WCL
+bool ieee80211_wcl_candidate_failed(struct ieee80211com *, uint16_t);
+#endif
 #define    ieee80211_new_state(_ic, _nstate, _arg) \
 do {    \
 XYLog("%s %d nstate=%d\n", __FUNCTION__, __LINE__, (_nstate));  \
@@ -156,6 +159,7 @@ extern	u_int8_t *ieee80211_add_qos_capability(u_int8_t *,
 		struct ieee80211com *);
 extern	u_int8_t *ieee80211_add_rsn(u_int8_t *, struct ieee80211com *,
 		const struct ieee80211_node *);
+extern	u_int8_t *ieee80211_add_rsnxe(u_int8_t *, const struct ieee80211_node *);
 extern	u_int8_t *ieee80211_add_wpa(u_int8_t *, struct ieee80211com *,
 		const struct ieee80211_node *);
 extern	u_int8_t *ieee80211_add_xrates(u_int8_t *,

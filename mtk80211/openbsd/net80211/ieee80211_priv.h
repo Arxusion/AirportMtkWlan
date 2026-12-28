@@ -66,9 +66,9 @@ extern int ieee80211_debug;
 	(2 +		/* Version */					\
 	 4 +		/* Group Data Cipher Suite */			\
 	 2 +		/* Pairwise Cipher Suite Count */		\
-	 4 * 2 +	/* Pairwise Cipher Suite List (max 2) */	\
+	 4 * 6 +	/* Pairwise Cipher Suite List (max 6) */	\
 	 2 +		/* AKM Suite List Count */			\
-	 4 * 4 +	/* AKM Suite List (max 4) */			\
+	 4 * 8 +	/* AKM Suite List (max 8) */			\
 	 2 +		/* RSN Capabilities */				\
 	 2 +		/* PMKID Count */				\
 	 16 * 1 +	/* PMKID List (max 1) */			\
@@ -91,7 +91,7 @@ struct ieee80211_rsnparams {
 	enum ieee80211_cipher	rsn_groupcipher;
 	enum ieee80211_cipher	rsn_groupmgmtcipher;
 	u_int16_t		rsn_caps;
-	u_int8_t		rsn_npmkids;
+	u_int16_t		rsn_npmkids;
 	const u_int8_t		*rsn_pmkids;
 };
 

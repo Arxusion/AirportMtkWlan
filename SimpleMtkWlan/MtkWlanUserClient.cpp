@@ -98,6 +98,11 @@ IOReturn MtkWlanUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
     if (!data) {
         return kIOReturnError;
     }
+    const size_t needed = selector == IOCTL_80211_ASSOCIATE ? sizeof(ioctl_associate) :
+        selector == IOCTL_80211_JOIN ? sizeof(ioctl_join) :
+        selector == IOCTL_80211_DISASSOCIATE ? sizeof(ioctl_disassociate) : 0;
+    if (needed && (!isSet || arguments->structureInputSize < needed))
+        return kIOReturnBadArgument;
     return sMethods[selector](this, data, isSet);
 }
 
@@ -328,13 +333,25 @@ sWPA_KEY(OSObject* target, void* data, bool isSet)
     return kIOReturnSuccess;
 }
 
+/* Older clients populate the arrays but leave the lengths at zero. */
+static bool personalLengths(const ioctl_nw_id &ssid, const ioctl_wpa_key &pwd,
+    size_t &ssidLen, size_t &passwordLen)
+{
+    ssidLen = ssid.len ? ssid.len : strnlen(ssid.nwid, sizeof(ssid.nwid));
+    passwordLen = pwd.len ? pwd.len : strnlen(pwd.key, sizeof(pwd.key));
+    return ssidLen && ssidLen <= sizeof(ssid.nwid) && passwordLen <= 64;
+}
+
 IOReturn MtkWlanUserClient::
 sASSOCIATE(OSObject* target, void* data, bool isSet)
 {
     MtkWlanUserClient *that = OSDynamicCast(MtkWlanUserClient, target);
     struct ioctl_associate *as = (struct ioctl_associate *)data;
-    that->fDriver->associateSSID(as->nwid.nwid, as->wpa_key.key);
-    return kIOReturnSuccess;
+    size_t ssidLen, passwordLen;
+    if (!personalLengths(as->nwid, as->wpa_key, ssidLen, passwordLen))
+        return kIOReturnBadArgument;
+    return that->fDriver->associateSSID(as->nwid.nwid, ssidLen, as->wpa_key.key, passwordLen) ?
+        kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 IOReturn MtkWlanUserClient::
@@ -345,9 +362,9 @@ sDISASSOCIATE(OSObject* target, void* data, bool isSet)
     struct ieee80211com *ic = that->fDriver->fHalService->get80211Controller();
     if (ic->ic_state > IEEE80211_S_AUTH && ic->ic_bss != NULL)
         IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
-    ieee80211_del_ess(ic, (char *)dis->ssid, strlen((char *)dis->ssid), 0);
+    ieee80211_del_ess(ic, (char *)dis->ssid, strnlen((char *)dis->ssid, sizeof(dis->ssid)), 0);
     ieee80211_deselect_ess(ic);
-    if (TAILQ_EMPTY(&ic->ic_ess)) {
+    if (!TAILQ_EMPTY(&ic->ic_ess)) {
         ic->ic_flags |= IEEE80211_F_AUTO_JOIN;
     }
     ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
@@ -359,8 +376,11 @@ sJOIN(OSObject* target, void* data, bool isSet)
 {
     MtkWlanUserClient *that = OSDynamicCast(MtkWlanUserClient, target);
     struct ioctl_join *join = (struct ioctl_join *)data;
-    that->fDriver->joinSSID(join->nwid.nwid, join->wpa_key.key);
-    return kIOReturnSuccess;
+    size_t ssidLen, passwordLen;
+    if (!personalLengths(join->nwid, join->wpa_key, ssidLen, passwordLen))
+        return kIOReturnBadArgument;
+    return that->fDriver->joinSSID(join->nwid.nwid, ssidLen, join->wpa_key.key, passwordLen) ?
+        kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 IOReturn MtkWlanUserClient::

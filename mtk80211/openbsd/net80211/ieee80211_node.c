@@ -330,8 +330,8 @@ ieee80211_ess_setwpaparms(struct ieee80211_ess *ess,
         ess->rsngroupcipher = IEEE80211_CIPHER_WEP40;
     else if (wpa->i_groupcipher == IEEE80211_WPA_CIPHER_TKIP)
         ess->rsngroupcipher = IEEE80211_CIPHER_TKIP;
-    else if (wpa->i_groupcipher == IEEE80211_WPA_CIPHER_CCMP)
-        ess->rsngroupcipher = IEEE80211_CIPHER_CCMP;
+    else if (ieee80211_is_aes_cipher(wpa->i_groupcipher))
+        ess->rsngroupcipher = (enum ieee80211_cipher)wpa->i_groupcipher;
     else if (wpa->i_groupcipher == IEEE80211_WPA_CIPHER_WEP104)
         ess->rsngroupcipher = IEEE80211_CIPHER_WEP104;
     else  {	/* set to default */
@@ -341,11 +341,7 @@ ieee80211_ess_setwpaparms(struct ieee80211_ess *ess,
             ess->rsngroupcipher = IEEE80211_CIPHER_CCMP;
     }
     
-    ess->rsnciphers = 0;
-    if (wpa->i_ciphers & IEEE80211_WPA_CIPHER_TKIP)
-        ess->rsnciphers |= IEEE80211_CIPHER_TKIP;
-    if (wpa->i_ciphers & IEEE80211_WPA_CIPHER_CCMP)
-        ess->rsnciphers |= IEEE80211_CIPHER_CCMP;
+    ess->rsnciphers = wpa->i_ciphers & (IEEE80211_AES_CIPHERS | IEEE80211_CIPHER_TKIP);
     if (wpa->i_ciphers & IEEE80211_WPA_CIPHER_USEGROUP)
         ess->rsnciphers = IEEE80211_CIPHER_USEGROUP;
     if (ess->rsnciphers == 0) { /* set to default (CCMP, TKIP if WPA1) */
@@ -384,13 +380,25 @@ ieee80211_ess_clear_wpa(struct ieee80211_ess *ess)
     ess->rsnciphers = 0;
     ess->rsngroupcipher = (enum ieee80211_cipher)0;
     explicit_bzero(ess->psk, sizeof(ess->psk));
-    ess->flags &= ~(IEEE80211_F_PSK | IEEE80211_F_RSNON);
+    explicit_bzero(ess->sae_password, sizeof(ess->sae_password));
+    ess->sae_password_len = 0;
+    ess->flags &= ~(IEEE80211_F_PSK | IEEE80211_F_RSNON | IEEE80211_JOIN_8021X);
 }
 
 int
 ieee80211_add_ess(struct ieee80211com *ic, struct ieee80211_join *join)
 {
+    return ieee80211_add_ess_with_sae(ic, join, NULL, 0);
+}
+
+int
+ieee80211_add_ess_with_sae(struct ieee80211com *ic, struct ieee80211_join *join,
+    const char *password, size_t len)
+{
     struct ieee80211_ess *ess;
+    if (join->i_len > sizeof(join->i_nwid) || len > sizeof(ess->sae_password) ||
+        (len && (!password || !join->i_len || !(join->i_flags & IEEE80211_JOIN_WPA))))
+        return EINVAL;
     int new_value = 0, ness = 0;
     
     /* only valid for station (aka, client) mode */
@@ -416,6 +424,7 @@ ieee80211_add_ess(struct ieee80211com *ic, struct ieee80211_join *join)
         ess = (struct ieee80211_ess *)malloc(sizeof(*ess), 0, 0);
         if (ess == NULL)
             return (ENOMEM);
+        memset(ess, 0, sizeof(*ess));
         memcpy(ess->essid, join->i_nwid, join->i_len);
         ess->esslen = join->i_len;
     }
@@ -423,11 +432,15 @@ ieee80211_add_ess(struct ieee80211com *ic, struct ieee80211_join *join)
     if (join->i_flags & IEEE80211_JOIN_WPA) {
         if (join->i_wpaparams.i_enabled) {
             if (!(ic->ic_caps & IEEE80211_C_RSN)) {
-                free(ess);
+                if (new_value) free(ess);
                 return ENODEV;
             }
-            ieee80211_ess_setwpaparms(ess,
-                                      &join->i_wpaparams);
+            ieee80211_ess_clear_wpa(ess);
+            ieee80211_ess_setwpaparms(ess, &join->i_wpaparams);
+            if (len && (ess->rsnakms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE))) {
+                memcpy(ess->sae_password, password, len);
+                ess->sae_password_len = len;
+            }
             if (join->i_flags & IEEE80211_JOIN_WPAPSK) {
                 ess->flags |= IEEE80211_F_PSK;
                 explicit_bzero(ess->psk, sizeof(ess->psk));
@@ -441,13 +454,14 @@ ieee80211_add_ess(struct ieee80211com *ic, struct ieee80211_join *join)
     } else if (join->i_flags & IEEE80211_JOIN_NWKEY) {
         if (join->i_nwkey.i_wepon) {
             if (!(ic->ic_caps & IEEE80211_C_WEP)) {
-                free(ess);
+                if (new_value) free(ess);
                 return ENODEV;
             }
             ieee80211_ess_setnwkeys(ess, &join->i_nwkey);
             ieee80211_ess_clear_wpa(ess);
         } else {
             ieee80211_ess_clear_wep(ess);
+            ieee80211_ess_clear_wpa(ess);
         }
     }
     
@@ -573,6 +587,10 @@ ieee80211_match_ess(struct ieee80211_ess *ess, struct ieee80211_node *ni)
     }
     
     if (ess->flags & (IEEE80211_F_PSK | IEEE80211_F_RSNON)) {
+        if (!(ess->rsnakms & ni->ni_rsnakms)) {
+            ni->ni_assoc_fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
+            return 0;
+        }
         /* Ensure same WPA version. */
         if ((ni->ni_rsnprotos & IEEE80211_PROTO_RSN) &&
             (ess->rsnprotos & IEEE80211_PROTO_RSN) == 0) {
@@ -692,6 +710,8 @@ ieee80211_set_ess(struct ieee80211com *ic, struct ieee80211_ess *ess,
     if (ess->flags & IEEE80211_F_RSNON) {
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
         memcpy(ic->ic_psk, ess->psk, sizeof(ic->ic_psk));
+        memcpy(ic->ic_sae_password, ess->sae_password, ess->sae_password_len);
+        ic->ic_sae_password_len = ess->sae_password_len;
         
         ic->ic_rsnprotos = ess->rsnprotos;
         ic->ic_rsnakms = ess->rsnakms;
@@ -1117,9 +1137,20 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
         (ni->ni_esslen != ic->ic_des_esslen ||
          memcmp(ni->ni_essid, ic->ic_des_essid, ic->ic_des_esslen) != 0))
         fail |= IEEE80211_NODE_ASSOCFAIL_ESSID;
-    if ((ic->ic_flags & IEEE80211_F_DESBSSID) &&
-        !IEEE80211_ADDR_EQ(ic->ic_des_bssid, ni->ni_bssid))
-        fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
+    if (ic->ic_flags & IEEE80211_F_DESBSSID) {
+        bool desired = IEEE80211_ADDR_EQ(ic->ic_des_bssid, ni->ni_bssid);
+#ifdef AIRPORT_WCL
+        if (ic->ic_wcl_candidates.count > 1)
+            desired = ic->ic_wcl_candidates.rank(ni->ni_bssid) < AirportWCL::JoinCandidates::capacity;
+#endif
+        if (!desired)
+            fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
+    }
+    if (!ic->ic_transition.permits(ni->ni_essid, ni->ni_esslen,
+        (ic->ic_flags & IEEE80211_F_RSNON) &&
+        (ic->ic_rsnakms & ni->ni_rsnakms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE)),
+        ni->ni_rsnxe[2]))
+        fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
     
     if (ic->ic_flags & IEEE80211_F_RSNON) {
         /*
@@ -1139,15 +1170,30 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
         }
         if (ni->ni_rsngroupcipher != IEEE80211_CIPHER_WEP40 &&
             ni->ni_rsngroupcipher != IEEE80211_CIPHER_TKIP &&
-            ni->ni_rsngroupcipher != IEEE80211_CIPHER_CCMP &&
+            !ieee80211_is_aes_cipher(ni->ni_rsngroupcipher) &&
             ni->ni_rsngroupcipher != IEEE80211_CIPHER_WEP104)
             fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
         if ((ni->ni_rsnciphers & ic->ic_rsnciphers) == 0)
             fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
         
-        /* we only support BIP as the IGTK cipher */
+        const unsigned allowed = ni->ni_rsnakms & ic->ic_rsnakms;
+        if ((allowed & IEEE80211_AKM_FT_SAE) && !(allowed & IEEE80211_AKM_SAE) &&
+            !ni->ni_has_mde)
+            fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
+        /* SAE always uses RSN with PMF and AES for both unicast and group data. */
+        if ((ni->ni_rsnakms & ic->ic_rsnakms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE)) &&
+            (!ic->ic_sae_password_len ||
+             !(ni->ni_rsnprotos & ic->ic_rsnprotos & IEEE80211_PROTO_RSN) ||
+             !(ic->ic_caps & IEEE80211_C_MFP) ||
+             ((ni->ni_sae_h2e_only || ic->ic_sae_identifier_len) && !(ni->ni_rsnxe[2] & 0x20)) ||
+             !(ni->ni_rsncaps & IEEE80211_RSNCAP_MFPC) ||
+             !ieee80211_is_aes_cipher(ni->ni_rsngroupcipher) ||
+             !(ni->ni_rsnciphers & ic->ic_rsnciphers & IEEE80211_AES_CIPHERS)))
+            fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
+
+
         if ((ni->ni_rsncaps & IEEE80211_RSNCAP_MFPC) &&
-            ni->ni_rsngroupmgmtcipher != IEEE80211_CIPHER_BIP)
+            !ieee80211_is_bip_cipher(ni->ni_rsngroupmgmtcipher))
             fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
         
         /* we do not support MFP but AP requires it */
@@ -1254,7 +1300,17 @@ ieee80211_node_switch_bss(struct ieee80211com *ic, struct ieee80211_node *ni)
 void
 ieee80211_node_join_bss(struct ieee80211com *ic, struct ieee80211_node *selbs, int force_reauth)
 {
-    XYLog("%s selbs=%s mac=%s chan=%d rssi=%d protos=%d akms=%d ciphers=%d\n", __FUNCTION__, selbs->ni_essid, ether_sprintf(selbs->ni_bssid), ieee80211_chan2ieee(ic, selbs->ni_chan), selbs->ni_rssi, selbs->ni_rsnprotos, selbs->ni_rsnakms, selbs->ni_rsnciphers);
+#ifdef AIRPORT_WCL
+    // Pin authentication and subsequent events to the chosen candidate.
+    if (ic->ic_wcl_candidates.count > 1) {
+        auto &list = ic->ic_wcl_candidates;
+        if (!list.select(selbs->ni_bssid))
+            return;
+        IEEE80211_ADDR_COPY(ic->ic_des_bssid, selbs->ni_bssid);
+        XYLog("WCL join candidate %u/%u\n", unsigned(list.selected), unsigned(list.count));
+    }
+#endif
+    XYLog("%s ssid_len=%u mac=%s chan=%d rssi=%d protos=%d akms=%d ciphers=%d\n", __FUNCTION__, selbs->ni_esslen, ether_sprintf(selbs->ni_bssid), ieee80211_chan2ieee(ic, selbs->ni_chan), selbs->ni_rssi, selbs->ni_rsnprotos, selbs->ni_rsnakms, selbs->ni_rsnciphers);
     enum ieee80211_phymode mode;
     struct ieee80211_node *ni;
     uint32_t assoc_fail = 0;
@@ -1346,6 +1402,9 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
     struct ieee80211_node *ni, *nextbs, *selbs = NULL,
     *selbs2 = NULL, *selbs5 = NULL;
     uint8_t min_5ghz_rssi;
+#ifdef AIRPORT_WCL
+    unsigned best = AirportWCL::JoinCandidates::capacity;
+#endif
     
     ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
     
@@ -1371,6 +1430,18 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
             DPRINTF(("%s ieee80211_match_bss==FALSE, ssid=%s, bssid=%s, %d\n", __FUNCTION__, ni->ni_essid, ether_sprintf(ni->ni_bssid), fail));
             continue;
         }
+#ifdef AIRPORT_WCL
+        // WCL has already ranked these BSSes. Apply its order only after
+        // the normal ESS, security, radio and failure checks have passed.
+        if (ic->ic_wcl_candidates.count > 1) {
+            unsigned rank = ic->ic_wcl_candidates.rank(ni->ni_bssid);
+            if (rank < best) {
+                best = rank;
+                selbs = ni;
+            }
+            continue;
+        }
+#endif
         
         if (ic->ic_caps & IEEE80211_C_SCANALLBAND) {
             if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
@@ -1523,7 +1594,11 @@ ieee80211_end_scan(struct _ifnet *ifp)
     }
     
     /* Possibly switch which ssid we are associated with */
-    if (!bgscan && ic->ic_opmode == IEEE80211_M_STA)
+    if (!bgscan && ic->ic_opmode == IEEE80211_M_STA
+#ifdef AIRPORT_WCL
+        && ic->ic_wcl_candidates.count <= 1 // Keep the supplied profile for every candidate.
+#endif
+        )
         ieee80211_switch_ess(ic);
     
     selbs = ieee80211_node_choose_bss(ic, bgscan, &curbs);
@@ -1637,8 +1712,20 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
     
     /* filter out unsupported AKMPs */
     ni->ni_rsnakms &= ic->ic_rsnakms;
-    /* prefer SAE, then PSK, then 802.1X (do not select unimplemented 802.11r FT AKMs) */
-    if (ni->ni_rsnakms & IEEE80211_AKM_SAE) {
+    const uint8_t disabled = ic->ic_transition.get(ni->ni_essid, ni->ni_esslen);
+    ni->ni_sae_pk_required = disabled & IEEE80211_TD_SAE_PK;
+    /* Snapshot the profile before selecting a single AKM. A Transition
+     * Disable KDE in M3 affects the next association, not the current IE. */
+    bool transition = (ic->ic_rsnakms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE)) &&
+        (ic->ic_rsnakms & (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK));
+#ifdef AIRPORT_WCL
+    transition |= ic->ic_wcl_personal_transition;
+#endif
+    ni->ni_personal_transition = transition && !disabled && !(ic->ic_flags & IEEE80211_F_MFPR);
+    /* Select FT-SAE only inside an advertised mobility domain. */
+    if (ni->ni_has_mde && (ni->ni_rsnakms & IEEE80211_AKM_FT_SAE)) {
+        ni->ni_rsnakms = IEEE80211_AKM_FT_SAE;
+    } else if (ni->ni_rsnakms & IEEE80211_AKM_SAE) {
         ni->ni_rsnakms = IEEE80211_AKM_SAE;
     } else if ((ic->ic_flags & IEEE80211_F_PSK) && (ni->ni_rsnakms &
                                              (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK))) {
@@ -1665,20 +1752,30 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
     
     /* filter out unsupported pairwise ciphers */
     ni->ni_rsnciphers &= ic->ic_rsnciphers;
-    /* prefer CCMP over TKIP */
-    if (ni->ni_rsnciphers & IEEE80211_CIPHER_CCMP)
-        ni->ni_rsnciphers = IEEE80211_CIPHER_CCMP;
-    else
-        ni->ni_rsnciphers = IEEE80211_CIPHER_TKIP;
-    ni->ni_rsncipher = (enum ieee80211_cipher)ni->ni_rsnciphers;
-    
+    if (ni->ni_rsnprotos == IEEE80211_PROTO_WPA)
+        ni->ni_rsnciphers &= IEEE80211_CIPHER_CCMP | IEEE80211_CIPHER_TKIP;
+    if (ni->ni_rsnakms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE))
+        ni->ni_rsnciphers &= IEEE80211_AES_CIPHERS;
+    ni->ni_rsncipher = ieee80211_choose_pairwise(ni->ni_rsnciphers);
+    ni->ni_rsnciphers = ni->ni_rsncipher;
+    ni->ni_flags &= ~(IEEE80211_NODE_MFP | IEEE80211_NODE_RXMGMTPROT |
+        IEEE80211_NODE_TXMGMTPROT);
+
     /* use MFP if we both support it, or mandatory for SAE / FT-SAE */
     if ((ni->ni_rsnakms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE)) ||
         ((ic->ic_caps & IEEE80211_C_MFP) &&
          (ni->ni_rsncaps & IEEE80211_RSNCAP_MFPC))) {
         ni->ni_flags |= IEEE80211_NODE_MFP;
-        ni->ni_rsngroupmgmtcipher = ic->ic_rsngroupmgmtcipher;
+        /* The AP selects its group management suite. Preserve it across join. */
+        ic->ic_rsngroupmgmtcipher = ni->ni_rsngroupmgmtcipher;
     }
+    if (ieee80211_is_sae_akm((enum ieee80211_akm)ni->ni_rsnakms))
+        XYLog("WPA3 selected akm=%u pairwise=%u group=%u mgmt=%u pmf=%u\n",
+            ni->ni_rsnakms == IEEE80211_AKM_FT_SAE ? 9 : 8,
+            ieee80211_rsn_cipher_type(ni->ni_rsncipher),
+            ieee80211_rsn_cipher_type(ni->ni_rsngroupcipher),
+            ieee80211_rsn_cipher_type(ni->ni_rsngroupmgmtcipher),
+            !!(ni->ni_flags & IEEE80211_NODE_MFP));
 }
 
 int
@@ -1705,6 +1802,30 @@ ieee80211_node_alloc(struct ieee80211com *ic)
     return (struct ieee80211_node *)malloc(sizeof(struct ieee80211_node), 0, 0);
 }
 
+/* Only link-local state. The FT mobility-domain cache belongs to ic. */
+static void
+ieee80211_node_clear_link(struct ieee80211_node *ni)
+{
+    explicit_bzero(&ni->ni_pairwise_key, sizeof(ni->ni_pairwise_key));
+    explicit_bzero(&ni->ni_ptk, sizeof(ni->ni_ptk));
+    explicit_bzero(ni->ni_pmk, sizeof(ni->ni_pmk));
+    explicit_bzero(ni->ni_pmkid, sizeof(ni->ni_pmkid));
+    explicit_bzero(ni->ni_nonce, sizeof(ni->ni_nonce));
+    ni->ni_rsn_state = ni->ni_rsn_supp_state = ni->ni_rsn_gstate = 0;
+    ni->ni_rsn_retries = ni->ni_key_count = ni->ni_port_valid = 0;
+    ni->ni_replaycnt = ni->ni_reqreplaycnt = 0;
+    ni->ni_replaycnt_ok = ni->ni_reqreplaycnt_ok = 0;
+    ni->ni_sae_pk = false;
+    ni->ni_sae_pk_required = false;
+    ni->ni_personal_transition = false;
+    ni->ni_sa_query_count = 0;
+    memset(ni->ni_sa_query_trid, 0, sizeof(ni->ni_sa_query_trid));
+    ni->ni_flags &= ~(IEEE80211_NODE_SA_QUERY | IEEE80211_NODE_SA_QUERY_FAILED |
+        IEEE80211_NODE_PMK | IEEE80211_NODE_PMKID | IEEE80211_NODE_REKEY |
+        IEEE80211_NODE_MFP | IEEE80211_NODE_TXRXPROT | IEEE80211_NODE_RSN_NEW_PTK |
+        IEEE80211_NODE_TXMGMTPROT | IEEE80211_NODE_RXMGMTPROT);
+}
+
 void
 ieee80211_node_cleanup(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
@@ -1715,20 +1836,30 @@ ieee80211_node_cleanup(struct ieee80211com *ic, struct ieee80211_node *ni)
         free(ni->ni_rsnie);
         ni->ni_rsnie = NULL;
     }
-    if (ni->ni_rsnie_tlv != NULL && ni->ni_rsnie_tlv_len > 0) {
+    if (ni->ni_rsnie_tlv != NULL) {
         free(ni->ni_rsnie_tlv);
         ni->ni_rsnie_tlv = NULL;
         ni->ni_rsnie_tlv_len = 0;
     }
     ieee80211_ba_del(ni);
     ieee80211_ba_free(ni);
+    ni->ni_unref_cb = NULL;
     if (ni->ni_unref_arg != NULL) {
         free(ni->ni_unref_arg);
         ni->ni_unref_arg = NULL;
         ni->ni_unref_arg_size = 0;
     }
     ieee80211_sae_free(ni);
-    
+    if (ni->ni_sa_query_to) {
+        timeout_del(&ni->ni_sa_query_to);
+        timeout_free(&ni->ni_sa_query_to);
+        ni->ni_sa_query_to = NULL;
+    }
+    /* The HAL removes hardware keys while the old peer is still installed. */
+    if (ni->ni_pairwise_key.k_flags & IEEE80211_KEY_SWCRYPTO)
+        ieee80211_delete_key(ic, ni, &ni->ni_pairwise_key);
+    ieee80211_node_clear_link(ni);
+
 #ifndef IEEE80211_STA_ONLY
     mq_purge(&ni->ni_savedq);
 #endif
@@ -1745,8 +1876,20 @@ void
 ieee80211_node_copy(struct ieee80211com *ic,
                     struct ieee80211_node *dst, const struct ieee80211_node *src)
 {
+    if (dst == src)
+        return;
     ieee80211_node_cleanup(ic, dst);
     *dst = *src;
+    /* Timers and an in-flight SAE conversation belong to a single node. */
+    dst->ni_sae = NULL;
+    dst->ni_sa_query_to = NULL;
+    dst->ni_unref_cb = NULL;
+    dst->ni_unref_arg = NULL;
+    dst->ni_unref_arg_size = 0;
+    dst->ni_eapol_to = NULL;
+    memset(dst->ni_tx_ba, 0, sizeof(dst->ni_tx_ba));
+    memset(dst->ni_rx_ba, 0, sizeof(dst->ni_rx_ba));
+    ieee80211_node_clear_link(dst);
     dst->ni_rsnie = NULL;
     if (src->ni_rsnie != NULL)
         ieee80211_save_ie(src->ni_rsnie, &dst->ni_rsnie);
@@ -1795,10 +1938,9 @@ ieee80211_node_set_timeouts(struct ieee80211_node *ni)
 {
     int i;
     
-    memset(ni->ni_addba_req_to, 0, sizeof(ni->ni_addba_req_to) * nitems(ni->ni_addba_req_to));
+    memset(ni->ni_addba_req_to, 0, sizeof(ni->ni_addba_req_to));
 #ifndef IEEE80211_STA_ONLY
     timeout_set(&ni->ni_eapol_to, ieee80211_eapol_timeout, ni);
-    timeout_set(&ni->ni_sa_query_to, ieee80211_sa_query_timeout, ni);
 #endif
     timeout_set(&ni->ni_addba_req_to[EDCA_AC_BE],
                 ieee80211_node_addba_request_ac_be_to, ni);
@@ -2139,8 +2281,6 @@ ieee80211_free_node(struct ieee80211com *ic, struct ieee80211_node *ni)
 #ifndef IEEE80211_STA_ONLY
     timeout_del(&ni->ni_eapol_to);
     timeout_free(&ni->ni_eapol_to);
-    timeout_del(&ni->ni_sa_query_to);
-    timeout_free(&ni->ni_sa_query_to);
     IEEE80211_AID_CLR(ni->ni_associd, ic->ic_aid_bitmap);
 #endif
     ieee80211_ba_del(ni);

@@ -85,6 +85,7 @@ void mtkAwdlTxCompleted(IOEthernetController *);
 #include <net/ethernet.h>
 #include <net80211/ieee80211_proto.h>
 #include <net80211/ieee80211_radiotap.h>
+#include <net80211/ieee80211_sae.h>
 #include <FwData.h>
 
 #include "if_mwxreg.h"
@@ -552,6 +553,61 @@ enum mwx_hw_type {
 	MWX_HW_MT7922,
 };
 
+/* Keep management retries local to one interface and one exchange. In
+ * particular SAE changes transaction number within S_AUTH and 802.11r uses
+ * Reassociation, not Association, even when it must retransmit. */
+struct mwx_mgmt_retry {
+	enum Action { Wait, Send, Exhausted };
+	uint32_t generation;
+	uint8_t peer[6], type, seq, attempts;
+	uint16_t group;
+	bool active;
+
+	Action next(const struct ieee80211com *ic, uint32_t gen)
+	{
+		const auto *ni = ic->ic_bss;
+		uint8_t subtype = IEEE80211_FC0_SUBTYPE_AUTH, transaction = 1;
+		uint16_t saeGroup = 0;
+		if (!ni || ic->ic_opmode != IEEE80211_M_STA || !ic->ic_mgt_timer ||
+		    ic->ic_auth_comeback_pending ||
+		    (ic->ic_state != IEEE80211_S_AUTH && ic->ic_state != IEEE80211_S_ASSOC)) {
+			active = false;
+			return Wait;
+		}
+		if (ic->ic_state == IEEE80211_S_ASSOC) {
+			subtype = ic->ic_ft.phase == FT_REASSOCIATING ?
+			    IEEE80211_FC0_SUBTYPE_REASSOC_REQ : IEEE80211_FC0_SUBTYPE_ASSOC_REQ;
+			transaction = 0;
+		} else if (ic->ic_ft.phase != FT_AUTHENTICATING &&
+		    ieee80211_is_sae_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
+			const auto *sae = ni->ni_sae;
+			if (!sae || (sae->state != SAE_STATE_COMMITTED && sae->state != SAE_STATE_CONFIRMED)) {
+				active = false;
+				return Wait;
+			}
+			saeGroup = sae->group;
+			transaction = sae->state == SAE_STATE_CONFIRMED ? 2 : 1;
+		}
+		if (!active || generation != gen || type != subtype || seq != transaction ||
+		    group != saeGroup || memcmp(peer, ni->ni_bssid, sizeof(peer))) {
+			generation = gen;
+			type = subtype;
+			seq = transaction;
+			group = saeGroup;
+			memcpy(peer, ni->ni_bssid, sizeof(peer));
+			attempts = 0;
+			active = true;
+			return Wait;
+		}
+		if (attempts == 3) {
+			active = false;
+			return Exhausted;
+		}
+		++attempts;
+		return Send;
+	}
+};
+
 struct mwx_setkey_task_arg {
 	struct ieee80211_node	*ni;
 	struct ieee80211_key	 k;
@@ -763,6 +819,7 @@ struct mwx_softc {
 	int			sc_setkey_cur;
 	int			sc_setkey_tail;
 	uint32_t		sc_assoc_gen;
+	struct mwx_mgmt_retry	sc_mgmt_retry;
 
 #if NBPFILTER > 0
 	caddr_t			sc_drvbpf;
@@ -835,6 +892,7 @@ struct mwx_softc {
 	} sc_rx_drops;
 	uint32_t sc_rx_published_drops;
 	uint32_t		sc_rx_delivered;
+	uint8_t			sc_pmf_rx_seen;
 	uint32_t		sc_scan_done_count;
 	uint32_t		sc_scan_last_ieee80211_nodes;
 
@@ -2256,6 +2314,8 @@ mwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	 * ht_negotiate can pass and NODE_HT gets set for ADDBA. */
 	if (nstate == IEEE80211_S_SCAN || nstate == IEEE80211_S_AUTH)
 		ic->ic_flags |= IEEE80211_F_HTON;
+	if (nstate == IEEE80211_S_AUTH)
+		sc->sc_pmf_rx_seen = 0;
 
 #if defined(MTK_AWDL_HAL)
 	if (nstate != IEEE80211_S_RUN) mwx_offchan_cancel(sc);
@@ -2650,16 +2710,9 @@ mwx_bgscan_done_task(void *arg)
 		if (ni->ni_pairwise_key.k_cipher != IEEE80211_CIPHER_NONE)
 			(*ic->ic_delete_key)(ic, ni, &ni->ni_pairwise_key);
 
-		if (ic->ic_def_txkey == 1 || ic->ic_def_txkey == 2) {
-			k = &ic->ic_nw_keys[ic->ic_def_txkey];
-			if ((k->k_flags & IEEE80211_KEY_GROUP) &&
-			    k->k_cipher == IEEE80211_CIPHER_CCMP)
-				(*ic->ic_delete_key)(ic, ni, k);
-		}
-
-		if (ic->ic_igtk_kid == 4 || ic->ic_igtk_kid == 5) {
-			k = &ic->ic_nw_keys[ic->ic_igtk_kid];
-			if (k->k_flags & IEEE80211_KEY_IGTK)
+		for (unsigned id = 0; id < IEEE80211_GROUP_NKID; ++id) {
+			k = &ic->ic_nw_keys[id];
+			if (k->k_flags & (IEEE80211_KEY_GROUP | IEEE80211_KEY_IGTK))
 				(*ic->ic_delete_key)(ic, ni, k);
 		}
 
@@ -2713,14 +2766,26 @@ mwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 	 * sometimes stops decrypting unicast frames too. net80211 never
 	 * encrypts TX in software, so this only affects RX.
 	 */
+	if (sc->sc_stopping || sc->sc_detaching)
+		return ECANCELED;
+	const bool integrity = (k->k_flags & IEEE80211_KEY_IGTK) != 0;
+	if (integrity != !!ieee80211_is_bip_cipher(k->k_cipher) ||
+	    (integrity ? (k->k_id != 4 && k->k_id != 5) : k->k_id > 3) ||
+	    !k->k_len ||
+	    k->k_len != ieee80211_cipher_keylen(k->k_cipher))
+		return EINVAL;
 	if (!(k->k_flags & IEEE80211_KEY_SWCRYPTO)) {
 		int err = ieee80211_set_key(ic, ni, k);
 		MWX_DEV_LOG(sc, "%s key id=%d cipher=%d sw crypto setup=%d\n",
-		    (k->k_flags & IEEE80211_KEY_GROUP) ? "group" : "pairwise",
+		    integrity ? "integrity" : (k->k_flags & IEEE80211_KEY_GROUP) ? "group" : "pairwise",
 		    k->k_id, k->k_cipher, err);
+		if (err)
+			return err;
 	}
 
-	if (sc->sc_stopping)
+	/* A Connac2 data key TLV cannot represent a standalone IGTK. Verify
+	 * group-addressed robust management frames in net80211 for all BIP suites. */
+	if (integrity)
 		return 0;
 
 	if ((sc->sc_setkey_cur + 1) % nitems(sc->sc_setkey_arg) ==
@@ -2734,7 +2799,9 @@ mwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 
 	a = &sc->sc_setkey_arg[sc->sc_setkey_cur];
 	a->ni = target != NULL ? ieee80211_ref_node(target) : NULL;
+	k->k_flags |= IEEE80211_KEY_PENDING;
 	a->k = *k;
+	a->k.k_priv = NULL; /* The async worker only owns the copied key bytes. */
 	a->assoc_gen = sc->sc_assoc_gen;
 	a->key_gen = tmn != NULL ?
 	    __atomic_add_fetch(&tmn->key_gen[isGroup][kid], 1u, __ATOMIC_ACQ_REL) : 0;
@@ -2753,10 +2820,75 @@ mwx_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 	DPRINTF("%s: delete_key: ni %p, k_id %d, k_flags %x k_cipher %d\n",
 	    DEVNAME(sc), ni, k->k_id, k->k_flags, k->k_cipher);
 
-	mt7921_mcu_sta_key_delete(sc, ni, k);
+	if (k->k_cipher == IEEE80211_CIPHER_NONE)
+		return;
+	if (!(k->k_flags & IEEE80211_KEY_IGTK))
+		mt7921_mcu_sta_key_delete(sc, ni, k);
+	else if (k->k_id == ic->ic_igtk_kid) {
+		struct ieee80211_node *target = ni ? ni : ic->ic_bss;
+		ic->ic_igtk_kid = 0;
+		if (target && (target->ni_flags & IEEE80211_NODE_MFP)) {
+			target->ni_port_valid = 0;
+			target->ni_flags &= ~(IEEE80211_NODE_TXMGMTPROT | IEEE80211_NODE_RXMGMTPROT);
+		}
+	}
 	/* release the software crypto context set up in mwx_set_key() */
 	if (k->k_flags & IEEE80211_KEY_SWCRYPTO)
 		ieee80211_delete_key(ic, ni, k);
+}
+
+/* All changes to the live key slots happen on the same workloop as
+ * association and RX. A late reply from an old BSS or a replaced slot
+ * must neither authorize the new peer nor tear down its connection. */
+struct mwx_key_completion {
+	struct mwx_softc *sc;
+	struct ieee80211_node *ni;
+	const struct ieee80211_key *key;
+	uint32_t assoc_gen, key_gen;
+	int status;
+};
+
+static void
+mwx_finish_key_install(const struct mwx_key_completion &done)
+{
+	struct mwx_softc *sc = done.sc;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = done.ni;
+	struct mwx_node *mn = (struct mwx_node *)ni;
+	const struct ieee80211_key *k = done.key;
+	const bool group = (k->k_flags & IEEE80211_KEY_GROUP) != 0;
+	const unsigned kid = k->k_id;
+	if (!ni || kid > 3 || done.assoc_gen != sc->sc_assoc_gen ||
+	    sc->sc_stopping || sc->sc_detaching || ni != ic->ic_bss ||
+	    ic->ic_state != IEEE80211_S_RUN ||
+	    done.key_gen != __atomic_load_n(&mn->key_gen[group][kid], __ATOMIC_ACQUIRE))
+		return;
+	struct ieee80211_key *slot = group ? &ic->ic_nw_keys[kid] : &ni->ni_pairwise_key;
+	if (slot->k_cipher != k->k_cipher || slot->k_id != kid ||
+	    !(slot->k_flags & IEEE80211_KEY_PENDING))
+		return;
+	if (done.status) {
+		MWX_DEV_LOG(sc, "key install failed id=%u cipher=%d rv=%d\n",
+		    kid, k->k_cipher, done.status);
+		ni->ni_port_valid = 0;
+		ieee80211_set_link_state(ic, LINK_STATE_DOWN);
+		ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+		return;
+	}
+	slot->k_flags &= ~IEEE80211_KEY_PENDING;
+	mn->flags |= group ? MWX_NODE_FLAG_HAVE_GROUP_KEY : MWX_NODE_FLAG_HAVE_PAIRWISE_KEY;
+	const unsigned required = MWX_NODE_FLAG_HAVE_PAIRWISE_KEY | MWX_NODE_FLAG_HAVE_GROUP_KEY;
+	MWX_DEV_LOG(sc, "key add done id=%u cipher=%d node_flags=0x%x\n", kid, k->k_cipher, mn->flags);
+	if ((mn->flags & required) != required || !ieee80211_rsn_keys_ready(ic, ni))
+		return;
+	if (ni->ni_flags & IEEE80211_NODE_MFP)
+		ni->ni_flags |= IEEE80211_NODE_TXMGMTPROT | IEEE80211_NODE_RXMGMTPROT;
+	ni->ni_assoc_fail = 0;
+	if (!ni->ni_port_valid) {
+		ni->ni_port_valid = 1;
+		MWX_DEV_LOG(sc, "key add complete port valid node_flags=0x%x\n", mn->flags);
+		ieee80211_set_link_state(ic, LINK_STATE_UP);
+	}
 }
 
 void
@@ -2776,8 +2908,20 @@ mwx_setkey_task(void *arg)
 		memset(a, 0, sizeof(*a));
 		sc->sc_setkey_tail = (sc->sc_setkey_tail + 1) %
 		    nitems(sc->sc_setkey_arg);
-		if (valid && gen == sc->sc_assoc_gen && !sc->sc_stopping && !sc->sc_detaching)
-			mt7921_mcu_sta_key_update(sc, ni, &key, gen, kgen);
+		if (valid && ni && gen == sc->sc_assoc_gen && !sc->sc_stopping && !sc->sc_detaching) {
+			mwx_key_completion done = { sc, ni, &key, gen, kgen,
+			    mt7921_mcu_sta_key_update(sc, ni, &key, gen, kgen) };
+			auto *ih = static_cast<pci_intr_handle_t>(sc->sc_ih);
+			if (ih && ih->workloop) {
+				ih->workloop->runAction([](OSObject *, void *p, void *, void *, void *) -> IOReturn {
+					mwx_finish_key_install(*static_cast<mwx_key_completion *>(p));
+					return kIOReturnSuccess;
+				}, ih, &done);
+			} else {
+				mwx_finish_key_install(done);
+			}
+		}
+		explicit_bzero(&key, sizeof(key));
 		if (ni != NULL)
 			ieee80211_release_node(&sc->sc_ic, ni);
 	}
@@ -8239,7 +8383,7 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
 	/*
 	 * Active WCL scans copy up to 4 primary + 6 extended SSID targets
 	 * (Instant Hotspot / hidden SSIDs). Explicit joins without a separate
-	 * scan request probe ic_des_essid and inspect ic_wcl_join_chan first.
+	 * scan request probe ic_des_essid and visit the candidate channels first.
 	 */
 	if (ic->ic_wcl_scan_requested && ic->ic_wcl_scan_active &&
 	    ic->ic_wcl_scan_target_count > 0 &&
@@ -8286,12 +8430,11 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
 	req->ext_ssids_num = (n_ssids > 4) ? (n_ssids - 4) : 0;
 
 #ifdef AIRPORT_WCL
-	unsigned join_chan = 0;
-	if (!ic->ic_wcl_scan_requested && ic->ic_wcl_join_requested &&
-	    ic->ic_wcl_join_chan > 0 && ic->ic_wcl_join_chan <= IEEE80211_CHAN_MAX &&
-	    ic->ic_channels[ic->ic_wcl_join_chan].ic_flags != 0)
-		join_chan = ic->ic_wcl_join_chan;
-	ic->ic_wcl_join_chan = 0;
+	uint8_t join_channels[32];
+	const bool restrict_join = !ic->ic_wcl_scan_requested && ic->ic_wcl_join_requested &&
+	    ic->ic_wcl_candidates.takeScanChannels(join_channels, [ic](unsigned index) {
+		    return index <= IEEE80211_CHAN_MAX && ic->ic_channels[index].ic_flags != 0;
+	    });
 #endif
 
 	/* Prefer-5 GHz mode visits 5 GHz first, so a dual-band SSID's 5 GHz node is known before its 2.4 GHz beacon. */
@@ -8307,10 +8450,9 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
 		if (c->ic_flags == 0)
 			continue;
 #ifdef AIRPORT_WCL
-		if (join_chan) {
-			if (c != &ic->ic_channels[join_chan])
-				continue;
-		} else
+		if (restrict_join && !AirportWCL::scanChannelSelected(join_channels, true,
+		    unsigned(c - ic->ic_channels)))
+			continue;
 #endif
 		/* prefer-5 GHz: pass 0 takes the 5 GHz channels, pass 1 the 2.4 GHz ones */
 		if (from5 && (pass == 0) == IEEE80211_IS_CHAN_2GHZ(c))
@@ -9434,6 +9576,28 @@ static int mwx_split_msdu_offset(const uint8_t *p, size_t size, const uint8_t *r
     return best;
 }
 
+/* RXD group 1 retains the packet number after IV stripping. Its cipher
+ * numbers are distinct from the Connac2 MCU key-install IDs. The caller
+ * validates the length of all enabled descriptor groups before this read. */
+static void
+mwx_rx_security(struct ieee80211_rxinfo *rxi, uint32_t rxd1, const uint8_t *pn)
+{
+	if (!(rxi->rxi_flags & IEEE80211_RXI_HWDEC))
+		return;
+	switch ((rxd1 & MT_RXD1_NORMAL_SEC_MODE_MASK) >> MT_RXD1_NORMAL_SEC_MODE_SHIFT) {
+	case 4:  rxi->rxi_cipher = IEEE80211_CIPHER_CCMP; break;
+	case 10: rxi->rxi_cipher = IEEE80211_CIPHER_CCMP_256; break;
+	case 11: rxi->rxi_cipher = IEEE80211_CIPHER_GCMP; break;
+	case 12: rxi->rxi_cipher = IEEE80211_CIPHER_GCMP_256; break;
+	default: return;
+	}
+	rxi->rxi_pn = 0;
+	for (unsigned octet = 0; octet < 6; ++octet)
+		rxi->rxi_pn |= uint64_t(pn[octet]) << (8 * octet);
+	rxi->rxi_keyid = (rxd1 & MT_RXD1_NORMAL_KEY_ID_MASK) >> MT_RXD1_NORMAL_KEY_ID_SHIFT;
+	rxi->rxi_flags |= IEEE80211_RXI_PN_VALID;
+}
+
 int
 mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
     struct ieee80211_rxinfo *rxi)
@@ -9592,6 +9756,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		rxd += 4;
 	}
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_1) {
+		mwx_rx_security(rxi, rxd1, (const uint8_t *)rxd);
 		rxd += 4;
 	}
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_2) {
@@ -9858,14 +10023,30 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 	rxi->rxi_chan = chfnum;
 
 	if (rxi->rxi_flags & IEEE80211_RXI_HWDEC) {
-		/*
-		 * MT7921/MT7922 firmware decrypts and removes CCMP IV/MIC.
-		 * Leave the protected bit clear so net80211 does not try to
-		 * strip an IV which is no longer present.
-		 */
-		struct ieee80211_frame *wh;
-
-		wh = mtod(m, struct ieee80211_frame *);
+		/* Unicast management RX must use the current AP's pairwise slot.
+		 * Group-addressed management RX is authenticated in software. */
+		if (mbuf_len(m) < sizeof(struct ieee80211_frame))
+			return -EINVAL;
+		struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+		const bool mgmt = (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT;
+		if (ic->ic_bss && (ic->ic_bss->ni_flags & IEEE80211_NODE_MFP) &&
+		    IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid)) {
+			/* Report each descriptor shape only once per association. No
+			 * key material, sequence numbers or packet bytes are logged. */
+			const bool havePn = rxi->rxi_flags & IEEE80211_RXI_PN_VALID;
+			const unsigned seen = 1u << (4 * mgmt + 2 * !!unicast + havePn);
+			if (!(sc->sc_pmf_rx_seen & seen)) {
+				sc->sc_pmf_rx_seen |= seen;
+				MWX_DEV_LOG(sc, "PMF RX mgmt=%u unicast=%u sec=%u group1=%u pn_valid=%u\n",
+				    mgmt, !!unicast,
+				    (rxd1 & MT_RXD1_NORMAL_SEC_MODE_MASK) >> MT_RXD1_NORMAL_SEC_MODE_SHIFT,
+				    !!(rxd1 & MT_RXD1_NORMAL_GROUP_1), havePn);
+			}
+		}
+		if (mgmt &&
+		    (!unicast || !ic->ic_bss || idx != ((struct mwx_node *)ic->ic_bss)->wcid ||
+		    !(rxi->rxi_flags & IEEE80211_RXI_PN_VALID)))
+			return -EINVAL;
 		wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
 	}
 
@@ -10900,15 +11081,19 @@ mt7921_key_to_cipher_id(struct ieee80211_key *k)
 {
 	switch (k->k_cipher) {
 	case IEEE80211_CIPHER_CCMP:
-		 return MCU_CIPHER_AES_CCMP;
+		return MCU_CIPHER_AES_CCMP;
+	case IEEE80211_CIPHER_CCMP_256:
+		return MCU_CIPHER_CCMP_256;
+	case IEEE80211_CIPHER_GCMP:
+		return MCU_CIPHER_GCMP;
+	case IEEE80211_CIPHER_GCMP_256:
+		return MCU_CIPHER_GCMP_256;
 	case IEEE80211_CIPHER_TKIP:
 		return MCU_CIPHER_TKIP;
 	case IEEE80211_CIPHER_WEP40:
 		return MCU_CIPHER_WEP40;
 	case IEEE80211_CIPHER_WEP104:
-		 return MCU_CIPHER_WEP104;
-	case IEEE80211_CIPHER_BIP:
-		return MCU_CIPHER_BIP_CMAC_128;
+		return MCU_CIPHER_WEP104;
 	default:
 		return MCU_CIPHER_NONE;
 	}
@@ -10957,9 +11142,6 @@ mt7921_mcu_sta_key_update(struct mwx_softc *sc, struct ieee80211_node *ni,
 	struct mwx_vif *mvif = &sc->sc_vif;
 	struct mwx_node *mn = (struct mwx_node *)ni;
 	struct mbuf *m;
-	int want_keymask = (MWX_NODE_FLAG_HAVE_PAIRWISE_KEY |
-	    MWX_NODE_FLAG_HAVE_GROUP_KEY);
-	int rv;
 	uint16_t tlvnum = 0, wcid = 0;
 	uint8_t muar_idx = 0;
 
@@ -11006,75 +11188,7 @@ mt7921_mcu_sta_key_update(struct mwx_softc *sc, struct ieee80211_node *ni,
 		return ECANCELED;
 	}
 
-	rv = mwx_mcu_send_mbuf_wait(sc, MCU_UNI_CMD_STA_REC_UPDATE, m);
-	if (rv != 0)
-		return rv;
-
-	auto commitKey = [](struct mwx_softc *sc, struct ieee80211_node *ni,
-	    struct mwx_node *mn, struct ieee80211_key *k, uint16_t wcid,
-	    int want_keymask, uint32_t expected_gen, uint32_t expected_key_gen,
-	    int isGroup, unsigned kid) {
-		if (expected_gen != sc->sc_assoc_gen ||
-		    expected_key_gen != __atomic_load_n(&mn->key_gen[isGroup][kid], __ATOMIC_ACQUIRE) ||
-		    sc->sc_stopping || sc->sc_detaching ||
-		    ni != sc->sc_ic.ic_bss || sc->sc_ic.ic_state != IEEE80211_S_RUN) {
-			MWX_DEV_LOG(sc,
-			    "key add ignored stale gen=%u/%u kgen=%u/%u state=%d\n",
-			    expected_gen, sc->sc_assoc_gen, expected_key_gen,
-			    __atomic_load_n(&mn->key_gen[isGroup][kid], __ATOMIC_ACQUIRE),
-			    sc->sc_ic.ic_state);
-			return;
-		}
-		MWX_DEV_LOG(sc,
-		    "key add done id=%d flags=0x%x cipher=%d wcid=%u node_flags_before=0x%x\n",
-		    k->k_id, k->k_flags, k->k_cipher, wcid, mn->flags);
-
-		/* Keep track of added keys to trigger link up when all are done. */
-		if (isGroup)
-			mn->flags |= MWX_NODE_FLAG_HAVE_GROUP_KEY;
-		else
-			mn->flags |= MWX_NODE_FLAG_HAVE_PAIRWISE_KEY;
-
-		if ((mn->flags & want_keymask) == want_keymask) {
-			DPRINTF("marking port %s valid\n", ether_sprintf(ni->ni_macaddr));
-			MWX_DEV_LOG(sc,
-			    "key add complete port valid mac=%s node_flags=0x%x\n",
-			    ether_sprintf(ni->ni_macaddr), mn->flags);
-			if (ni->ni_flags & IEEE80211_NODE_MFP)
-				ni->ni_flags |= IEEE80211_NODE_TXMGMTPROT;
-			ni->ni_port_valid = 1;
-			ieee80211_set_link_state(&sc->sc_ic, LINK_STATE_UP);
-		}
-	};
-
-	struct KeyCommitCtx {
-		struct mwx_softc *sc;
-		struct ieee80211_node *ni;
-		struct mwx_node *mn;
-		struct ieee80211_key *k;
-		uint16_t wcid;
-		int want_keymask;
-		uint32_t expected_gen;
-		uint32_t expected_key_gen;
-		int isGroup;
-		unsigned kid;
-		decltype(commitKey) *fn;
-	} ctx = { sc, ni, mn, k, wcid, want_keymask, expected_gen, expected_key_gen,
-	    isGroup, kid, &commitKey };
-	auto *ih = static_cast<pci_intr_handle_t>(sc->sc_ih);
-	if (ih && ih->workloop) {
-		ih->workloop->runAction([](OSObject *, void *p, void *, void *, void *) -> IOReturn {
-			auto *c = static_cast<KeyCommitCtx *>(p);
-			(*c->fn)(c->sc, c->ni, c->mn, c->k, c->wcid, c->want_keymask,
-			    c->expected_gen, c->expected_key_gen, c->isGroup, c->kid);
-			return kIOReturnSuccess;
-		}, ih, &ctx);
-	} else {
-		commitKey(sc, ni, mn, k, wcid, want_keymask, expected_gen,
-		    expected_key_gen, isGroup, kid);
-	}
-
-	return 0;
+	return mwx_mcu_send_mbuf_wait(sc, MCU_UNI_CMD_STA_REC_UPDATE, m);
 }
 
 void
@@ -15128,42 +15242,24 @@ MtkMwx::debugPoll()
 	 * poll, up to three times.
 	 */
 	{
-		static int retry_state = -1, retries = 0;
-		static uint8_t last_peer[IEEE80211_ADDR_LEN] = {0};
-
-		if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_mgt_timer != 0 &&
-		    (ic->ic_state == IEEE80211_S_AUTH ||
-		    ic->ic_state == IEEE80211_S_ASSOC)) {
-			if (retry_state != ic->ic_state ||
-			    (ic->ic_bss && memcmp(last_peer, ic->ic_bss->ni_macaddr, IEEE80211_ADDR_LEN) != 0)) {
-				retry_state = ic->ic_state;
-				if (ic->ic_bss)
-					memcpy(last_peer, ic->ic_bss->ni_macaddr, IEEE80211_ADDR_LEN);
-				retries = 0;
-			} else if (retries < 3) {
-				retries++;
-				MWX_DEV_LOG(sc, "%s retry %d to %s\n",
-				    ic->ic_state == IEEE80211_S_AUTH ?
-				    "AUTH" : "ASSOC", retries,
-				    ether_sprintf(ic->ic_bss->ni_macaddr));
-				if (ic->ic_state == IEEE80211_S_AUTH)
-					IEEE80211_SEND_MGMT(ic, ic->ic_bss,
-					    IEEE80211_FC0_SUBTYPE_AUTH, 1);
-				else
-					IEEE80211_SEND_MGMT(ic, ic->ic_bss,
-					    IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
+		auto &retry = sc->sc_mgmt_retry;
+		switch (retry.next(ic, sc->sc_assoc_gen)) {
+		case mwx_mgmt_retry::Wait:
+			break;
+		case mwx_mgmt_retry::Send:
+			MWX_DEV_LOG(sc, "mgmt retry %u type=0x%x seq=%u\n",
+			    retry.attempts, retry.type, retry.seq);
+			IEEE80211_SEND_MGMT(ic, ic->ic_bss, retry.type, retry.seq);
+			break;
+		case mwx_mgmt_retry::Exhausted:
+			if (ic->ic_state == IEEE80211_S_AUTH && ic->ic_ft.phase == FT_AUTHENTICATING) {
+				MWX_DEV_LOG(sc, "FT authentication timeout, restarting SAE\n");
+				ieee80211_ft_rx_auth(ic, ic->ic_bss, NULL, 0, IEEE80211_STATUS_UNSPECIFIED);
 			} else {
-				MWX_DEV_LOG(sc, "retries exhausted for %s in state %d, resetting to S_INIT\n",
-				    ic->ic_bss ? ether_sprintf(ic->ic_bss->ni_macaddr) : "none", ic->ic_state);
+				MWX_DEV_LOG(sc, "management retries exhausted in state %d\n", ic->ic_state);
 				ieee80211_new_state(ic, IEEE80211_S_INIT, -1);
-				retries = 0;
-				retry_state = -1;
-				memset(last_peer, 0, sizeof(last_peer));
 			}
-		} else {
-			retries = 0;
-			retry_state = -1;
-			memset(last_peer, 0, sizeof(last_peer));
+			break;
 		}
 	}
 

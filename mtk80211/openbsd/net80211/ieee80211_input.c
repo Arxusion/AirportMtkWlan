@@ -137,10 +137,8 @@ void    ieee80211_recv_delba(struct ieee80211com *, mbuf_t,
                              struct ieee80211_node *);
 void    ieee80211_recv_sa_query_req(struct ieee80211com *, mbuf_t,
                                     struct ieee80211_node *);
-#ifndef IEEE80211_STA_ONLY
 void    ieee80211_recv_sa_query_resp(struct ieee80211com *, mbuf_t,
                                      struct ieee80211_node *);
-#endif
 void    ieee80211_recv_action(struct ieee80211com *, mbuf_t,
                               struct ieee80211_node *);
 #ifndef IEEE80211_STA_ONLY
@@ -184,62 +182,61 @@ ieee80211_input_hwdecrypt(struct ieee80211com *ic, struct ieee80211_node *ni,
    uint64_t pn, *prsc;
    int hdrlen;
 
-   k = ieee80211_get_rxkey(ic, m, ni);
-   if (k == NULL)
-       return NULL;
-
    wh = mtod(m, struct ieee80211_frame *);
    hdrlen = ieee80211_get_hdrlen(wh);
-
-   /*
-    * Update the last-seen packet number (PN) for drivers using hardware
-    * crypto offloading. This cannot be done by drivers because A-MPDU
-    * reordering needs to occur before a valid lower bound can be
-    * determined for the PN. Drivers will read the PN we write here and
-    * are expected to discard replayed frames based on it.
-    * Drivers are expected to leave the IV of decrypted frames intact
-    * so we can update the last-seen PN and strip the IV here.
-    */
+   const bool mgmt = (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT;
+   if (!(wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
+       /* Hardware stripped IV/MIC. Never interpret plaintext as a Key ID. */
+       if (!(rxi->rxi_flags & IEEE80211_RXI_PN_VALID))
+           return (mgmt || (ni->ni_flags & IEEE80211_NODE_MFP)) ? NULL : m;
+       if (rxi->rxi_keyid > 3 || !ieee80211_is_aes_cipher(rxi->rxi_cipher))
+           return NULL;
+       if (IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+           if (mgmt)
+               return NULL;
+           k = &ic->ic_nw_keys[rxi->rxi_keyid];
+           if (!(k->k_flags & IEEE80211_KEY_GROUP))
+               return NULL;
+       } else
+           k = &ni->ni_pairwise_key;
+       if (k->k_id != rxi->rxi_keyid || k->k_cipher != rxi->rxi_cipher ||
+           (k->k_flags & IEEE80211_KEY_PENDING))
+           return NULL;
+       const unsigned tid = ieee80211_has_qos(wh) ?
+           ieee80211_get_qos(wh) & IEEE80211_QOS_TID : 0;
+       prsc = mgmt ? &k->k_mgmt_rsc : &k->k_rsc[tid];
+       pn = rxi->rxi_pn;
+       if (!pn || pn < *prsc || (pn == *prsc &&
+           (mgmt || !(rxi->rxi_flags & IEEE80211_RXI_HWDEC_SAME_PN)))) {
+           ic->ic_stats.is_ccmp_replays++;
+           return NULL;
+       }
+       *prsc = pn;
+       return m;
+   }
+   k = ieee80211_get_rxkey(ic, m, ni);
+   if (!k || (k->k_flags & IEEE80211_KEY_PENDING) ||
+       (mgmt && !ieee80211_is_aes_cipher(k->k_cipher)) ||
+       mbuf_len(m) < hdrlen + IEEE80211_CCMP_HDRLEN)
+       return NULL;
    switch (k->k_cipher) {
    case IEEE80211_CIPHER_CCMP:
-       if (!(wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
-           /*
-            * If the protected bit is clear then hardware has
-            * stripped the IV and we must trust that it handles
-            * replay detection correctly.
-            */
-           break;
+   case IEEE80211_CIPHER_CCMP_256:
+   case IEEE80211_CIPHER_GCMP:
+   case IEEE80211_CIPHER_GCMP_256:
+       if (ieee80211_ccmp_get_pn(&pn, &prsc, m, k))
+           return NULL;
+       if (!pn || pn < *prsc || (pn == *prsc &&
+           (mgmt || !(rxi->rxi_flags & IEEE80211_RXI_HWDEC_SAME_PN)))) {
+           ic->ic_stats.is_ccmp_replays++;
+           return NULL;
        }
-           if (ieee80211_ccmp_get_pn(&pn, &prsc, m, k) != 0)
-               return NULL;
-           if (rxi->rxi_flags & IEEE80211_RXI_HWDEC_SAME_PN) {
-               if (pn < *prsc) {
-                   ic->ic_stats.is_ccmp_replays++;
-                   return NULL;
-               }
-           } else if (pn <= *prsc) {
-               ic->ic_stats.is_ccmp_replays++;
-               return NULL;
-           }
-
-       /* Update last-seen packet number. */
        *prsc = pn;
-
-       /* Clear Protected bit and strip IV. */
        wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
        memmove(mtod(m, caddr_t) + IEEE80211_CCMP_HDRLEN, wh, hdrlen);
        mbuf_adj(m, IEEE80211_CCMP_HDRLEN);
-       /* Drivers are expected to strip the MIC. */
        break;
     case IEEE80211_CIPHER_TKIP:
-       if (!(wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
-           /*
-            * If the protected bit is clear then hardware has
-            * stripped the IV and we must trust that it handles
-            * replay detection correctly.
-            */
-           break;
-       }
        if (ieee80211_tkip_get_tsc(&pn, &prsc, m, k) != 0)
            return NULL;
 
@@ -641,8 +638,7 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                         }
                     }
                 } else {
-                    m = ieee80211_input_hwdecrypt(ic, ni, m, rxi);
-                    if (m == NULL)
+                    if (!ieee80211_input_hwdecrypt(ic, ni, m, rxi))
                         goto err;
                 }
                 wh = mtod(m, struct ieee80211_frame *);
@@ -690,30 +686,53 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                 }
             }
             
-            if (ni->ni_flags & IEEE80211_NODE_RXMGMTPROT) {
-                /* MMPDU protection is on for Rx */
-                if (subtype == IEEE80211_FC0_SUBTYPE_DISASSOC ||
-                    subtype == IEEE80211_FC0_SUBTYPE_DEAUTH ||
-                    subtype == IEEE80211_FC0_SUBTYPE_ACTION) {
-                    if (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
-                        !(wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
-                        /* unicast mgmt not encrypted */
+            {
+                const bool hw = rxi->rxi_flags & IEEE80211_RXI_HWDEC;
+                const bool protectedFrame = hw || (wh->i_fc[1] & IEEE80211_FC1_PROTECTED);
+                const bool group = IEEE80211_IS_MULTICAST(wh->i_addr1);
+                uint8_t category = 0;
+                if (subtype == IEEE80211_FC0_SUBTYPE_ACTION && !protectedFrame &&
+                    mbuf_copydata(m, hdrlen, 1, &category))
+                    goto out;
+                const bool robust = ieee80211_robust_mgmt(subtype, category, protectedFrame);
+                if (robust && ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss &&
+                    (ic->ic_bss->ni_flags & IEEE80211_NODE_RXMGMTPROT) && ni != ic->ic_bss)
+                    goto out;
+                if (robust && (ni->ni_flags & IEEE80211_NODE_RXMGMTPROT)) {
+                    if (ic->ic_opmode == IEEE80211_M_STA &&
+                        (ni != ic->ic_bss || !IEEE80211_ADDR_EQ(wh->i_addr2, ni->ni_bssid) ||
+                         !IEEE80211_ADDR_EQ(wh->i_addr3, ni->ni_bssid) ||
+                         (!group && !IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr))))
+                        goto out;
+                    if (!group && !protectedFrame) {
+                        /* Class 2/3 errors may indicate that the AP lost state.
+                         * Query over the current SA, never act on the plain frame. */
+                        uint8_t reason[2];
+                        if (ic->ic_opmode == IEEE80211_M_STA && ni->ni_port_valid &&
+                            !(ni->ni_flags & IEEE80211_NODE_SA_QUERY) &&
+                            (subtype == IEEE80211_FC0_SUBTYPE_DISASSOC ||
+                             subtype == IEEE80211_FC0_SUBTYPE_DEAUTH) &&
+                            !mbuf_copydata(m, hdrlen, sizeof(reason), reason) &&
+                            (LE_READ_2(reason) == IEEE80211_REASON_NOT_AUTHED ||
+                             LE_READ_2(reason) == IEEE80211_REASON_NOT_ASSOCED))
+                            ieee80211_sa_query_request(ic, ni);
                         goto out;
                     }
-                    /* do software decryption */
-                    m = ieee80211_decrypt(ic, m, ni);
-                    if (m == NULL) {
-                        /* XXX stats */
+                    if (group && protectedFrame)
                         goto out;
+                    if (hw) {
+                        if (!ieee80211_input_hwdecrypt(ic, ni, m, rxi))
+                            goto out;
+                    } else {
+                        m = ieee80211_decrypt(ic, m, ni);
+                        if (!m)
+                            goto out;
                     }
                     wh = mtod(m, struct ieee80211_frame *);
-                }
-            } else if ((ic->ic_flags & IEEE80211_F_RSNON) &&
-                       (wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
-                /* encrypted but MMPDU Rx protection off for TA */
-                goto out;
+                } else if ((ic->ic_flags & IEEE80211_F_RSNON) && protectedFrame)
+                    goto out;
             }
-            
+
 #if NBPFILTER > 0
             if (bpf_mtap(ic->ic_rawbpf, m, BPF_DIRECTION_IN) != 0) {
                 /*
@@ -1508,8 +1527,13 @@ ieee80211_parse_rsn_cipher(const u_int8_t selector[4])
                 return IEEE80211_CIPHER_CCMP;
             case 5:    /* WEP-104 */
                 return IEEE80211_CIPHER_WEP104;
-            case 6:    /* BIP */
-                return IEEE80211_CIPHER_BIP;
+            case 6: return IEEE80211_CIPHER_BIP;
+            case 8: return IEEE80211_CIPHER_GCMP;
+            case 9: return IEEE80211_CIPHER_GCMP_256;
+            case 10: return IEEE80211_CIPHER_CCMP_256;
+            case 11: return IEEE80211_CIPHER_BIP_GMAC;
+            case 12: return IEEE80211_CIPHER_BIP_GMAC_256;
+            case 13: return IEEE80211_CIPHER_BIP_CMAC_256;
         }
     }
     return IEEE80211_CIPHER_NONE;    /* ignore unknown ciphers */
@@ -1582,44 +1606,46 @@ ieee80211_parse_rsn_body(struct ieee80211com *ic, const u_int8_t *frm,
     rsn->rsn_npmkids = 0;
     
     /* read Group Data Cipher Suite field */
-    if (frm + 4 > efrm)
-        return 0;
+    if (efrm - frm < 4)
+        return frm == efrm ? 0 : IEEE80211_STATUS_IE_INVALID;
     rsn->rsn_groupcipher = ieee80211_parse_rsn_cipher(frm);
     if (rsn->rsn_groupcipher == IEEE80211_CIPHER_NONE ||
         rsn->rsn_groupcipher == IEEE80211_CIPHER_USEGROUP ||
-        rsn->rsn_groupcipher == IEEE80211_CIPHER_BIP)
+        ieee80211_is_bip_cipher(rsn->rsn_groupcipher))
         return IEEE80211_STATUS_BAD_GROUP_CIPHER;
     frm += 4;
     
     /* read Pairwise Cipher Suite Count field */
-    if (frm + 2 > efrm)
-        return 0;
+    if (efrm - frm < 2)
+        return frm == efrm ? 0 : IEEE80211_STATUS_IE_INVALID;
     m = rsn->rsn_nciphers = LE_READ_2(frm);
     frm += 2;
     
     /* read Pairwise Cipher Suite List */
-    if (frm + m * 4 > efrm)
+    if (m == 0 || m > (efrm - frm) / 4)
         return IEEE80211_STATUS_IE_INVALID;
     rsn->rsn_ciphers = IEEE80211_CIPHER_NONE;
     while (m-- > 0) {
         rsn->rsn_ciphers |= ieee80211_parse_rsn_cipher(frm);
         frm += 4;
     }
+    if (rsn->rsn_ciphers & IEEE80211_BIP_CIPHERS)
+        return IEEE80211_STATUS_BAD_PAIRWISE_CIPHER;
     if (rsn->rsn_ciphers & IEEE80211_CIPHER_USEGROUP) {
         if (rsn->rsn_ciphers != IEEE80211_CIPHER_USEGROUP)
             return IEEE80211_STATUS_BAD_PAIRWISE_CIPHER;
-        if (rsn->rsn_groupcipher == IEEE80211_CIPHER_CCMP)
+        if (ieee80211_is_aes_cipher(rsn->rsn_groupcipher))
             return IEEE80211_STATUS_BAD_PAIRWISE_CIPHER;
     }
     
     /* read AKM Suite List Count field */
-    if (frm + 2 > efrm)
-        return 0;
+    if (efrm - frm < 2)
+        return frm == efrm ? 0 : IEEE80211_STATUS_IE_INVALID;
     n = rsn->rsn_nakms = LE_READ_2(frm);
     frm += 2;
     
     /* read AKM Suite List */
-    if (frm + n * 4 > efrm)
+    if (n == 0 || n > (efrm - frm) / 4)
         return IEEE80211_STATUS_IE_INVALID;
     rsn->rsn_akms = IEEE80211_AKM_NONE;
     while (n-- > 0) {
@@ -1628,19 +1654,22 @@ ieee80211_parse_rsn_body(struct ieee80211com *ic, const u_int8_t *frm,
     }
     
     /* read RSN Capabilities field */
-    if (frm + 2 > efrm)
-        return 0;
+    if (efrm - frm < 2)
+        return frm == efrm ? 0 : IEEE80211_STATUS_IE_INVALID;
     rsn->rsn_caps = LE_READ_2(frm);
     frm += 2;
+    if ((rsn->rsn_caps & (IEEE80211_RSNCAP_MFPC | IEEE80211_RSNCAP_MFPR)) ==
+        IEEE80211_RSNCAP_MFPR)
+        return IEEE80211_STATUS_IE_INVALID;
     
     /* read PMKID Count field */
-    if (frm + 2 > efrm)
-        return 0;
+    if (efrm - frm < 2)
+        return frm == efrm ? 0 : IEEE80211_STATUS_IE_INVALID;
     s = rsn->rsn_npmkids = LE_READ_2(frm);
     frm += 2;
     
     /* read PMKID List */
-    if (frm + s * IEEE80211_PMKID_LEN > efrm)
+    if (s > (efrm - frm) / IEEE80211_PMKID_LEN)
         return IEEE80211_STATUS_IE_INVALID;
     if (s != 0) {
         rsn->rsn_pmkids = frm;
@@ -1648,10 +1677,10 @@ ieee80211_parse_rsn_body(struct ieee80211com *ic, const u_int8_t *frm,
     }
     
     /* read Group Management Cipher Suite field */
-    if (frm + 4 > efrm)
-        return 0;
+    if (efrm - frm < 4)
+        return frm == efrm ? 0 : IEEE80211_STATUS_IE_INVALID;
     rsn->rsn_groupmgmtcipher = ieee80211_parse_rsn_cipher(frm);
-    if (rsn->rsn_groupmgmtcipher != IEEE80211_CIPHER_BIP)
+    if (!ieee80211_is_bip_cipher(rsn->rsn_groupmgmtcipher))
         return IEEE80211_STATUS_BAD_GROUP_CIPHER;
     
     return IEEE80211_STATUS_SUCCESS;
@@ -1705,11 +1734,13 @@ ieee80211_save_ie(const u_int8_t *frm, u_int8_t **ie)
 int
 ieee80211_save_ie_tlv(const u_int8_t *frm, u_int8_t **ie, uint32_t *accept_len, uint32_t len)
 {
-    int olen = *accept_len;
-    
-    if (*ie == NULL || olen != len) {
-        if (*ie != NULL && *accept_len > 0)
+    if (!len || *ie == NULL || *accept_len != len) {
+        if (*ie != NULL)
             free(*ie);
+        *ie = NULL;
+        *accept_len = 0;
+        if (!len)
+            return 0;
         *ie = (u_int8_t *)malloc(len, 1, 1);
         if (*ie == NULL)
             return ENOMEM;
@@ -1717,6 +1748,16 @@ ieee80211_save_ie_tlv(const u_int8_t *frm, u_int8_t **ie, uint32_t *accept_len, 
     *accept_len = len;
     memcpy(*ie, frm, len);
     return 0;
+}
+
+static bool
+ieee80211_rates_have_selector(const uint8_t *rates, uint8_t selector)
+{
+    if (rates)
+        for (unsigned i = 0; i < rates[1]; ++i)
+            if (rates[i + 2] == selector)
+                return true;
+    return false;
 }
 
 /*-
@@ -1744,6 +1785,7 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     const u_int8_t *frm, *efrm;
     const u_int8_t *tstamp, *ssid, *rates, *xrates, *edcaie, *wmmie;
     const u_int8_t *rsnie, *wpaie, *htcaps, *htop;
+    const u_int8_t *rsnxe = NULL;
     const uint8_t *csa;
     const uint8_t *vhtcap;
     const uint8_t *vhtopmode;
@@ -1800,10 +1842,10 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     chan = bchan;
     erp = 0;
     dtim_count = dtim_period = 0;
-    while (frm + 2 <= efrm) {
-        if (frm + 2 + frm[1] > efrm) {
+    while (frm != efrm) {
+        if (efrm - frm < 2 || efrm - frm < 2 + frm[1]) {
             ic->ic_stats.is_rx_elem_toosmall++;
-            break;
+            return;
         }
         switch (frm[0]) {
             case IEEE80211_ELEMID_SSID:
@@ -1842,9 +1884,19 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                 vhtopmode = frm;
                 break;
             case IEEE80211_ELEMID_RSN:
+                if (rsnie)
+                    return;
                 rsnie = frm;
                 break;
+            case IEEE80211_ELEMID_RSNXE:
+                /* Low nibble encodes the number of capability octets minus one. */
+                if (rsnxe || !frm[1] || frm[1] != 1 + (frm[2] & 15))
+                    return;
+                rsnxe = frm;
+                break;
             case IEEE80211_ELEMID_MDE:
+                if (mde || frm[1] != 3)
+                    return;
                 mde = frm;
                 break;
             case IEEE80211_ELEMID_EDCAPARMS:
@@ -1876,6 +1928,7 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                 }
                 break;
             case IEEE80211_ELEMID_EXTENSION:
+                if (!frm[1]) break;
                 switch (frm[2]) {
                     case IEEE80211_ELEMID_EXT_HE_MU_EDCA:
                         break;
@@ -2125,12 +2178,15 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         (ic->ic_flags & IEEE80211_F_BGSCAN)) {
         struct ieee80211_rsnparams rsn, wpa;
         
-#ifdef AIRPORT_WCL
-        uint32_t tlv_len = (mtod(m, u_int8_t *) + mbuf_len(m)) - (u_int8_t *)&wh[1] - 8 - 2 - 2;
-#else
-        uint32_t tlv_len = (mtod(m, u_int8_t *) + mbuf_len(m)) - (u_int8_t *)&wh[1] + 1 - 8 - 2 - 2;
-#endif
-        ieee80211_save_ie_tlv(((u_int8_t *)&wh[1]) + 8 + 2 + 2, &ni->ni_rsnie_tlv, &ni->ni_rsnie_tlv_len, tlv_len);
+        const uint8_t *tlv = (const uint8_t *)&wh[1] + 12;
+        ieee80211_save_ie_tlv(tlv, &ni->ni_rsnie_tlv, &ni->ni_rsnie_tlv_len, efrm - tlv);
+        memset(ni->ni_rsnxe, 0, sizeof(ni->ni_rsnxe));
+        if (rsnxe)
+            memcpy(ni->ni_rsnxe, rsnxe, 2 + rsnxe[1]);
+        /* The H2E-only membership selector is a basic rate value of 123. */
+        const unsigned selector = IEEE80211_RATE_BASIC | 123;
+        ni->ni_sae_h2e_only = ieee80211_rates_have_selector(rates, selector) ||
+            ieee80211_rates_have_selector(xrates, selector);
         ni->ni_rsnprotos = IEEE80211_PROTO_NONE;
         ni->ni_supported_rsnprotos = IEEE80211_PROTO_NONE;
         ni->ni_rsnakms = 0;
@@ -2384,13 +2440,43 @@ ieee80211_recv_auth(struct ieee80211com *ic, mbuf_t m,
     algo   = LE_READ_2(frm); frm += 2;
     seq    = LE_READ_2(frm); frm += 2;
     status = LE_READ_2(frm); frm += 2;
+#ifdef AIRPORT_WCL
+    // A previous candidate can answer after its replacement scan was queued.
+    if (ic->ic_opmode == IEEE80211_M_STA && !ic->ic_wcl_join_requested)
+        return;
+    if (ic->ic_wcl_candidates.count > 1 &&
+        (!ic->ic_bss || !IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr) ||
+         !IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid) ||
+         !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid) ||
+         !ic->ic_wcl_candidates.current(wh->i_addr2)))
+        return;
+#endif
     DPRINTF(("auth %d seq %d from %s\n", algo, seq,
              ether_sprintf((u_int8_t *)wh->i_addr2)));
     
-    if (algo == IEEE80211_AUTH_ALG_SAE) {
-        ieee80211_sae_rx_auth(ic, m, ni, seq, status);
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_state == IEEE80211_S_AUTH &&
+        ic->ic_bss && ieee80211_is_sae_akm((enum ieee80211_akm)ic->ic_bss->ni_rsnakms)) {
+        if (!IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr) ||
+            !IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid) ||
+            !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid))
+            return;
+        if (ic->ic_ft.phase == FT_AUTHENTICATING) {
+            if (algo == IEEE80211_AUTH_ALG_FT && seq == 2)
+                ieee80211_ft_rx_auth(ic, ic->ic_bss, frm, mbuf_len(m) - sizeof(*wh) - 6, status);
+        } else if (algo == IEEE80211_AUTH_ALG_SAE) {
+            ieee80211_sae_rx_auth(ic, m, ic->ic_bss, seq, status);
+#ifdef AIRPORT_WCL
+            // Token and group retries remain inside SAE. Only a terminal
+            // rejection leaves the exchange in SAE_STATE_NOTHING.
+            if (ic->ic_wcl_candidates.count > 1 && ic->ic_bss && ic->ic_bss->ni_sae &&
+                ic->ic_bss->ni_sae->state == SAE_STATE_NOTHING)
+                ieee80211_wcl_candidate_failed(ic, ic->ic_assoc_status);
+#endif
+        }
         return;
     }
+    if (algo == IEEE80211_AUTH_ALG_SAE)
+        return;
 
     /* only "open" auth mode is supported */
     if (algo != IEEE80211_AUTH_ALG_OPEN) {
@@ -2409,6 +2495,11 @@ ieee80211_recv_auth(struct ieee80211com *ic, mbuf_t m,
     }
     ic->ic_deauth_reason = IEEE80211_REASON_UNSPECIFIED;
     ic->ic_assoc_status = 0xffff;
+#ifdef AIRPORT_WCL
+    // Both source addresses were checked against this selected peer above.
+    if (ic->ic_wcl_candidates.count > 1)
+        ni = ic->ic_bss;
+#endif
     ieee80211_auth_open(ic, wh, ni, rxi, seq, status);
 }
 
@@ -2794,17 +2885,29 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     wh = mtod(m, struct ieee80211_frame *);
+    if (!ic->ic_bss || !IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr) ||
+        !IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid) ||
+        !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid))
+        return;
+    ni = ic->ic_bss;
     frm = (const u_int8_t *)&wh[1];
     efrm = mtod(m, u_int8_t *) + mbuf_len(m);
     
     capinfo = LE_READ_2(frm); frm += 2;
     status =  LE_READ_2(frm); frm += 2;
 
+#ifdef AIRPORT_WCL
+    if (!ic->ic_wcl_join_requested ||
+        (ic->ic_wcl_candidates.count > 1 && !ic->ic_wcl_candidates.current(ni->ni_bssid)))
+        return;
+#endif
     ic->ic_assoc_status = status;
 #ifdef AIRPORT_WCL
-    /* WCL consumes ASSOC_DONE only once RUN firmware setup succeeds, or immediately on failure. */
-    if (status != IEEE80211_STATUS_SUCCESS && ic->ic_event_handler) {
-        (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_ASSOC_DONE, NULL);
+    /* Complete WCL only after RUN succeeds or no alternative remains. */
+    if (status != IEEE80211_STATUS_SUCCESS && !ieee80211_wcl_candidate_failed(ic, status) &&
+        ic->ic_event_handler) {
+        ieee80211_wcl_assoc_result result(ic, ni, status);
+        (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_ASSOC_DONE, &result);
     }
 #else
     if (status == IEEE80211_STATUS_SUCCESS) {
@@ -2826,6 +2929,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     associd = LE_READ_2(frm); frm += 2;
+    const uint8_t *assocIE = frm;
     
     rates = xrates = edcaie = wmmie = htcaps = htop = vhtcap = vhtopmode = hecap = heopmode = mde = NULL;
     while (frm + 2 <= efrm) {
@@ -2869,6 +2973,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
                 }
                 break;
             case IEEE80211_ELEMID_EXTENSION:
+                if (!frm[1]) break;
                 switch (frm[2]) {
                     case IEEE80211_ELEMID_EXT_HE_MU_EDCA:
                         break;
@@ -2908,6 +3013,15 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     ni->ni_capinfo = capinfo;
+    if (ni->ni_rsnakms == IEEE80211_AKM_FT_SAE &&
+        !ieee80211_ft_assoc_response(ic, ni, assocIE, efrm - assocIE, reassoc)) {
+        ic->ic_assoc_status = IEEE80211_STATUS_IE_INVALID;
+        ic->ic_stats.is_rx_auth_fail++;
+#ifdef AIRPORT_WCL
+        ieee80211_wcl_candidate_failed(ic, ic->ic_assoc_status);
+#endif
+        return;
+    }
     ni->ni_associd = associd;
     if (edcaie != NULL || wmmie != NULL) {
         /* force update of EDCA parameters */
@@ -2998,7 +3112,8 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
         /* XXX ic->ic_mgt_timer = 5; */
         if (reassoc) {
             /* AP starts a fresh 4-way handshake on (re)association; drop stale pairwise protection so EAPOL M1 is not rejected as unencrypted. */
-            ni->ni_flags &= ~(IEEE80211_NODE_TXRXPROT | IEEE80211_NODE_TXMGMTPROT);
+            ni->ni_flags &= ~(IEEE80211_NODE_TXRXPROT | IEEE80211_NODE_TXMGMTPROT |
+                IEEE80211_NODE_RXMGMTPROT | IEEE80211_NODE_SA_QUERY);
             ni->ni_port_valid = 0;
             ni->ni_replaycnt_ok = 0;
             if (ic->ic_delete_key != NULL)
@@ -3036,6 +3151,19 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
     reason = LE_READ_2(frm);
 
     XYLog("Deauth received, reason %d\n", reason);
+#ifdef AIRPORT_WCL
+    if (ic->ic_wcl_candidates.count > 1) {
+        if (!ic->ic_bss || (!(wh->i_addr1[0] & 1) && !IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr)) ||
+            !IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid) ||
+            !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid) ||
+            !ic->ic_wcl_candidates.current(wh->i_addr2))
+            return;
+        if (ieee80211_wcl_candidate_failed(ic, IEEE80211_STATUS_UNSPECIFIED)) {
+            ic->ic_stats.is_rx_deauth++;
+            return;
+        }
+    }
+#endif
     ic->ic_deauth_reason = reason;
     if (ic->ic_event_handler) {
         (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
@@ -3547,17 +3675,14 @@ ieee80211_recv_sa_query_req(struct ieee80211com *ic, mbuf_t m,
     wh = mtod(m, struct ieee80211_frame *);
     frm = (const u_int8_t *)&wh[1];
     
-    /* MLME-SAQuery.indication */
-    
-    /* save Transaction Identifier for SA Query Response */
-    ni->ni_sa_query_trid = LE_READ_2(&frm[2]);
-    
-    /* MLME-SAQuery.response */
+    /* Echo the peer's transaction without overwriting our outstanding IDs. */
+    if (!(ni->ni_flags & IEEE80211_NODE_RXMGMTPROT) ||
+        IEEE80211_IS_MULTICAST(wh->i_addr1))
+        return;
     IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_SA_QUERY,
-                          IEEE80211_ACTION_SA_QUERY_RESP, 0);
+                          IEEE80211_ACTION_SA_QUERY_RESP, LE_READ_2(frm + 2));
 }
 
-#ifndef IEEE80211_STA_ONLY
 /*-
  * SA Query Response frame format:
  * [1] Category
@@ -3584,16 +3709,18 @@ ieee80211_recv_sa_query_resp(struct ieee80211com *ic, mbuf_t m,
     wh = mtod(m, struct ieee80211_frame *);
     frm = (const u_int8_t *)&wh[1];
     
-    /* check that Transaction Identifier matches */
-    if (ni->ni_sa_query_trid != LE_READ_2(&frm[2])) {
-        DPRINTF(("transaction identifier does not match\n"));
+    if (!(ni->ni_flags & IEEE80211_NODE_RXMGMTPROT) ||
+        IEEE80211_IS_MULTICAST(wh->i_addr1))
         return;
+    for (int i = 0; i < ni->ni_sa_query_count; ++i) {
+        if (ni->ni_sa_query_trid[i] == LE_READ_2(frm + 2)) {
+            timeout_del(&ni->ni_sa_query_to);
+            ni->ni_flags &= ~IEEE80211_NODE_SA_QUERY;
+            ni->ni_sa_query_count = 0;
+            break;
+        }
     }
-    /* MLME-SAQuery.confirm */
-    timeout_del(&ni->ni_sa_query_to);
-    ni->ni_flags &= ~IEEE80211_NODE_SA_QUERY;
 }
-#endif
 
 /*-
  * Action frame format:
@@ -3633,11 +3760,9 @@ ieee80211_recv_action(struct ieee80211com *ic, mbuf_t m,
                 case IEEE80211_ACTION_SA_QUERY_REQ:
                     ieee80211_recv_sa_query_req(ic, m, ni);
                     break;
-#ifndef IEEE80211_STA_ONLY
                 case IEEE80211_ACTION_SA_QUERY_RESP:
                     ieee80211_recv_sa_query_resp(ic, m, ni);
                     break;
-#endif
             }
             break;
         default:
