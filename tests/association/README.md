@@ -28,3 +28,14 @@ The test captures the bytes passed to `postMessage` for both Airport targets. It
 `WCLJoinManager::authAssocCompleteEventHandler` accepts a 28-byte `apple80211_assoc_event`. `WCLJoinRequest::updateAuthAssocStatus` matches the BSSID and consumes the optional authentication pair and the association pair. `WCLJoinManager::sendWCLJoinDone` later constructs a separate 16-byte message for `WCLNetManager::joinDone`. Keep those two contracts separate.
 
 On hardware, check for the absence of the `authAssocCompleteEventHandler` length warning and inspect the candidate results in `populateJoinStatus`. A successful `ConnectComplete` alone can hide a dropped association event. For an encrypted network, also check the key completion event, `IO80211RSNDone` and traffic over the Wi-Fi interface.
+
+## Warm restart with PMF
+
+Run `python3 tests/sae/test-ft.py` for association response parsing, candidate selection, cancellation and early M1 delivery. The optional [hostapd test](../../docs/wpa3-sae.md) runs each exchange in both delivery orders. The AP and station communicate in memory. Run `python3 tests/lifecycle/test-timeout.py` and `python3 tests/lifecycle/test-wifi-shutdown.py` for timer failures and the bounded departure path.
+
+For a hardware check, use a PMF network and keep the station address and BSSID stable across two warm restarts. Record the AP log before each restart and verify the loaded driver after boot.
+
+1. Look for an AP-side departure before the next authentication. The driver can observe TX resource release, but only the AP or a capture can confirm receipt.
+2. If the AP returns status 30 with a valid Association Comeback Time, compare the advertised TU value with the scheduled delay. The driver allows one extra TU for peers that require the full interval to expire, then rounds up to milliseconds. Expect one retry on the same candidate without another SAE exchange. Missing, malformed or excessive intervals and a second refusal follow normal failure handling.
+3. Compare the `join RX` events for EAPOL and the association response. Use the 32-bit MAC timestamps only when both events report `group2=1`, accounting for wraparound. An early M1 should be deferred until RUN and then produce M2 without waiting for a retransmission. An in-order M1 should take the usual path.
+4. Verify one successful WCL association result, key installation, `IO80211RSNDone` and Wi-Fi-bound DNS and HTTPS. Check that a cancelled attempt cannot resume when the same BSSID is selected again.

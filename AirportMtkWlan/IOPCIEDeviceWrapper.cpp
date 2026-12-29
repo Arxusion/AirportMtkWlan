@@ -6,6 +6,7 @@
 //  Copyright © 2023 钟先耀. All rights reserved.
 //
 
+#include <IOKit/IOMessage.h>
 #include "IOPCIEDeviceWrapper.hpp"
 #include "MtkLog.hpp"
 #include "Apple80211.h"
@@ -129,6 +130,16 @@ logTimerFired(OSObject *owner, IOTimerEventSource *sender)
         return;
     self->publishLog();
     sender->setTimeoutMS(2000);
+}
+
+void IOPCIEDeviceWrapper::
+systemWillShutdown(IOOptionBits specifier)
+{
+    if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
+        if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
+            hal->shutdownWiFi();
+    }
+    super::systemWillShutdown(specifier);
 }
 
 void IOPCIEDeviceWrapper::

@@ -11361,6 +11361,81 @@ MtkMwx::attach(IOPCIDevice *device)
 	return true;
 }
 
+/* A warm restart may bypass mwx_stop(). Send the leave while the original
+ * WCID and pairwise key still exist. Yield the gate between polls so the
+ * TX-free interrupt can return the token. Never wait for an MCU command. */
+struct mwx_shutdown_leave {
+	MtkMwx *hal;
+	uint64_t until;
+	int token = -1;
+
+	bool waiting(struct mwx_softc *sc)
+	{
+		if (!sc->sc_fw_loaded || sc->sc_suspended || !sc->sc_memh ||
+		    !sc->sc_net_attached || !sc->sc_nswq || !sc->sc_txwi.mt_data ||
+		    !sc->sc_txq.mq_data || mwx_now_us() >= until)
+			return false;
+		if (token >= 0)
+			return unsigned(token) < sc->sc_txwi.mt_count &&
+			    sc->sc_txwi.mt_data[token].mt_busy;
+
+		auto *ic = &sc->sc_ic;
+		auto *ni = ic->ic_bss;
+		auto *ifp = &ic->ic_if;
+		if (!(ifp->if_flags & IFF_RUNNING) || ic->ic_opmode != IEEE80211_M_STA ||
+		    ic->ic_state != IEEE80211_S_RUN || !sc->sc_sta_added || !ni ||
+		    ((ic->ic_flags & IEEE80211_F_RSNON) && !ni->ni_port_valid) ||
+		    ((ni->ni_flags & IEEE80211_NODE_MFP) &&
+		    !(ni->ni_flags & IEEE80211_NODE_TXMGMTPROT)))
+			return false;
+#if defined(MTK_AWDL_HAL)
+		if (sc->sc_offchan.phase != Phase::Home)
+			return true;
+#endif
+		if (taskq_is_running(sc->sc_nswq) || !mq_empty(&ic->ic_mgtq) ||
+		    ifq_is_oactive(&ifp->if_snd) || !mwx_tx_has_room(sc, 1))
+			return true;
+		if (mwx_read(sc, MT_CONN_ON_LPCTL) & PCIE_LPCR_HOST_OWN_SYNC)
+			return false;
+
+		const auto slot = sc->sc_txq.mq_prod;
+		const bool mgmtOnly = ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY;
+		ic->ic_xflags |= IEEE80211_F_TX_MGMT_ONLY;
+		const int rv = IEEE80211_SEND_MGMT(ic, ni,
+		    IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
+		if (!mgmtOnly)
+			ic->ic_xflags &= ~IEEE80211_F_TX_MGMT_ONLY;
+		if (!rv && sc->sc_txq.mq_prod != slot && sc->sc_txq.mq_data[slot].md_txwi)
+			token = sc->sc_txq.mq_data[slot].md_txwi->mt_idx;
+		MWX_DEV_LOG(sc, "shutdown: DEAUTH rv=%d queued=%d pmf=%d\n", rv,
+		    token >= 0, !!(ni->ni_flags & IEEE80211_NODE_TXMGMTPROT));
+		return token >= 0;
+	}
+};
+
+void
+MtkMwx::shutdownWiFi()
+{
+	auto *gate = getMainCommandGate();
+	if (!gate)
+		return;
+	mwx_shutdown_leave leave{this, mwx_now_us() + 30000};
+	do {
+		const IOReturn rv = gate->attemptAction([](OSObject *, void *arg,
+		    void *, void *, void *) -> IOReturn {
+			auto *leave = static_cast<mwx_shutdown_leave *>(arg);
+			auto *sc = leave->hal->com;
+			if (!sc || !sc->sc_tag || sc->sc_detaching || sc->sc_resetting ||
+			    sc->sc_stopping || sc->sc_dma_resetting || sc->sc_syspm_req != sc->sc_syspm_done)
+				return kIOReturnSuccess;
+			return leave->waiting(sc) ? kIOReturnBusy : kIOReturnSuccess;
+		}, &leave);
+		if (rv != kIOReturnCannotLock && rv != kIOReturnBusy)
+			return;
+		IOSleep(1);
+	} while (mwx_now_us() < leave.until);
+}
+
 void
 MtkMwx::detach(IOPCIDevice *device)
 {

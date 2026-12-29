@@ -58,6 +58,7 @@ public:
     bool startImpl(IOService *provider);
     IOReturn halDebugPollAction(void *arg0, void *arg1, void *arg2, void *arg3);
     virtual void stop(IOService *provider) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     virtual IOReturn getHardwareAddress(IOEthernetAddress* addrP) override;
     virtual IOReturn setHardwareAddress(const IOEthernetAddress * addrP) override;
     virtual IOReturn enable(IONetworkInterface *netif) override;

@@ -24,6 +24,7 @@ public:
     virtual IOService* probe(IOService* provider, SInt32* score) override;
     virtual bool start(IOService *provider) override;
     virtual void stop(IOService *provider) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     virtual IOWorkLoop* getWorkLoop() const override;
     virtual IOReturn setPowerState(
         unsigned long powerStateOrdinal,

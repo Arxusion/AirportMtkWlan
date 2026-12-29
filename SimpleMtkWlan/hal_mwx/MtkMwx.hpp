@@ -43,6 +43,7 @@ class MtkMwx : public MtkHalService, MtkDriverInfo, MtkDriverController {
 public:
     bool attach(IOPCIDevice *device) override;
     void detach(IOPCIDevice *device) override;
+    void shutdownWiFi();
     IOReturn enable(IONetworkInterface *interface) override;
     IOReturn disable(IONetworkInterface *interface) override;
     struct ieee80211com *get80211Controller() override;

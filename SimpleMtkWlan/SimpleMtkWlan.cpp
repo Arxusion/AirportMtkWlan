@@ -19,6 +19,7 @@
 * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 * GNU General Public License for more details.
 */
+#include <IOKit/IOMessage.h>
 #include "SimpleMtkWlan.hpp"
 #include "MtkLog.hpp"
 #include <linux/types.h>
@@ -289,6 +290,15 @@ bool SimpleMtkWlan::associateSSID(const char *ssid, size_t ssidLen, const char *
         }
     }
     return true;
+}
+
+void SimpleMtkWlan::systemWillShutdown(IOOptionBits specifier)
+{
+    if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
+        if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
+            hal->shutdownWiFi();
+    }
+    super::systemWillShutdown(specifier);
 }
 
 bool SimpleMtkWlan::start(IOService *provider)
