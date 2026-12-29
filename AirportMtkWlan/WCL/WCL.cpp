@@ -105,6 +105,7 @@ void AirportItlwmSkywalkInterface::stopWCL()
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     if (!wasStopping && fHalService) {
         ieee80211com *ic = fHalService->get80211Controller();
+        ieee80211_assoc_cancel(ic);
         ic->ic_wcl_join_requested = false;
         ic->ic_wcl_candidates = {};
         ic->ic_wcl_apple_ie = 0;
@@ -954,6 +955,7 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
         wclRsnPending = portAuthorized = false;
         updateWCLLinkQuality(true);
         ieee80211com *ic = fHalService->get80211Controller();
+        ieee80211_assoc_cancel(ic);
         ic->ic_wcl_join_requested = false;
         ic->ic_wcl_candidates = {};
         clearWCLPMKSA();
@@ -1036,6 +1038,7 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork(const char *reason)
     wclFirstBeaconPending = false;
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     joinTimer->cancelTimeout();
+    ieee80211_assoc_cancel(ic);
     ic->ic_wcl_join_requested = false;
     ic->ic_wcl_candidates = {};
     ic->ic_wcl_apple_ie = 0;

@@ -23,6 +23,62 @@ static void handshake(ieee80211com ic, ieee80211_node ni, bool ft) {
         ieee80211_eapol_key_input(&ic, new Packet{b}, &ni);
     };
     set_count = starts = 0;
+    // Delivery order can differ between the RX queue and firmware setup.
+    // Use the fixture's real M1/M2 and verify that no keys are installed
+    // and no message is sent before the matching association reaches RUN.
+    for (unsigned which = 0; which < 21; ++which) {
+        auto test = ic;
+        auto ap = ni;
+        test.ic_bss = &ap;
+        test.ic_state = IEEE80211_S_ASSOC;
+        test.ic_flags |= IEEE80211_F_RSNON;
+        ap.ni_rsn_supp_state = RSNA_SUPP_INITIALIZE;
+        ieee80211_assoc_begin(&test, &ap);
+        auto m1 = one;
+        if (which == 1) m1[6] ^= 1;
+        if (which == 2) m1[0] ^= 1;
+        if (which == 3) m1[20] |= 2;
+        if (which == 4) test.ic_assoc_wait.phase = ieee80211_assoc_wait::Comeback;
+        if (which == 5) ap.ni_flags &= ~IEEE80211_NODE_PMK;
+        if (which == 6) test.ic_state = IEEE80211_S_AUTH;
+        if (which == 12) { // association response accepted, firmware not ready
+            test.ic_assoc_wait.phase = ieee80211_assoc_wait::Accepted;
+            ap.ni_rsn_supp_state = RSNA_SUPP_PTKSTART;
+        }
+        if (which == 13) m1.back() ^= 1; // PMKID checked by the real handler
+        if (which == 14) {
+            ap.ni_replaycnt_ok = 1;
+            ap.ni_replaycnt = UINT64_MAX;
+        }
+        if (which == 20) test.ic_assoc_wait.phase = ieee80211_assoc_wait::Retrying;
+        tx.clear();
+        for (int i = 0; i < 2; ++i)
+            ieee80211_eapol_key_input(&test, new Packet{m1}, &ap);
+        assert(!set_count && tx.empty() && !test.link);
+        assert(bool(test.ic_assoc_wait.m1) == (which == 0 || which >= 7));
+        if (which == 7) ++ap.ni_bssid[5];
+        if (which == 8) ++test.ic_myaddr[5];
+        if (which == 9) {
+            ieee80211_assoc_begin(&test, &ap);
+        }
+        if (which == 15) test.ic_wcl_join_requested = false;
+        if (which == 16) ap.ni_flags &= ~IEEE80211_NODE_MFP;
+        if (which == 17) ap.ni_rsncipher = IEEE80211_CIPHER_NONE;
+        if (which == 18) ap.ni_flags &= ~IEEE80211_NODE_PMK;
+        if (which == 19) ap.ni_rsnakms = IEEE80211_AKM_PSK;
+        if (which != 10) test.ic_assoc_wait.phase = ieee80211_assoc_wait::Accepted;
+        ap.ni_rsn_supp_state = which == 11 ? RSNA_SUPP_PTKNEGOTIATING : RSNA_SUPP_PTKSTART;
+        test.ic_state = IEEE80211_S_RUN;
+        ieee80211_assoc_run(&test);
+        assert(!test.ic_assoc_wait.m1 && !test.link && !set_count);
+        assert(test.ic_assoc_wait.phase == ieee80211_assoc_wait::Idle);
+        if (which == 14) assert(test.ic_stats.is_rx_eapol_replay == 1);
+        if (!which || which == 12 || which == 20) assert(tx == two);
+        else assert(tx.empty());
+        tx.clear();
+        ieee80211_assoc_run(&test);
+        assert(tx.empty());
+    }
     for (size_t i = 0; i < one.size(); ++i) {
         input(Bytes(one.begin(), one.begin() + i));
         assert(tx.empty());

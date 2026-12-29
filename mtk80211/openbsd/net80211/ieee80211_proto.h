@@ -100,6 +100,10 @@ extern	int ieee80211_send_mgmt(struct ieee80211com *, struct ieee80211_node *,
 		int, int, int);
 extern	void ieee80211_eapol_key_input(struct ieee80211com *, mbuf_t,
 		struct ieee80211_node *);
+void ieee80211_assoc_cancel(struct ieee80211com *);
+void ieee80211_assoc_begin(struct ieee80211com *, struct ieee80211_node *);
+bool ieee80211_assoc_current(struct ieee80211com *, struct ieee80211_node *);
+void ieee80211_assoc_run(struct ieee80211com *);
 extern	void ieee80211_tx_compressed_bar(struct ieee80211com *,
 		struct ieee80211_node *, int, uint16_t);
 extern	mbuf_t ieee80211_encap(struct _ifnet *, mbuf_t,

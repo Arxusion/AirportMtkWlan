@@ -111,9 +111,18 @@ static void hostap_exchange(int suite, bool ft, bool h2e, bool mixed, bool pk = 
     if (ft) p = ieee80211_ft_add_request(&ic, &ni, p, req);
     p = ieee80211_add_rsnxe(p, &ni);
     const auto len = peer_associate(req, p-req, resp, sizeof(resp));
-    if (ft) assert(ieee80211_ft_assoc_response(&ic, &ni, resp, len, false));
-    ic.ic_state = IEEE80211_S_RUN;
-    ni.ni_rsn_supp_state = RSNA_SUPP_PTKSTART;
+    Bytes assoc(resp, resp + len);
+    ieee80211_assoc_begin(&ic, &ni);
+    auto associated = [&] {
+        if (ft) assert(ieee80211_ft_assoc_response(&ic, &ni, assoc.data(), len, false));
+        ni.ni_rsn_supp_state = RSNA_SUPP_PTKSTART;
+        ic.ic_assoc_wait.phase = ieee80211_assoc_wait::Accepted;
+        ic.ic_state = IEEE80211_S_RUN;
+        ieee80211_assoc_run(&ic);
+        assert(!ic.ic_assoc_wait.m1);
+    };
+    const bool early = getenv("HOSTAP_EARLY_M1") != nullptr;
+    if (!early) associated();
     set_count = starts = 0;
     for (unsigned i = 0; i < 3; ++i) {
         if (i == 2) peer_rekey();
@@ -125,6 +134,10 @@ static void hostap_exchange(int suite, bool ft, bool h2e, bool mixed, bool pk = 
         packet.insert(packet.end(), resp, resp+count);
         tx.clear();
         ieee80211_eapol_key_input(&ic, new Packet{packet}, &ni);
+        if (i == 0 && early) {
+            assert(tx.empty() && ic.ic_assoc_wait.m1 && !set_count && !ic.link);
+            associated();
+        }
         assert(ic.ic_transition.get(ni.ni_essid, ni.ni_esslen) == (mixed && i ? (pk ? 3 : 1) : 0));
         assert(tx.size() >= 14+sizeof(ieee80211_eapol_key));
         int result = peer_response(tx.data()+14, tx.size()-14);

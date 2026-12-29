@@ -414,6 +414,20 @@ struct ieee80211_defrag {
 
 #define IEEE80211_GROUP_NKID	6
 
+/* An association attempt owns at most one comeback and one early EAPOL M1.
+ * The BSS node itself is reused across joins, including retries to the same AP. */
+struct ieee80211_assoc_wait {
+    enum Phase : uint8_t { Idle, Requested, Comeback, Retrying, Accepted };
+    CTimeout *timer;
+    mbuf_t m1;
+    uint8_t bssid[IEEE80211_ADDR_LEN], station[IEEE80211_ADDR_LEN];
+    uint32_t akm;
+    enum ieee80211_cipher pairwise, group;
+    Phase phase;
+
+    bool holdRetries() const { return phase == Comeback || phase == Accepted; }
+};
+
 struct ieee80211com {
 	struct arpcom		ic_ac;
 	LIST_ENTRY(ieee80211com) ic_list;	/* chain of all ieee80211com */
@@ -483,6 +497,7 @@ struct ieee80211com {
     u_int32_t ic_11d_elements;
     bool ic_auth_comeback_pending;
     bool ic_auth_comeback_retried;
+    struct ieee80211_assoc_wait ic_assoc_wait;
     /* The channel width has changed (20<->2040) */
     void            (*ic_update_chw)(struct ieee80211com *);
     void            (*ic_event_handler)(struct ieee80211com *, int, void *);

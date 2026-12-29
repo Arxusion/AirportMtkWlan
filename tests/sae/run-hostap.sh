@@ -32,3 +32,5 @@ SAE_HOSTAP_PEER="$output/peer" python3 "$here/test-sae.py"
         -lcrypto -Wl,-dead_strip -o "$output/peer-ap.dylib"
 )
 HOSTAP_EAPOL_DYLIB="$output/peer-ap.dylib" python3 "$here/test-ft.py"
+echo "Repeating the hostapd exchanges with M1 delivered before the association response"
+HOSTAP_EARLY_M1=1 HOSTAP_EAPOL_DYLIB="$output/peer-ap.dylib" python3 "$here/test-ft.py"

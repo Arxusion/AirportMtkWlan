@@ -171,6 +171,7 @@ static inline void mwx_set(mwx_softc *, int, int) {}
 static inline void mwx_clear(mwx_softc *, int, int) {}
 static inline void mwx_write(mwx_softc *, int, uint32_t) {}
 static inline int IEEE80211_SEND_MGMT(ieee80211com *, ieee80211_node *, int, int) { calls.push_back("deauth"); return 0; }
+static inline void ieee80211_assoc_cancel(ieee80211com *) { calls.push_back("cancel_assoc"); }
 static inline int ieee80211_new_state(ieee80211com *, ieee80211_state, int) { return 0; }
 static inline void ieee80211_begin_scan(ifnet *) { calls.push_back("begin_scan"); }
 
@@ -350,6 +351,7 @@ int main() {
         g_drain_sleeps = 0;
         g_on_drain_sleep = []() {
             assert(active_sc->sc_stopping == 1);
+            assert(idx_of("cancel_assoc") >= 0);
             if (g_drain_sleeps == 2) {
                 // Simulate in-flight mwx_newstate_task finishing leave BSS on sc_nswq.
                 calls.push_back("inflight_leave_bss");

@@ -1,4 +1,5 @@
 #pragma once
+#include "WCLJoinCandidates.hpp"
 #define XYLog(...)
 #define DPRINTF(...)
 #define IEEE80211_C_MFP 1
@@ -37,7 +38,7 @@
 static unsigned starts, set_count;
 static const uint8_t IEEE80211_OUI[] = {0, 15, 172}, MICROSOFT_OUI[] = {0, 80, 242};
 struct _ifnet {
-    unsigned if_flags, if_ibytes, if_imcasts, if_snd;
+    unsigned if_flags, if_ibytes, if_imcasts, if_snd, if_timer;
     void (*if_start)(_ifnet *);
 };
 struct ieee80211com {
@@ -47,6 +48,12 @@ struct ieee80211com {
     unsigned ic_assoc_status;
     unsigned ic_mgt_timer;
     bool ic_auth_comeback_pending;
+    ieee80211_assoc_wait ic_assoc_wait;
+    bool ic_wcl_join_requested = true, ic_wcl_auth_completed = true;
+    AirportWCL::JoinCandidates ic_wcl_candidates;
+    uint8_t ic_des_bssid[6];
+    int (*ic_newstate)(ieee80211com *, int, int);
+    void (*ic_event_handler)(ieee80211com *, int, void *);
     bool ic_wcl_personal_transition;
     int ic_opmode;
     ieee80211_cipher ic_rsngroupcipher;
@@ -59,7 +66,7 @@ struct ieee80211com {
     ieee80211_transition_policy ic_transition;
     ieee80211_key ic_nw_keys[6];
     int (*ic_set_key)(ieee80211com *, ieee80211_node *, ieee80211_key *);
-    struct { unsigned is_rx_elem_toosmall, is_rx_nombuf, is_rx_eapol_key,
+    struct { unsigned is_rx_mgtdiscard, is_rx_auth_fail, is_rx_elem_toosmall, is_rx_nombuf, is_rx_eapol_key,
         is_rx_eapol_replay, is_rx_eapol_badmic; } ic_stats;
     bool link;
 };
@@ -73,6 +80,7 @@ struct ieee80211_node {
     ieee80211_ptk ni_ptk;
     ieee80211_key ni_pairwise_key;
     unsigned ni_port_valid, ni_replaycnt_ok, ni_assoc_fail, ni_rsn_supp_state;
+    unsigned ni_fails;
     uint64_t ni_replaycnt;
     uint64_t ni_reqreplaycnt;
     unsigned ni_reqreplaycnt_ok, ni_key_count, ni_rsn_state, ni_rsn_gstate, ni_rsn_retries;

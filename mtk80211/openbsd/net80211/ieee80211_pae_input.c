@@ -90,6 +90,30 @@ void	ieee80211_recv_eapol_key_req(struct ieee80211com *,
                                      struct ieee80211_eapol_key *, struct ieee80211_node *);
 #endif
 
+/* RX and the completion of firmware association can be delivered in either
+ * order. Retain the already parsed M1, never a key or a node reference.
+ * The ordinary M1 handler still checks replay counters, KDEs and the PMK. */
+void
+ieee80211_assoc_run(struct ieee80211com *ic)
+{
+    auto &a = ic->ic_assoc_wait;
+    mbuf_t m = __atomic_exchange_n(&a.m1, nullptr, __ATOMIC_ACQ_REL);
+    auto *ni = ic->ic_bss;
+    const bool resume = m && ic->ic_state == IEEE80211_S_RUN && a.phase == a.Accepted &&
+        ieee80211_assoc_current(ic, ni) && (ic->ic_flags & IEEE80211_F_RSNON) &&
+        ni->ni_rsnprotos == IEEE80211_PROTO_RSN &&
+        (!ieee80211_is_sae_akm((enum ieee80211_akm)ni->ni_rsnakms) ||
+         (ni->ni_flags & IEEE80211_NODE_MFP)) &&
+        ni->ni_rsn_supp_state == RSNA_SUPP_PTKSTART && !ni->ni_port_valid;
+    a.phase = a.Idle;
+    if (resume) {
+        XYLog("4way msg1: resuming after association\n");
+        ieee80211_recv_4way_msg1(ic, mtod(m, struct ieee80211_eapol_key *), ni);
+    }
+    if (m)
+        mbuf_freem(m);
+}
+
 /*
  * Process an incoming EAPOL frame.  Notice that we are only interested in
  * EAPOL-Key frames with an IEEE 802.11 or WPA descriptor type.
@@ -102,6 +126,7 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     struct _ifnet *ifp = &ic->ic_if;
     struct ether_header *eh;
     struct ieee80211_eapol_key *key = NULL;
+    bool from_ap = false;
     u_int16_t info = 0, desc = 0;
     int totlen = 0, bodylen = 0, paylen = 0;
 
@@ -128,6 +153,9 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
         return; /* XNU consumes the chain on pullup failure. */
     }
     eh = mtod(m, struct ether_header *);
+    /* mbuf_adj and mbuf_pullup below can invalidate the Ethernet header. */
+    from_ap = !memcmp(eh->ether_shost, ni->ni_bssid, IEEE80211_ADDR_LEN) &&
+        !memcmp(eh->ether_dhost, ic->ic_myaddr, IEEE80211_ADDR_LEN);
     if (ieee80211_is_sae_akm((enum ieee80211_akm)ni->ni_rsnakms) &&
         (ni != ic->ic_bss || memcmp(eh->ether_dhost, ic->ic_myaddr, IEEE80211_ADDR_LEN)))
         EAPOL_KEY_DROP("not for current SAE association");
@@ -230,6 +258,27 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
             }
 #endif
         } else if (info & EAPOL_KEY_KEYACK) {
+            const auto akm = (enum ieee80211_akm)ni->ni_rsnakms;
+            auto &a = ic->ic_assoc_wait;
+            if (ic->ic_state == IEEE80211_S_ASSOC && a.phase != a.Idle &&
+                ni->ni_rsnprotos == IEEE80211_PROTO_RSN &&
+                (ieee80211_is_psk_akm(akm) || ieee80211_is_sae_akm(akm))) {
+                if (!from_ap || !ieee80211_assoc_current(ic, ni) ||
+                    a.phase == a.Comeback || ni->ni_port_valid ||
+                    (ni->ni_rsn_supp_state != RSNA_SUPP_INITIALIZE &&
+                     ni->ni_rsn_supp_state != RSNA_SUPP_PTKSTART) ||
+                    !(ic->ic_flags & IEEE80211_F_RSNON) ||
+                    (ieee80211_is_sae_akm(akm) && !(ni->ni_flags & IEEE80211_NODE_PMK)) ||
+                    (info & (EAPOL_KEY_ERROR | EAPOL_KEY_SMK | EAPOL_KEY_INSTALL |
+                             EAPOL_KEY_ENCRYPTED | EAPOL_KEY_SECURE)) ||
+                    paylen != totlen - sizeof(*key))
+                    EAPOL_KEY_DROP("invalid early M1");
+                mbuf_t prior = __atomic_exchange_n(&a.m1, m, __ATOMIC_ACQ_REL);
+                if (prior)
+                    mbuf_freem(prior);
+                XYLog("4way msg1: deferred until association completes\n");
+                return;
+            }
             XYLog("eapol_key_input: dispatch 4-way msg 1/4\n");
             ieee80211_recv_4way_msg1(ic, key, ni);
         } else {

@@ -2845,6 +2845,133 @@ end:
 }
 #endif	/* IEEE80211_STA_ONLY */
 
+/* A management retry must not carry a previous AP's response or M1 into
+ * another join. No node reference survives the asynchronous firmware work. */
+void
+ieee80211_assoc_cancel(struct ieee80211com *ic)
+{
+    auto &a = ic->ic_assoc_wait;
+    const bool waiting = a.phase == a.Comeback;
+#ifdef AIRPORT_WCL
+    /* A failed or cancelled WCL request must not be retried by the HAL
+     * while its replacement is being scheduled. */
+    if (a.phase != a.Idle && ic->ic_state == IEEE80211_S_ASSOC)
+        ic->ic_mgt_timer = 0;
+#endif
+    a.phase = a.Idle;
+    if (waiting) {
+        ic->ic_mgt_timer = 0;
+        timeout_del(&a.timer);
+    }
+    mbuf_t m = __atomic_exchange_n(&a.m1, nullptr, __ATOMIC_ACQ_REL);
+    if (m)
+        mbuf_freem(m);
+}
+
+void
+ieee80211_assoc_begin(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    ieee80211_assoc_cancel(ic);
+    auto &a = ic->ic_assoc_wait;
+    IEEE80211_ADDR_COPY(a.bssid, ni->ni_bssid);
+    IEEE80211_ADDR_COPY(a.station, ic->ic_myaddr);
+    a.akm = ni->ni_rsnakms;
+    a.pairwise = ni->ni_rsncipher;
+    a.group = ni->ni_rsngroupcipher;
+    a.phase = a.Requested;
+}
+
+bool
+ieee80211_assoc_current(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    const auto &a = ic->ic_assoc_wait;
+#ifdef AIRPORT_WCL
+    if (!ic->ic_wcl_join_requested ||
+        (ic->ic_wcl_candidates.count > 1 && !ic->ic_wcl_candidates.current(a.bssid)))
+        return false;
+#endif
+    return a.phase != a.Idle && ni && ni == ic->ic_bss && ic->ic_opmode == IEEE80211_M_STA &&
+        IEEE80211_ADDR_EQ(a.bssid, ni->ni_bssid) &&
+        IEEE80211_ADDR_EQ(a.station, ic->ic_myaddr) && a.akm == ni->ni_rsnakms &&
+        a.pairwise == ni->ni_rsncipher && a.group == ni->ni_rsngroupcipher;
+}
+
+/* Timeout Interval IE, type 3 (Association Comeback Time), in 1024 us TUs.
+ * A malformed IE or a peer-supplied delay outside our normal management
+ * budget falls back to the existing status/candidate handling. */
+static unsigned
+ieee80211_assoc_comeback_tu(const uint8_t *p, const uint8_t *end)
+{
+    constexpr uint8_t associationComeback = 3;
+    uint32_t tu = 0;
+    while (p < end) {
+        if (end - p < 2 || end - p - 2 < p[1])
+            return 0;
+        if (p[0] == IEEE80211_ELEMID_TIE) {
+            if (tu || p[1] != 5 || p[2] != associationComeback)
+                return 0;
+            tu = LE_READ_4(p + 3);
+            /* Reserve one TU for the AP's expiry boundary below. */
+            if (!tu || tu >= IEEE80211_TRANS_WAIT * 1000000U / 1024U)
+                return 0;
+        }
+        p += 2 + p[1];
+    }
+    return tu;
+}
+
+static void
+ieee80211_assoc_comeback_timeout(void *arg)
+{
+    auto *ic = static_cast<ieee80211com *>(arg);
+    auto &a = ic->ic_assoc_wait;
+    auto *ni = ic->ic_bss;
+    if (a.phase != a.Comeback)
+        return;
+    if (ic->ic_state != IEEE80211_S_ASSOC || !(ic->ic_if.if_flags & IFF_RUNNING) ||
+        !ieee80211_assoc_current(ic, ni) || !(ni->ni_flags & IEEE80211_NODE_MFP)) {
+        ieee80211_assoc_cancel(ic);
+        return;
+    }
+    a.phase = a.Retrying;
+    int error = IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
+    XYLog("association comeback: retry ASSOC rv=%d\n", error);
+    if (error) {
+        ic->ic_mgt_timer = 1;
+        ic->ic_if.if_timer = 1;
+    }
+}
+
+static bool
+ieee80211_assoc_comeback(struct ieee80211com *ic, struct ieee80211_node *ni,
+    const uint8_t *ies, const uint8_t *end)
+{
+    auto &a = ic->ic_assoc_wait;
+    if (a.phase != a.Requested || !ieee80211_assoc_current(ic, ni) ||
+        !(ni->ni_flags & IEEE80211_NODE_MFP))
+        return false;
+    const unsigned tu = ieee80211_assoc_comeback_tu(ies, end);
+    if (!tu)
+        return false;
+    /* Peers such as hostapd compare whole elapsed TUs strictly greater
+     * than the SA Query limit. Cross that boundary, then round up to ms. */
+    const unsigned ms = ((tu + 1U) * 1024U + 999U) / 1000U;
+    if (!a.timer)
+        timeout_set(&a.timer, ieee80211_assoc_comeback_timeout, ic);
+    if (!a.timer || !timeout_add_msec(&a.timer, ms))
+        return false;
+    a.phase = a.Comeback;
+    mbuf_t m = __atomic_exchange_n(&a.m1, nullptr, __ATOMIC_ACQ_REL);
+    if (m)
+        mbuf_freem(m);
+    /* Keep a watchdog backstop. The HAL must not retransmit during the wait. */
+    ic->ic_mgt_timer = IEEE80211_TRANS_WAIT + (ms + 999) / 1000;
+    ic->ic_if.if_timer = 1;
+    XYLog("association temporarily rejected status=%u comeback=%u TU retry=%u ms\n",
+          IEEE80211_STATUS_TRY_AGAIN_LATER, tu, ms);
+    return true;
+}
+
 /*-
  * (Re)Association response frame format:
  * [2]   Capability information
@@ -2901,6 +3028,14 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
         (ic->ic_wcl_candidates.count > 1 && !ic->ic_wcl_candidates.current(ni->ni_bssid)))
         return;
 #endif
+    if (ic->ic_assoc_wait.holdRetries())
+        return;
+    /* The AID follows status even in an unsuccessful association response. */
+    if (!reassoc && status == IEEE80211_STATUS_TRY_AGAIN_LATER &&
+        ieee80211_assoc_comeback(ic, ni, frm + 2, efrm))
+        return;
+    if (status != IEEE80211_STATUS_SUCCESS)
+        ieee80211_assoc_cancel(ic);
     ic->ic_assoc_status = status;
 #ifdef AIRPORT_WCL
     /* Complete WCL only after RUN succeeds or no alternative remains. */
@@ -3123,6 +3258,8 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     } else if (ic->ic_flags & IEEE80211_F_WEPON)
         ni->ni_flags |= IEEE80211_NODE_TXRXPROT;
     
+    if (ic->ic_assoc_wait.phase != ieee80211_assoc_wait::Idle)
+        ic->ic_assoc_wait.phase = ieee80211_assoc_wait::Accepted;
     ieee80211_new_state(ic, IEEE80211_S_RUN,
                         IEEE80211_FC0_SUBTYPE_ASSOC_RESP);
 }

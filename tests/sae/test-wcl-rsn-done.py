@@ -52,6 +52,7 @@ struct ieee80211com {
     int ic_opmode = 0, ic_flags = IEEE80211_F_RSNON, ic_state = IEEE80211_S_RUN;
     int ic_igtk_kid = 4, ic_def_txkey = 1;
     bool ic_wcl_join_requested = true, ic_wcl_enterprise = false;
+    bool assocActive = true;
     AirportWCL::JoinCandidates ic_wcl_candidates = {};
     uint8_t ic_psk[32] = {};
     ieee80211_node *ic_bss;
@@ -60,6 +61,7 @@ struct ieee80211com {
     _ifnet ic_if;
     void (*ic_event_handler)(ieee80211com *, int, void *);
 };
+static void ieee80211_assoc_cancel(ieee80211com *ic) { ic->assocActive = false; }
 """
 src += next(line for line in (net / "ieee80211_var.h").read_text().splitlines()
             if line.startswith("#define IEEE80211_EVT_RSN_KEYS_READY ")) + "\n"
@@ -113,6 +115,8 @@ src += r"""
             ++connects;
             if (replaceOnFailure) {
                 assert(!joinPending && !ic.ic_wcl_join_requested && !ic.ic_wcl_candidates.count);
+                assert(!ic.assocActive);
+                ic.assocActive = true;
                 joinPending = ic.ic_wcl_join_requested = true;
                 ic.ic_wcl_candidates.append(joinBSSID, 36);
                 ic.ic_psk[0] = 7;
@@ -176,7 +180,8 @@ int main() {
     replacement.ic.ic_wcl_candidates.append(replacement.joinBSSID, 6);
     replacement.replaceOnFailure = true;
     replacement.wclJoinTimeout(&replacement, nullptr);
-    assert(!replacement.leaves && replacement.joinPending && replacement.ic.ic_wcl_join_requested);
+    assert(!replacement.leaves && replacement.joinPending && replacement.ic.ic_wcl_join_requested &&
+           replacement.ic.assocActive);
     assert(replacement.ic.ic_wcl_candidates.count == 1 &&
            replacement.ic.ic_wcl_candidates.peers[0].channelSpec == 36 && replacement.ic.ic_psk[0] == 7);
     AirportItlwmSkywalkInterface psk;

@@ -49,6 +49,8 @@ with tempfile.TemporaryDirectory() as tmp:
     node = (net / "ieee80211_node.h").read_text()
     body += "\n".join(line for line in node.splitlines()
                       if line.startswith("#define IEEE80211_NODE_") and not line.endswith("\\")) + "\n"
+    body += "struct CTimeout;\n"
+    body += section("_var.h", "struct ieee80211_assoc_wait {", "struct ieee80211com {")
     body += '#include "ft-host.hpp"\n'
     for name in ("sha2.h", "sha2.c", "aes.c", "cmac.c", "key_wrap.h", "key_wrap.c"):
         body += source(crypto / name)
@@ -63,6 +65,16 @@ with tempfile.TemporaryDirectory() as tmp:
     body += "#undef AIRPORT_WCL\n"
     body += section("_output.c", "u_int8_t *\nieee80211_add_rsn_body(", "u_int8_t *\nieee80211_add_wpa(")
     body += '#include "eapol-host.hpp"\n'
+    body += '#include "assoc-host.hpp"\n'
+    body += "#define AIRPORT_WCL\n"
+    body += section("_var.h", "struct ieee80211_wcl_assoc_result {", "struct ieee80211_beacon_event {")
+    body += section("_proto.c", "bool\nieee80211_wcl_candidate_failed(", "\n}\n") + "\n}\n"
+    # Include the actual header, WCL and refusal paths. Successful association
+    # continues through the full SAE/FT harness below.
+    body += section("_input.c", "void\nieee80211_assoc_cancel(", "    associd = LE_READ_2(frm);")
+    body += "    ++acceptedHeaders;\n}\n#undef AIRPORT_WCL\n"
+    body += '#undef IEEE80211_SEND_MGMT\n#define IEEE80211_SEND_MGMT(...) (++starts)\n'
+    body += '#undef timeout_del\n#define timeout_del(...)\n#undef timeout_set\n#define timeout_set(...)\n'
     hal = (here.parents[1] / "SimpleMtkWlan/hal_mwx/MtkMwx.cpp").read_text()
     body += hal[hal.index("struct mwx_mgmt_retry {"):hal.index("struct mwx_setkey_task_arg {")]
     body += section("_input.c", "int\nieee80211_save_ie(", "static bool\nieee80211_rates_have_selector")
@@ -85,7 +97,8 @@ static int write_m2(ieee80211com *ic, ieee80211_node *ni, uint8_t *frm) {
     extra = ["-DHOSTAP_EAPOL_PEER", "-x", "none", peer] if peer else []
     subprocess.run(["clang++", "-std=c++14", "-O1", "-Wno-unknown-attributes", "-Wno-deprecated-declarations",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                    "-I", str(path), "-I", str(here), "-I", str(net), "-x", "c++", "-", *extra, "-o", str(exe)],
+                    "-I", str(path), "-I", str(here), "-I", str(net),
+                    "-I", str(here.parents[1] / "AirportMtkWlan/WCL"), "-x", "c++", "-", *extra, "-o", str(exe)],
                    input=body, text=True, check=True)
     records = json.loads((here / "ft-fixtures.json").read_text())
     assert len(records) == 4 and all(len(row) == 18 for row in records)

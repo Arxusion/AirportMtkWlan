@@ -67,6 +67,150 @@ static void retransmissions() {
     assert(retry.type == IEEE80211_FC0_SUBTYPE_ASSOC_REQ);
     ic.ic_auth_comeback_pending = true;
     assert(retry.next(&ic, 2) == R::Wait && !retry.active);
+    ic.ic_auth_comeback_pending = false;
+    ic.ic_assoc_wait.phase = ieee80211_assoc_wait::Comeback;
+    assert(retry.next(&ic, 2) == R::Wait && !retry.active);
+    ic.ic_assoc_wait.phase = ieee80211_assoc_wait::Accepted;
+    assert(retry.next(&ic, 2) == R::Wait && !retry.active);
+}
+
+static void comeback() {
+    // Unknown IEs surrounding a 1000 TU Association Comeback Time.
+    const uint8_t ies[] = {1,1,2,56,5,3,0xe8,3,0,0,221,1,3};
+    auto tu = [](const Bytes &b) { return ieee80211_assoc_comeback_tu(b.data(), b.data()+b.size()); };
+    assert(tu({56,5,3,1,0,0,0}) == 1);
+    assert(tu({56,5,3,125,0,0,0}) == 125);
+    assert(tu({56,5,3,0,0,0,0}) == 0);
+    assert(tu({56,5,3,255,255,255,255}) == 0);
+    assert(tu({56,5,1,1,0,0,0}) == 0);
+    assert(tu({56,4,3,1,0,0}) == 0);
+    assert(tu({56,5,3,1,0,0,0,56,5,3,1,0,0,0}) == 0);
+    for (size_t n = 0; n < sizeof(ies); ++n)
+        assert(ieee80211_assoc_comeback_tu(ies, ies+n) == (n == 10 ? 1000 : 0));
+    assert(tu({56,5,3,0x11,0x13,0,0}) == 4881);
+    assert(tu({56,5,3,0x12,0x13,0,0}) == 0);
+    for (unsigned which = 0; which < 12; ++which) {
+        ieee80211com ic = {};
+        ieee80211_node ni = {};
+        ic.ic_bss = &ni;
+        ni.ni_flags = IEEE80211_NODE_MFP;
+        ni.ni_rsnakms = IEEE80211_AKM_SAE;
+        ic.ic_opmode = IEEE80211_M_STA;
+        ic.ic_if.if_flags = IFF_RUNNING;
+        ic.ic_state = IEEE80211_S_ASSOC;
+        ieee80211_assoc_begin(&ic, &ni);
+        auto defer = [&] { return ieee80211_assoc_comeback(&ic, &ni, ies, ies+sizeof(ies)); };
+        ni.ni_flags = 0;
+        assert(!defer());
+        ni.ni_flags = IEEE80211_NODE_MFP;
+        timerFails = true;
+        assert(!defer() && ic.ic_assoc_wait.phase == ieee80211_assoc_wait::Requested);
+        timerFails = false;
+        sends = sendResult = 0;
+        ic.ic_assoc_wait.m1 = new Packet{Bytes(110)};
+        assert(defer() && !ic.ic_assoc_wait.m1 && !sends && assocTimer.ms == 1026);
+        assert(ic.ic_assoc_wait.phase == ieee80211_assoc_wait::Comeback && !defer());
+        switch (which) {
+        case 0: break;
+        case 1: ieee80211_assoc_cancel(&ic); assert(!assocTimer.ms); break;
+        case 2: ++ni.ni_bssid[5]; break;
+        case 3: ++ic.ic_myaddr[5]; break;
+        case 4: ic.ic_state = IEEE80211_S_SCAN; break;
+        case 5: ic.ic_if.if_flags = 0; break;
+        case 6: ic.ic_bss = nullptr; break;
+        case 7: ni.ni_rsnakms = IEEE80211_AKM_PSK; break;
+        case 8: sendResult = ENOMEM; break;
+        case 9: ieee80211_assoc_cancel(&ic); ieee80211_assoc_begin(&ic, &ni); break;
+        case 10: ic.ic_wcl_join_requested = false; break;
+        case 11: ni.ni_flags &= ~IEEE80211_NODE_MFP; break;
+        }
+        assocTimer.fn(assocTimer.arg);
+        assocTimer.fn(assocTimer.arg);
+        assert(ic.ic_assoc_wait.phase != ieee80211_assoc_wait::Comeback && sends == int(which==0 || which==8));
+        if (sends) assert(ic.ic_assoc_wait.phase == ieee80211_assoc_wait::Retrying && !defer());
+        else assert(ic.ic_mgt_timer == 0);
+        if (which == 8) assert(ic.ic_mgt_timer == 1 && ic.ic_if.if_timer == 1);
+        ieee80211_assoc_cancel(&ic);
+    }
+}
+
+static void association_responses() {
+    // A real management header, capability/status/AID, then a 125 TU TIE.
+    // Exercise the refusal path including the actual WCL candidate list.
+    static int reports, scans;
+    static uint16_t last;
+    const uint8_t peer[] = {2,1,2,3,4,5}, other[] = {2,1,2,3,4,6};
+    using Wait = ieee80211_assoc_wait;
+    for (unsigned path = 0; path < 12; ++path) {
+        ieee80211com ic = {};
+        ieee80211_node ni = {};
+        ic.ic_bss = &ni;
+        ic.ic_if.if_flags = IFF_RUNNING;
+        ic.ic_state = IEEE80211_S_ASSOC;
+        ic.ic_opmode = IEEE80211_M_STA;
+        ic.ic_myaddr[0] = 4;
+        ni.ni_flags = IEEE80211_NODE_MFP;
+        IEEE80211_ADDR_COPY(ni.ni_bssid, peer);
+        IEEE80211_ADDR_COPY(ic.ic_des_bssid, peer);
+        auto &list = ic.ic_wcl_candidates;
+        list.append(peer, 36);
+        if (path >= 8) list.append(other, 6);
+        assert(list.select(peer));
+        ic.ic_event_handler = [](ieee80211com *, int type, void *arg) {
+            assert(type == IEEE80211_EVT_STA_ASSOC_DONE);
+            auto *result = static_cast<ieee80211_wcl_assoc_result *>(arg);
+            assert(result->auth == ieee80211_wcl_assoc_result::Auth::Succeeded);
+            last = result->status;
+            ++reports;
+        };
+        ic.ic_newstate = [](ieee80211com *, int state, int) {
+            assert(state == IEEE80211_S_SCAN);
+            ++scans;
+            return 0;
+        };
+        sends = sendResult = reports = scans = acceptedHeaders = 0;
+        ieee80211_assoc_begin(&ic, &ni);
+        Packet frame{Bytes(sizeof(ieee80211_frame))};
+        auto *wh = mtod(&frame, ieee80211_frame *);
+        IEEE80211_ADDR_COPY(wh->i_addr1, ic.ic_myaddr);
+        IEEE80211_ADDR_COPY(wh->i_addr2, peer);
+        IEEE80211_ADDR_COPY(wh->i_addr3, peer);
+        auto &b = frame.bytes;
+        b.insert(b.end(), {1,0,30,0,0,0,56,5,3,125,0,0,0});
+        auto receive = [&] { ieee80211_recv_assoc_resp(&ic, &frame, &ni, path == 4); };
+        if (path == 1) b.pop_back();
+        if (path == 2) b.resize(30);
+        if (path == 3) b[26] = IEEE80211_STATUS_IE_INVALID;
+        if (path == 5) b[10] ^= 2;  // wrong transmitter
+        if (path == 6) b.resize(29); // short AID
+        if (path == 7) timerFails = true;
+        if (path == 8) assert(list.select(other));
+        if (path == 11) ic.ic_wcl_join_requested = false;
+        receive();
+        timerFails = false;
+        if (path == 5 || path == 6 || path == 8 || path == 11) {
+            assert(!reports && !scans && ic.ic_assoc_wait.phase == Wait::Requested);
+        } else if (path == 0 || path == 9 || path == 10) {
+            assert(!reports && !scans && !list.rejected && !sends && assocTimer.ms == 130);
+            assert(ic.ic_assoc_wait.phase == Wait::Comeback && !ic.ic_stats.is_rx_auth_fail);
+            receive();
+            if (path == 10) assert(list.select(other));
+            assocTimer.fn(assocTimer.arg);
+            assert(!reports && !scans && !list.rejected && sends == (path != 10));
+            if (path == 0) {
+                b[26] = 0;
+                receive();
+                assert(acceptedHeaders == 1 && !reports && !scans);
+            } else if (path == 9) {
+                receive(); // a second refusal exhausts just this candidate
+                assert(!reports && scans == 1 && list.rejected == 1 && list.select(other));
+            }
+        } else {
+            assert(reports == 1 && last == b[26] && !sends && !scans);
+            assert(ic.ic_stats.is_rx_auth_fail == 1 && ic.ic_assoc_wait.phase == Wait::Idle);
+        }
+        ieee80211_assoc_cancel(&ic);
+    }
 }
 
 static void node_lifetime() {
@@ -287,6 +431,8 @@ static void transition(unsigned test) {
 int main() {
     transition_profiles();
     retransmissions();
+    comeback();
+    association_responses();
     node_lifetime();
     for (unsigned i = 0; i < 4; ++i) transition(i);
 #ifdef HOSTAP_EAPOL_PEER

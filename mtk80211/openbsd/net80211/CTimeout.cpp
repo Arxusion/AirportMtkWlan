@@ -61,10 +61,16 @@ IOReturn CTimeout::timeout_add_msec(OSObject *target, void *arg0, void *arg1, vo
         if (cto->tm == NULL) {
             return kIOReturnError;
         }
+        if (wl->addEventSource(cto->tm) != kIOReturnSuccess) {
+            cto->tm->release();
+            cto->tm = NULL;
+            return kIOReturnError;
+        }
         cto->tm->enable();
-        wl->addEventSource(cto->tm);
     }
-    cto->tm->setTimeoutMS(msecs);
+    IOReturn result = cto->tm->setTimeoutMS(msecs);
+    if (result != kIOReturnSuccess)
+        return result;
     cto->isPending = true;
     return kIOReturnSuccess;
 }
@@ -113,6 +119,8 @@ IOReturn CTimeout::timeout_set(OSObject *target, void *arg0, void *arg1, void *a
     }
     if ((*cto) == NULL) {
         *cto = new CTimeout;
+        if (*cto == NULL)
+            return kIOReturnNoMemory;
     }
     tm = *cto;
     tm->isPending = false;

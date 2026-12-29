@@ -570,6 +570,7 @@ struct mwx_mgmt_retry {
 		uint16_t saeGroup = 0;
 		if (!ni || ic->ic_opmode != IEEE80211_M_STA || !ic->ic_mgt_timer ||
 		    ic->ic_auth_comeback_pending ||
+		    (ic->ic_state == IEEE80211_S_ASSOC && ic->ic_assoc_wait.holdRetries()) ||
 		    (ic->ic_state != IEEE80211_S_AUTH && ic->ic_state != IEEE80211_S_ASSOC)) {
 			active = false;
 			return Wait;
@@ -1045,6 +1046,7 @@ void	mwx_setkey_task(void *);
 int	mwx_tx(struct mwx_softc *, struct mbuf *, struct ieee80211_node *,
 	    bool = true, MwxAwdlTx = MwxAwdlTx::None);
 int	mwx_send_null_pm(struct mwx_softc *, int);
+static int mwx_is_eapol(struct mbuf *, u_int);
 void	mwx_pci_disable_aspm(struct mwx_softc *, IOPCIDevice *);
 void	mwx_rx(struct mwx_softc *, struct mbuf *, struct mbuf_list *);
 int	mwx_count_nodes(struct ieee80211com *);
@@ -1728,6 +1730,7 @@ mwx_stop(struct ifnet *ifp)
 	sc->sc_stopping++;
 	sc->sc_scan_gen++;
 	sc->sc_assoc_gen++;
+	ieee80211_assoc_cancel(ic);
 #if defined(MTK_AWDL_HAL)
 	if (!mwx_offchan_stop_barrier(sc)) { sc->sc_stopping--; splx(s); return; }
 	sc->sc_offchan.clearManagement();
@@ -2301,6 +2304,9 @@ mwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		/* cancel other tasks here */
 	}
 	if (nstate != IEEE80211_S_RUN) {
+		/* Invalidate pending RX and comeback work before the asynchronous
+		 * state task can retire this peer or reuse its BSS node. */
+		ieee80211_assoc_cancel(ic);
 		task_del(sc->sc_nswq, &sc->sc_ba_task);
 		sc->sc_txba_start = sc->sc_txba_stop = 0;
 	}
@@ -2336,6 +2342,7 @@ mwx_newstate_task(void *ptr)
 	struct ieee80211com *ic = &sc->sc_ic;
 	enum ieee80211_state ostate = ic->ic_state;
 	enum ieee80211_state nstate = sc->sc_ns_state;
+	uint32_t generation = sc->sc_assoc_gen;
 	int arg = sc->sc_ns_arg;
 	int s = splnet();
 	int rv = 0;
@@ -2518,6 +2525,23 @@ mwx_newstate_task(void *ptr)
 		mwx_reset(sc);
 	else {
 		sc->sc_newstate(ic, nstate, arg);
+		if (nstate == IEEE80211_S_RUN && ostate == IEEE80211_S_ASSOC) {
+			/* Serialize with RX after both firmware BSS and STA updates.
+			 * A normal M1 may already have advanced the supplicant. */
+			auto *ih = static_cast<pci_intr_handle_t>(sc->sc_ih);
+			if (ih && ih->workloop)
+				ih->workloop->runAction([](OSObject *, void *arg, void *token,
+				    void *, void *) -> IOReturn {
+					auto *sc = static_cast<mwx_softc *>(arg);
+					if (!sc->sc_stopping && !sc->sc_detaching && !sc->sc_resetting &&
+					    (sc->sc_ic.ic_if.if_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING) &&
+					    sc->sc_assoc_gen == *static_cast<const uint32_t *>(token) &&
+					    sc->sc_ns_state == IEEE80211_S_RUN &&
+					    sc->sc_ic.ic_state == IEEE80211_S_RUN)
+						ieee80211_assoc_run(&sc->sc_ic);
+					return kIOReturnSuccess;
+				}, ih, sc, &generation);
+		}
 #ifdef AIRPORT_WCL
 		if (ic->ic_event_handler)
 			(*ic->ic_event_handler)(ic, IEEE80211_EVT_STATE_CHANGED, NULL);
@@ -9760,6 +9784,7 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		rxd += 4;
 	}
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_2) {
+		rxi->rxi_tstamp = le32toh(rxd[0]);
 		rxd += 2;
 	}
 	if (rxd1 & MT_RXD1_NORMAL_GROUP_3) {	
@@ -10048,6 +10073,22 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 		    !(rxi->rxi_flags & IEEE80211_RXI_PN_VALID)))
 			return -EINVAL;
 		wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
+	}
+
+	/* RXD group 2 records the MAC receive time. Compare it with host
+	 * delivery order during a join, without logging any frame contents. */
+	if (ic->ic_state == IEEE80211_S_ASSOC && ic->ic_bss &&
+	    mbuf_len(m) >= sizeof(struct ieee80211_frame)) {
+		const auto *wh = mtod(m, const struct ieee80211_frame *);
+		const auto type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
+		const auto subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+		if (IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr) &&
+		    IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid) &&
+		    ((type == IEEE80211_FC0_TYPE_MGT && subtype == IEEE80211_FC0_SUBTYPE_ASSOC_RESP) ||
+		     (type == IEEE80211_FC0_TYPE_DATA && mwx_is_eapol(m, ieee80211_get_hdrlen(wh)))))
+			MWX_DEV_LOG(sc, "join RX %s group2=%u timestamp=%u packet_type=%u\n",
+			    type == IEEE80211_FC0_TYPE_MGT ? "assoc" : "EAPOL",
+			    !!(rxd1 & MT_RXD1_NORMAL_GROUP_2), rxi->rxi_tstamp, MT_RXD0_PKT_TYPE_GET(rxd0));
 	}
 
 	/* Hardware delivers one A-MSDU subframe at a time. Its length excludes optional padding after the header. */

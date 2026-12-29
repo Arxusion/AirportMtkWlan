@@ -134,6 +134,9 @@ ieee80211_proto_detach(struct _ifnet *ifp)
     XYLog("%s\n", __FUNCTION__);
 	struct ieee80211com *ic = (struct ieee80211com *)ifp;
 
+    ieee80211_assoc_cancel(ic);
+    if (ic->ic_assoc_wait.timer)
+        timeout_free(&ic->ic_assoc_wait.timer);
 	mq_purge(&ic->ic_mgtq);
 	mq_purge(&ic->ic_pwrsaveq);
 }
@@ -1484,6 +1487,8 @@ ieee80211_newstate(struct ieee80211com *ic, enum ieee80211_state nstate,
 #endif
 
 	ostate = ic->ic_state;
+    if (nstate != IEEE80211_S_RUN)
+        ieee80211_assoc_cancel(ic);
 	if (ostate == IEEE80211_S_RUN && nstate != ostate && ic->ic_bss &&
 	    (ic->ic_bss->ni_flags & IEEE80211_NODE_SA_QUERY)) {
 		timeout_del(&ic->ic_bss->ni_sa_query_to);
@@ -1726,9 +1731,13 @@ justcleanup:
 				    ieee80211_state_name[nstate]);
 			break;
 		case IEEE80211_S_AUTH:
+            if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_ft.phase != FT_REASSOCIATING)
+                ieee80211_assoc_begin(ic, ni);
             join_send_error = IEEE80211_SEND_MGMT(ic, ni,
                 ic->ic_ft.phase == FT_REASSOCIATING ?
                 IEEE80211_FC0_SUBTYPE_REASSOC_REQ : IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
+            if (join_send_error)
+                ieee80211_assoc_cancel(ic);
 			break;
 		case IEEE80211_S_RUN:
 			ieee80211_stop_ampdu_tx(ic, ni, mgt);
