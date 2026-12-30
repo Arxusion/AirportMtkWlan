@@ -27,7 +27,7 @@ def constants(path, prefix):
 io = net / "ieee80211_ioctl.h"
 var = net / "ieee80211_var.h"
 node = net / "ieee80211_node.c"
-client = root / "include/ClientKit/Common.h"
+client = simple / "MtkWlanUserClient.cpp"
 main = r"""
 #include <cassert>
 #include <cstdlib>
@@ -36,6 +36,9 @@ main = r"""
 #include <sys/queue.h>
 #include <sys/types.h>
 #include <cstdint>
+#include <initializer_list>
+#define ETHER_ADDR_LEN 6
+#include "ClientKit/Common.h"
 #define IFNAMSIZ 16
 #define IEEE80211_WEP_NKID 4
 #define IEEE80211_GROUP_NKID 6
@@ -47,9 +50,7 @@ main = r"""
 #define explicit_bzero(p,n) memset(p,0,n)
 #define malloc(n,...) calloc(1,n)
 """
-main += constants(client, "NWID_LEN|WPA_KEY_LEN")
-main += record(client, "ioctl_nw_id") + record(client, "ioctl_wpa_key")
-main += section(simple / "MtkWlanUserClient.cpp", "static bool personalLengths(", "IOReturn MtkWlanUserClient::")
+main += section(client, "static bool personalLengths(", "IOReturn MtkWlanUserClient::")
 main += constants(io, "IEEE80211_WPA_|IEEE80211_JOIN_|IEEE80211_NWKEY_OPEN")
 main += constants(var, "IEEE80211_PROTO_|IEEE80211_F_PSK|IEEE80211_F_WEPON|IEEE80211_F_AUTO_JOIN|IEEE80211_F_RSNON|IEEE80211_C_RSN|IEEE80211_C_MFP|IEEE80211_C_WEP")
 main += section(net / "ieee80211_crypto.h", "enum ieee80211_cipher {", "#define IEEE80211_PMK_LEN")
@@ -59,6 +60,8 @@ main += "struct ieee80211_key { ieee80211_cipher k_cipher; };\n" + record(var, "
 main += r"""
 struct ieee80211_node { uint8_t ni_esslen, ni_essid[32]; };
 struct ieee80211com {
+    ieee80211_node *ic_bss;
+    int ic_state, leaves, scans;
     unsigned ic_opmode, ic_caps, ic_flags, ic_rsnprotos, ic_rsnakms, ic_rsnciphers;
     ieee80211_cipher ic_rsngroupcipher;
     int ic_des_esslen, ic_def_txkey;
@@ -79,14 +82,154 @@ void ieee80211_ft_clear(ieee80211com*) {}
 void ieee80211_disable_wep(ieee80211com*) {}
 int ieee80211_ess_setnwkeys(...) { abort(); }
 int ieee80211_add_ess_with_sae(ieee80211com *, ieee80211_join *, const char *, size_t);
+enum { IEEE80211_S_SCAN = 1, IEEE80211_S_AUTH, IEEE80211_S_ASSOC, IEEE80211_S_RUN };
+#define IEEE80211_SEND_MGMT(ic, ...) (++(ic)->leaves)
+#define ieee80211_new_state(ic, state, arg) ((ic)->ic_state = state, ++(ic)->scans)
+#define OSDynamicCast(type, p) static_cast<type *>(p)
+using IOReturn = int;
+enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnNotFound };
+struct OSObject {};
+struct Hal { ieee80211com *ic; ieee80211com *get80211Controller() { return ic; } };
+struct SimpleMtkWlan {
+    Hal *fHalService;
+    bool joinSSID(const char *, size_t, const char *, size_t);
+};
+struct MtkWlanUserClient : OSObject {
+    SimpleMtkWlan *fDriver;
+    static int sJOIN(OSObject *, void *, bool);
+    static int sDISASSOCIATE(OSObject *, void *, bool);
+    static int sDISASSOCIATE_NWID(OSObject *, void *, bool);
+};
 """
 main += section(net / "ieee80211_ioctl.c", "void\nieee80211_clear_sae_credentials(", "/* Keep in sync")
-main += section(node, "void\nieee80211_del_ess(", "/* Keep in sync")
+main += section(node, "struct ieee80211_ess *\nieee80211_get_ess(", "/* Keep in sync")
 main += section(node, "static int\nieee80211_ess_setwpaparms(", "uint8_t\nieee80211_ess_adjust_rssi(")
 main += section(node, "void\nieee80211_set_ess(", "void\nieee80211_node_attach(")
-main += section(simple / "SimpleMtkWlan.cpp", "static bool preparePersonalNetwork(", "bool SimpleMtkWlan::joinSSID(")
+main += section(simple / "SimpleMtkWlan.cpp", "static bool preparePersonalNetwork(", "bool SimpleMtkWlan::associateSSID(")
+main += section(client, "static IOReturn disassociateSSID(", "IOReturn MtkWlanUserClient::\nsSCAN(")
 main += r"""
+static void deleteProfile(unsigned length, int zero, bool prefix) {
+    ieee80211com ic{};
+    TAILQ_INIT(&ic.ic_ess);
+    ic.ic_opmode = IEEE80211_M_STA;
+    ic.ic_caps = IEEE80211_C_RSN | IEEE80211_C_MFP;
+    Hal hal{&ic};
+    SimpleMtkWlan driver{&hal};
+    MtkWlanUserClient user;
+    user.fDriver = &driver;
+    ioctl_join join{};
+    auto &id = join.nwid;
+    id.version = IOCTL_VERSION;
+    id.len = length;
+    memset(id.nwid, 'a', length);
+    if (zero >= 0) id.nwid[zero] = 0;
+    join.wpa_key.len = 1;
+    join.wpa_key.key[0] = 'x';
+    assert(!user.sJOIN(&user, &join, true));
+    if (prefix) {
+        auto other = join;
+        other.nwid.len = zero;
+        other.wpa_key.key[0] = 'y';
+        assert(!user.sJOIN(&user, &other, true));
+    }
+    auto find = [&](int n) { return ieee80211_get_ess(&ic, id.nwid, n); };
+    ieee80211_node ni{};
+    ni.ni_esslen = length;
+    memcpy(ni.ni_essid, id.nwid, length);
+    ic.ic_state = IEEE80211_S_RUN;
+    ic.ic_bss = &ni;
+    ieee80211_set_ess(&ic, find(length), &ni);
+    auto unchanged = [&] {
+        assert(!ic.leaves && !ic.scans && ic.ic_state == IEEE80211_S_RUN);
+        assert(ic.ic_sae_password_len == 1 && ic.ic_sae_password[0] == 'x');
+        assert((ic.ic_flags & IEEE80211_F_AUTO_JOIN) && find(length));
+        if (prefix) assert(find(zero) && find(zero)->sae_password[0] == 'y');
+    };
+    auto counted = [&](ioctl_nw_id request) {
+        return user.sDISASSOCIATE_NWID(&user, &request, true);
+    };
+    for (unsigned invalid : {0u, NWID_LEN + 1u, UINT32_MAX}) {
+        auto bad = id;
+        bad.len = invalid;
+        assert(counted(bad) == kIOReturnBadArgument);
+        unchanged();
+    }
+    auto bad = id;
+    ++bad.version;
+    assert(counted(bad) == kIOReturnBadArgument);
+    bad = id;
+    bad.nwid[0] = 'b';
+    assert(counted(bad) == kIOReturnNotFound);
+    unchanged();
+
+    ioctl_disassociate text{};
+    memcpy(text.ssid, id.nwid, length);
+    if (zero >= 0) {
+        assert(user.sDISASSOCIATE(&user, &text, true) == kIOReturnBadArgument);
+        unchanged();
+        // A text-only client may have zero-padded everything after the prefix.
+        memset(text.ssid + zero, 0, NWID_LEN - zero);
+        assert(user.sDISASSOCIATE(&user, &text, true) == kIOReturnBadArgument);
+        unchanged();
+        if (prefix) {
+            // The ambiguity can exist only in the saved list. The current
+            // network and the requested network both have the short name.
+            ni.ni_esslen = zero;
+            ieee80211_set_ess(&ic, find(zero), &ni);
+            assert(user.sDISASSOCIATE(&user, &text, true) == kIOReturnBadArgument);
+            assert(!ic.leaves && !ic.scans && find(length) && find(zero));
+            assert(ic.ic_sae_password[0] == 'y');
+            ni.ni_esslen = length;
+            ieee80211_set_ess(&ic, find(length), &ni);
+        }
+        assert(!counted(id));
+    } else {
+        assert(!user.sDISASSOCIATE(&user, &text, true));
+    }
+    assert(ic.leaves == 1 && ic.scans == 1 && !find(length));
+    assert(!ic.ic_sae_password_len && !ic.ic_sae_password[0] && !ic.ic_des_esslen);
+    if (prefix) {
+        assert(find(zero) && find(zero)->sae_password[0] == 'y');
+        assert(ic.ic_flags & IEEE80211_F_AUTO_JOIN);
+        // Even after the binary profile is gone, never truncate nonzero suffixes.
+        if (zero + 1 < NWID_LEN) {
+            auto invalid = text;
+            invalid.ssid[zero + 1] = 'b';
+            assert(user.sDISASSOCIATE(&user, &invalid, true) == kIOReturnBadArgument);
+            assert(ic.scans == 1 && find(zero));
+        }
+        assert(!user.sDISASSOCIATE(&user, &text, true));
+    }
+    assert(TAILQ_EMPTY(&ic.ic_ess) && !(ic.ic_flags & IEEE80211_F_AUTO_JOIN));
+}
+
+static void disconnectUnsaved() {
+    ieee80211com ic{};
+    TAILQ_INIT(&ic.ic_ess);
+    Hal hal{&ic};
+    SimpleMtkWlan driver{&hal};
+    MtkWlanUserClient user;
+    user.fDriver = &driver;
+    ieee80211_node ni{3, {'a','b','c'}};
+    ic.ic_bss = &ni;
+    ioctl_disassociate text{};
+    for (bool named : {false, true}) {
+        ic.ic_state = IEEE80211_S_RUN;
+        if (named) memcpy(text.ssid, ni.ni_essid, ni.ni_esslen);
+        assert(!user.sDISASSOCIATE(&user, &text, true));
+    }
+    assert(ic.leaves == 2 && ic.scans == 2 && TAILQ_EMPTY(&ic.ic_ess));
+}
+
 int main() {
+    disconnectUnsaved();
+    for (int length = 1; length <= NWID_LEN; ++length) {
+        deleteProfile(length, -1, false);
+        for (int zero = 0; zero < length; ++zero) {
+            deleteProfile(length, zero, false);
+            if (zero) deleteProfile(length, zero, true);
+        }
+    }
     ioctl_nw_id id = {};
     ioctl_wpa_key pass = {};
     size_t s, n;
@@ -148,6 +291,6 @@ int main() {
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "simple"
     subprocess.run(["clang++", "-std=c++14", "-fsanitize=address,undefined",
-                    "-fno-sanitize-recover=all", "-x", "c++", "-", "-o", str(exe)],
+                    "-fno-sanitize-recover=all", "-I", str(root / "include"), "-x", "c++", "-", "-o", str(exe)],
                    input=main, text=True, check=True)
     subprocess.run([exe], check=True)

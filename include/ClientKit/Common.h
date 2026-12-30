@@ -104,6 +104,8 @@ struct ioctl_associate {
     struct ioctl_wpa_key wpa_key;
 };
 
+/* Legacy text request. For exact SSID bytes, use IOCTL_80211_DISASSOCIATE_NWID
+ * with ioctl_nw_id, version IOCTL_VERSION and len in [1, NWID_LEN]. */
 struct ioctl_disassociate {
     unsigned int version;
     unsigned char ssid[NWID_LEN];

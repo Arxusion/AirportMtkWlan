@@ -32,6 +32,8 @@ Tahoe uses a 21-byte capability vector. Offsets start at `capabilities[0]`, afte
 
 WCL passes a 1–64 byte password as `keyCipher=10`. A 32-byte value of type 6 or 7 is a PMK. Legacy Apple80211 requests have a 32-byte key field. SimpleMtkWlan uses ClientKit's length fields and keeps the SAE password in its in-memory network profile for auto-join. Disconnect clears active credentials. Replacing or deleting a saved profile clears its stored credentials.
 
+To disconnect and remove a saved profile by exact SSID, pass an `ioctl_nw_id` to `IOCTL_MASK | IOCTL_80211_DISASSOCIATE_NWID`. Set `version` to `IOCTL_VERSION` and `len` to the number of bytes in `nwid` (1–32). Zero bytes count toward the length. The legacy `IOCTL_80211_DISASSOCIATE` still accepts zero-padded or full-width text names. Ambiguous names return `kIOReturnBadArgument` before disconnecting. An empty legacy name only disconnects and never deletes a profile.
+
 WCL accepts two optional controller dictionaries. Each key is the lowercase hexadecimal encoding of the raw SSID bytes, e.g. `4c6162` for `Lab`.
 
 | Property | Value |
