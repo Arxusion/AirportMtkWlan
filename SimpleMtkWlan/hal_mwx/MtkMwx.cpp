@@ -15371,10 +15371,16 @@ MtkMwx::debugPoll()
 			if (ic->ic_state == IEEE80211_S_AUTH && ic->ic_ft.phase == FT_AUTHENTICATING) {
 				MWX_DEV_LOG(sc, "FT authentication timeout, restarting SAE\n");
 				ieee80211_ft_rx_auth(ic, ic->ic_bss, NULL, 0, IEEE80211_STATUS_UNSPECIFIED);
-			} else {
-				MWX_DEV_LOG(sc, "management retries exhausted in state %d\n", ic->ic_state);
-				ieee80211_new_state(ic, IEEE80211_S_INIT, -1);
+				break;
 			}
+#ifdef AIRPORT_WCL
+			/* Each successful retransmission rearms the management timer.
+			 * The watchdog may never get to retire this candidate. */
+			if (ieee80211_wcl_candidate_failed(ic, IEEE80211_STATUS_UNSPECIFIED))
+				break;
+#endif
+			MWX_DEV_LOG(sc, "management retries exhausted in state %d\n", ic->ic_state);
+			ieee80211_new_state(ic, IEEE80211_S_INIT, -1);
 			break;
 		}
 	}

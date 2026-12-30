@@ -12,6 +12,8 @@ The tests extract the actual constructors and wire structures from the driver. K
 
 The WCL test uses a temporary directory. It exercises ordered BSSID selection across bands, one-shot channel hints, security filtering, authentication timeouts, association rejection and the final WCL notification. Candidates share one connection profile and one join deadline. A successful association pins the selected BSSID. Legacy requests with no BSSID retain normal scan selection.
 
+The retry cases run the watchdog before the HAL retry switch on each tick. A successful simulated enqueue rearms the management timer. If the first AP stays silent, the second must receive an authentication and an association request. If both stay silent, WCL must get one failure for the last candidate. The tests also cover a full queue, a late refusal, comeback waits, single-AP joins and the FT authentication fallback.
+
 ## WCL association completion
 
 The test captures the bytes passed to `postMessage` for both Airport targets. Its expected byte array is independent of the driver declaration. The reference is the x86_64 Tahoe `IO80211Family` receiver and the matching `AppleBCMWLANJoinAdapter` sender. The original Sequoia import also used this event size. Compiling a target does not validate its running kernel.

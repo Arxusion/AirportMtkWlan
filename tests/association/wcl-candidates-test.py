@@ -10,6 +10,7 @@ proto = (net / "ieee80211_proto.c").read_text()
 var = (net / "ieee80211_var.h").read_text()
 rx = (net / "ieee80211_input.c").read_text()
 wcl = (root / "AirportMtkWlan/WCL/WCL.cpp").read_text()
+hal = (root / "SimpleMtkWlan/hal_mwx/MtkMwx.cpp").read_text()
 
 
 def function(source, signature):
@@ -30,6 +31,9 @@ methods = [
     function(proto, "bool\nieee80211_wcl_candidate_failed("),
     function((net / "ieee80211.c").read_text(), "void\nieee80211_watchdog("),
 ]
+retry = hal.index("struct mwx_mgmt_retry {")
+wait = next(line for line in (net / "ieee80211_node.h").read_text().splitlines()
+            if line.split()[:2] == ["#define", "IEEE80211_TRANS_WAIT"])
 event = wcl[wcl.index("case IEEE80211_EVT_STA_ASSOC_DONE:"):wcl.index("case IEEE80211_EVT_STA_DEAUTH:")]
 result = var.index("struct ieee80211_wcl_assoc_result {")
 transition = proto.index("ic->ic_state = nstate;", proto.index("int\nieee80211_newstate("))
@@ -41,6 +45,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (out / "reject.inc").write_text(block(rx, "if (status != IEEE80211_STATUS_SUCCESS && !ieee80211_wcl_candidate_failed("))
     (out / "selection.inc").write_text("\n".join(methods))
     (out / "completion.inc").write_text(event)
+    (out / "retry.inc").write_text(wait + "\n" + hal[retry:hal.index("\n};", retry) + 3])
+    (out / "poll.inc").write_text(block(hal, "switch (retry.next(ic, sc->sc_assoc_gen)) {"))
     exe = out / "candidates"
     for target in ("__MAC_15_2", "__MAC_26_0"):
         subprocess.run(["clang++", "-std=c++14", "-fsanitize=address,undefined",

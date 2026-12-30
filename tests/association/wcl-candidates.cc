@@ -1,4 +1,5 @@
 #include <cassert>
+#include <initializer_list>
 #include <sys/types.h>
 #include "AirportMtkWlan/WCL/WCL.hpp"
 
@@ -16,7 +17,8 @@ using namespace AirportWCL;
 #define IEEE80211_ADDR_COPY(a, b) memcpy(a, b, 6)
 #define IEEE80211_IS_CHAN_2GHZ(ch) ((ch) <= 14)
 #define IEEE80211_IS_CHAN_5GHZ(ch) ((ch) > 14)
-#define IEEE80211_SEND_MGMT(...) 0
+#define IEEE80211_SEND_MGMT(ic, ni, type, seq) submit(ic, ni, type, seq)
+#define MWX_DEV_LOG(...)
 #define ieee80211_new_state(ic, state, mgt) ((ic)->ic_newstate(ic, state, mgt))
 #define ISSET(x, y) ((x) & (y))
 #define isclr(active, ch) (!(active)[ch])
@@ -39,13 +41,21 @@ enum {
     IEEE80211_M_STA=1, IEEE80211_STA_BSS, IEEE80211_S_SCAN, IEEE80211_S_AUTH,
     IEEE80211_S_ASSOC, IEEE80211_S_RUN, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_FC0_SUBTYPE_AUTH,
     IEEE80211_STATUS_UNSPECIFIED=1, IEEE80211_EVT_STA_ASSOC_DONE, FT_AUTHENTICATING,
-    IFF_DEBUG=1, IEEE80211_STATUS_SUCCESS=0
+    IFF_DEBUG=1, IEEE80211_STATUS_SUCCESS=0, IEEE80211_S_INIT=0,
+    IEEE80211_AUTH_OPEN_REQUEST=1, IEEE80211_FC0_SUBTYPE_ASSOC_REQ,
+    IEEE80211_FC0_SUBTYPE_REASSOC_REQ, FT_REASSOCIATING, SAE_STATE_COMMITTED, SAE_STATE_CONFIRMED
 };
+enum ieee80211_akm : unsigned {};
+bool ieee80211_is_sae_akm(ieee80211_akm akm) {
+    return akm == IEEE80211_AKM_SAE || akm == IEEE80211_AKM_FT_SAE;
+}
+struct ieee80211_sae { int state = SAE_STATE_COMMITTED, group = 19; };
 constexpr int32_t kIOReturnError = static_cast<int32_t>(0xe00002bcU), kIOReturnSuccess = 0;
 int ieee80211_debug = 0;
 enum ieee80211_phymode { mode };
 struct _ifnet { int if_flags = 0, if_timer = 0; };
 struct ieee80211_node {
+    ieee80211_sae *ni_sae = nullptr;
     ieee80211_node *next = nullptr;
     uint8_t ni_macaddr[6]{}, ni_bssid[6]{}, ni_essid[32]{'x'}, ni_rsnxe[3]{};
     int ni_esslen = 1, ni_chan = 1, ni_rssi = 1, ni_capinfo = 3, ni_fails = 0, ni_assoc_fail = 0;
@@ -72,6 +82,9 @@ struct ieee80211com {
     uint8_t ic_des_essid[32]{'x'}, ic_des_bssid[6]{}, ic_chan_active[256]{};
     struct { bool permits(const uint8_t *, int, bool, int) const { return true; } } ic_transition;
     struct { int phase = 0; } ic_ft;
+    struct { bool hold = false; bool holdRetries() const { return hold; } } ic_assoc_wait;
+    unsigned enqueued[3]{}, ftFallbacks = 0;
+    bool queueFull = false;
     uint16_t ic_assoc_status = 0;
     ieee80211_phymode ic_curmode = mode;
     ieee80211_node *ic_tree = nullptr, *ic_bss = nullptr;
@@ -144,6 +157,18 @@ void timeout_del(int *) {}
 ieee80211_node *ieee80211_find_node(ieee80211com *ic, const uint8_t *) { return ic->ic_tree; }
 void ieee80211_deselect_ess(ieee80211com *) { assert(false); }
 void ieee80211_node_join_bss(ieee80211com *, ieee80211_node *, int = 0);
+#include "retry.inc"
+// Model successful management enqueue, including the timer rearm in ieee80211_send_mgmt.
+static int submit(ieee80211com *ic, ieee80211_node *ni, int, int) {
+    if (ic->queueFull) return 1;
+    assert(ni == ic->ic_bss && ni->ni_bssid[5] < 3);
+    ++ic->enqueued[ni->ni_bssid[5]];
+    ic->ic_mgt_timer = IEEE80211_TRANS_WAIT;
+    return 0;
+}
+static void ieee80211_ft_rx_auth(ieee80211com *ic, ieee80211_node *, void *, int, int) {
+    ++ic->ftFallbacks;
+}
 #include "selection.inc"
 
 static void transition(ieee80211com *ic, int nstate) {
@@ -157,6 +182,94 @@ static void transition(ieee80211com *ic, int nstate) {
 static void reject(ieee80211com *ic, uint16_t status) {
     auto *ni = ic->ic_bss;
 #include "reject.inc"
+}
+
+static void candidateRetries() {
+    enum Scenario { Silent, Refused, BothSilent, AuthSilent, FullQueue, Comeback, Single, FtAuth };
+    for (auto scenario : {Silent, Refused, BothSilent, AuthSilent, FullQueue, Comeback, Single, FtAuth}) {
+        ieee80211_node a(1, 6), b(2, 36), active;
+        ieee80211_sae sae;
+        a.next = &b;
+        a.ni_sae = b.ni_sae = &sae;
+        ieee80211com state{};
+        auto *ic = &state;
+        ic->ic_tree = &a;
+        ic->ic_bss = &active;
+        ic->ic_chan_active[6] = ic->ic_chan_active[36] = true;
+        memcpy(ic->ic_des_bssid, a.ni_bssid, 6);
+        auto &list = ic->ic_wcl_candidates;
+        list.append(a.ni_bssid, 6);
+        if (scenario != Single) list.append(b.ni_bssid, 36);
+        struct { uint32_t sc_assoc_gen = 1; } radio, *sc = &radio;
+        mwx_mgmt_retry retry{};
+        auto tick = [&] {
+            // AirportItlwm::halDebugPollGated runs these in this order.
+            ieee80211_watchdog(&ic->ic_if);
+#include "poll.inc"
+        };
+        auto join = [&](ieee80211_node *expected) {
+            auto *choice = ieee80211_node_choose_bss(ic, 0, nullptr);
+            assert(choice == expected);
+            ieee80211_node_join_bss(ic, choice);
+            assert(ic->queued == IEEE80211_S_AUTH);
+            transition(ic, IEEE80211_S_AUTH);
+            assert(!submit(ic, &active, IEEE80211_FC0_SUBTYPE_AUTH, 1));
+            if (scenario == AuthSilent && expected == &a) return;
+            if (scenario == FtAuth) { ic->ic_ft.phase = FT_AUTHENTICATING; return; }
+            transition(ic, IEEE80211_S_ASSOC);
+            assert(!submit(ic, &active, IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0));
+        };
+        auto exhaust = [&] {
+            // Stay silent until a state change, FT fallback or a terminal failure.
+            ic->queued = -1;
+            for (int i = 0; i < 2 * IEEE80211_TRANS_WAIT && ic->queued < 0 && !ic->ftFallbacks; ++i)
+                tick();
+        };
+        join(&a);
+        if (scenario == Comeback) {
+            ic->ic_assoc_wait.hold = true;
+            tick(); tick();
+            assert(ic->enqueued[1] == 2 && !ic->scans);
+            ic->ic_assoc_wait.hold = false;
+            assert(!submit(ic, &active, IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0));
+        }
+        ic->queueFull = scenario == FullQueue;
+        if (scenario == Refused) {
+            reject(ic, 17);
+        } else {
+            const auto sent = ic->enqueued[1];
+            exhaust();
+            assert((ic->enqueued[1] > sent) == (scenario != FullQueue));
+        }
+        assert(!ic->notifications);
+        if (scenario == Single) {
+            assert(ic->queued == IEEE80211_S_INIT && !ic->scans);
+            continue;
+        }
+        if (scenario == FtAuth) {
+            assert(ic->ftFallbacks == 1 && !ic->scans && list.current(a.ni_bssid));
+            continue;
+        }
+        assert(ic->scans == 1 && ic->queued == IEEE80211_S_SCAN && !ic->ic_mgt_timer);
+        assert(!list.current(a.ni_bssid) && !ic->enqueued[2]);
+        reject(ic, 17); // A late response cannot advance an already retired candidate.
+        assert(ic->scans == 1 && !ic->notifications);
+        ++sc->sc_assoc_gen;
+        ic->queueFull = false;
+        transition(ic, IEEE80211_S_SCAN);
+        join(&b);
+        assert(ic->enqueued[2] == 2 && list.current(b.ni_bssid));
+        if (scenario == BothSilent) {
+            exhaust();
+            assert(ic->failures == 1 && !ic->joinPending);
+            ic->checkWire(b.ni_bssid, IEEE80211_STATUS_UNSPECIFIED, true, 0, kIOReturnError);
+        } else {
+            transition(ic, IEEE80211_S_RUN);
+            assert(!ic->failures && ic->assocNotified);
+            ic->checkWire(b.ni_bssid, 0, true, 0, 0);
+        }
+        assert(!ieee80211_wcl_candidate_failed(ic, 17) && ic->notifications == 1);
+    }
 }
 
 static void decode() {
@@ -251,6 +364,7 @@ static void associationEvents() {
 int main() {
     decode();
     associationEvents();
+    candidateRetries();
     ieee80211_node a(1, 6, 10), b(2, 149, 80), other(3, 36, 90), active;
     other.next = &b; b.next = &a;
     ieee80211com ic{};
