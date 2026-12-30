@@ -104,6 +104,8 @@ struct ioctl_associate {
     struct ioctl_wpa_key wpa_key;
 };
 
+/* Legacy text request. For exact SSID bytes, use IOCTL_80211_DISASSOCIATE_NWID
+ * with ioctl_nw_id, version IOCTL_VERSION and len in [1, NWID_LEN]. */
 struct ioctl_disassociate {
     unsigned int version;
     unsigned char ssid[NWID_LEN];
@@ -137,7 +139,13 @@ enum mtk80211_cipher {
     MTK80211_CIPHER_TKIP        = 0x00000004,
     MTK80211_CIPHER_CCMP        = 0x00000008,
     MTK80211_CIPHER_WEP104        = 0x00000010,
-    MTK80211_CIPHER_BIP        = 0x00000020    /* 11w */
+    MTK80211_CIPHER_BIP          = 0x00000020,   /* BIP-CMAC-128 */
+    MTK80211_CIPHER_CCMP_256     = 0x00000040,
+    MTK80211_CIPHER_GCMP         = 0x00000080,
+    MTK80211_CIPHER_GCMP_256     = 0x00000100,
+    MTK80211_CIPHER_BIP_CMAC_256 = 0x00000200,
+    MTK80211_CIPHER_BIP_GMAC     = 0x00000400,
+    MTK80211_CIPHER_BIP_GMAC_256 = 0x00000800
 };
 
 enum mtk80211_wpa_proto {
@@ -159,7 +167,11 @@ enum mtk80211_akm {
     MTK80211_AKM_8021X        = 0x00000001,
     MTK80211_AKM_PSK        = 0x00000002,
     MTK80211_AKM_SHA256_8021X    = 0x00000004,    /* 11w */
-    MTK80211_AKM_SHA256_PSK    = 0x00000008    /* 11w */
+    MTK80211_AKM_SHA256_PSK    = 0x00000008,   /* 11w */
+    MTK80211_AKM_SAE           = 0x00000010,
+    MTK80211_AKM_FT_8021X      = 0x00000020,
+    MTK80211_AKM_FT_PSK        = 0x00000040,
+    MTK80211_AKM_FT_SAE        = 0x00000080
 };
 
 struct ioctl_network_info {

@@ -932,6 +932,12 @@ ieee80211_watchdog(struct _ifnet *ifp)
                       ic->ic_state == IEEE80211_S_ASSOC ?
                       "association" : "authentication",
                       ether_sprintf(ic->ic_bss->ni_macaddr));
+#ifdef AIRPORT_WCL
+            // Preserve FT's retry with full SAE before moving to another AP.
+            if (ic->ic_ft.phase != FT_AUTHENTICATING &&
+                ieee80211_wcl_candidate_failed(ic, IEEE80211_STATUS_UNSPECIFIED))
+                goto done;
+#endif
             ni = ieee80211_find_node(ic, ic->ic_bss->ni_macaddr);
             if (ni)
                 ni->ni_fails++;

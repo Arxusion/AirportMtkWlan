@@ -55,6 +55,7 @@ private:
     static IOReturn sWPA_KEY(OSObject* target, void* data, bool isSet);
     static IOReturn sASSOCIATE(OSObject* target, void* data, bool isSet);
     static IOReturn sDISASSOCIATE(OSObject* target, void* data, bool isSet);
+    static IOReturn sDISASSOCIATE_NWID(OSObject* target, void* data, bool isSet);
     static IOReturn sJOIN(OSObject* target, void* data, bool isSet);
     static IOReturn sSCAN(OSObject* target, void* data, bool isSet);
     static IOReturn sSCAN_RESULT(OSObject* target, void* data, bool isSet);

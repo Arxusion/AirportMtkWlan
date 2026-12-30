@@ -58,6 +58,7 @@ public:
     bool startImpl(IOService *provider);
     IOReturn halDebugPollAction(void *arg0, void *arg1, void *arg2, void *arg3);
     virtual void stop(IOService *provider) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     virtual IOReturn getHardwareAddress(IOEthernetAddress* addrP) override;
     virtual IOReturn setHardwareAddress(const IOEthernetAddress * addrP) override;
     virtual IOReturn enable(IONetworkInterface *netif) override;
@@ -90,8 +91,8 @@ public:
     virtual IOReturn setWakeOnMagicPacket( bool active ) override;
     
     void releaseAll();
-    void joinSSID(const char *ssid, const char *pwd);
-    void associateSSID(const char *ssid, const char *pwd);
+    bool joinSSID(const char *ssid, size_t ssidLen, const char *pwd, size_t passwordLen);
+    bool associateSSID(const char *ssid, size_t ssidLen, const char *pwd, size_t passwordLen);
     void watchdogAction(IOTimerEventSource *timer);
     
     bool initPCIPowerManagment(IOPCIDevice *provider);
@@ -124,10 +125,4 @@ public:
     bool magicPacketEnabled;
     bool magicPacketSupported;
     
-    //connect params
-    struct ieee80211_wpaparams wpa;
-    struct ieee80211_wpapsk psk;
-    struct ieee80211_nwkey nwkey;
-    struct ieee80211_join join;
-    struct ieee80211_nwid nwid;
 };

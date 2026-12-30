@@ -69,8 +69,6 @@
 
 void    ieee80211_prf(const u_int8_t *, size_t, const u_int8_t *, size_t,
         const u_int8_t *, size_t, u_int8_t *, size_t);
-void    ieee80211_kdf(const u_int8_t *, size_t, const u_int8_t *, size_t,
-        const u_int8_t *, size_t, u_int8_t *, size_t);
 void    ieee80211_derive_pmkid(enum ieee80211_akm, const u_int8_t *,
         const u_int8_t *, const u_int8_t *, u_int8_t *);
 
@@ -114,6 +112,7 @@ ieee80211_crypto_detach(struct _ifnet *ifp)
 
 	/* clear pre-shared key from memory */
 	explicit_bzero(ic->ic_psk, IEEE80211_PMK_LEN);
+	ieee80211_clear_sae_credentials(ic);
 
 #ifndef IEEE80211_STA_ONLY
 	timeout_del(&ic->ic_tkip_micfail_timeout);
@@ -132,6 +131,7 @@ ieee80211_crypto_clear_groupkeys(struct ieee80211com *ic)
             (*ic->ic_delete_key)(ic, NULL, k);
         explicit_bzero(k, sizeof(*k));
     }
+    ic->ic_igtk_kid = 0;
 }
 
 /*
@@ -144,8 +144,14 @@ ieee80211_cipher_keylen(enum ieee80211_cipher cipher)
 	case IEEE80211_CIPHER_WEP40:
 		return 5;
 	case IEEE80211_CIPHER_TKIP:
+	case IEEE80211_CIPHER_CCMP_256:
+	case IEEE80211_CIPHER_GCMP_256:
+	case IEEE80211_CIPHER_BIP_CMAC_256:
+	case IEEE80211_CIPHER_BIP_GMAC_256:
 		return 32;
 	case IEEE80211_CIPHER_CCMP:
+	case IEEE80211_CIPHER_GCMP:
+	case IEEE80211_CIPHER_BIP_GMAC:
 		return 16;
 	case IEEE80211_CIPHER_WEP104:
 		return 13;
@@ -154,6 +160,29 @@ ieee80211_cipher_keylen(enum ieee80211_cipher cipher)
 	default:	/* unknown cipher */
 		return 0;
 	}
+}
+
+/* A retransmitted message 3 must not authorize a pending firmware install. */
+int
+ieee80211_rsn_keys_ready(const struct ieee80211com *ic, const struct ieee80211_node *ni)
+{
+    const struct ieee80211_key *ptk = &ni->ni_pairwise_key;
+    if (ni->ni_rsncipher != IEEE80211_CIPHER_USEGROUP &&
+        (ptk->k_cipher != ni->ni_rsncipher || (ptk->k_flags & IEEE80211_KEY_PENDING)))
+        return 0;
+    if (ic->ic_def_txkey < 0 || ic->ic_def_txkey > 3)
+        return 0;
+    const struct ieee80211_key *gtk = &ic->ic_nw_keys[ic->ic_def_txkey];
+    if (gtk->k_flags & IEEE80211_KEY_PENDING)
+        return 0;
+    if (!(ni->ni_flags & IEEE80211_NODE_MFP))
+        return 1;
+    if ((ic->ic_igtk_kid != 4 && ic->ic_igtk_kid != 5) ||
+        !(gtk->k_flags & IEEE80211_KEY_GROUP) || gtk->k_cipher != ni->ni_rsngroupcipher)
+        return 0;
+    const struct ieee80211_key *igtk = &ic->ic_nw_keys[ic->ic_igtk_kid];
+    return igtk->k_cipher == ni->ni_rsngroupmgmtcipher &&
+        (igtk->k_flags & (IEEE80211_KEY_IGTK | IEEE80211_KEY_PENDING)) == IEEE80211_KEY_IGTK;
 }
 
 int
@@ -171,9 +200,15 @@ ieee80211_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         error = ieee80211_tkip_set_key(ic, k);
         break;
     case IEEE80211_CIPHER_CCMP:
+    case IEEE80211_CIPHER_CCMP_256:
+    case IEEE80211_CIPHER_GCMP:
+    case IEEE80211_CIPHER_GCMP_256:
         error = ieee80211_ccmp_set_key(ic, k);
         break;
     case IEEE80211_CIPHER_BIP:
+    case IEEE80211_CIPHER_BIP_CMAC_256:
+    case IEEE80211_CIPHER_BIP_GMAC:
+    case IEEE80211_CIPHER_BIP_GMAC_256:
         error = ieee80211_bip_set_key(ic, k);
         break;
     default:
@@ -202,9 +237,15 @@ ieee80211_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         ieee80211_tkip_delete_key(ic, k);
         break;
     case IEEE80211_CIPHER_CCMP:
+    case IEEE80211_CIPHER_CCMP_256:
+    case IEEE80211_CIPHER_GCMP:
+    case IEEE80211_CIPHER_GCMP_256:
         ieee80211_ccmp_delete_key(ic, k);
         break;
     case IEEE80211_CIPHER_BIP:
+    case IEEE80211_CIPHER_BIP_CMAC_256:
+    case IEEE80211_CIPHER_BIP_GMAC:
+    case IEEE80211_CIPHER_BIP_GMAC_256:
         ieee80211_bip_delete_key(ic, k);
         break;
     default:
@@ -226,7 +267,8 @@ ieee80211_get_txkey(struct ieee80211com *ic, const struct ieee80211_frame *wh,
         return &ni->ni_pairwise_key;
 
     /* All other cases (including WEP) use a group key. */
-    if (ni->ni_flags & IEEE80211_NODE_MFP)
+    if ((ni->ni_flags & IEEE80211_NODE_MFP) &&
+        (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT)
         kid = ic->ic_igtk_kid;
     else
         kid = ic->ic_def_txkey;
@@ -241,7 +283,7 @@ ieee80211_get_rxkey(struct ieee80211com *ic, mbuf_t m,
    struct ieee80211_key *k = NULL;
    struct ieee80211_frame *wh;
    u_int16_t kid;
-   u_int8_t *ivp, *mmie;
+   u_int8_t *ivp, mmie[4];
    int hdrlen;
 
    wh = mtod(m, struct ieee80211_frame *);
@@ -261,18 +303,19 @@ ieee80211_get_rxkey(struct ieee80211com *ic, mbuf_t m,
        kid = ivp[3] >> 6;
        k = &ic->ic_nw_keys[kid];
    } else {
-       /* retrieve integrity group key id from MMIE */
-       if (mbuf_len(m) < sizeof(*wh) + IEEE80211_MMIE_LEN)
+       const size_t len = ieee80211_mmie_len(ni->ni_rsngroupmgmtcipher);
+       const size_t total = mbuf_pkthdr_len(m);
+       if (!len || total < sizeof(*wh) + len ||
+           mbuf_copydata(m, total - len, sizeof(mmie), mmie) ||
+           mmie[0] != IEEE80211_ELEMID_MMIE || mmie[1] != len - 2)
            return NULL;
-       /* it is assumed management frames are contiguous */
-       mmie = (u_int8_t *)wh + mbuf_len(m) - IEEE80211_MMIE_LEN;
-       /* check that MMIE is valid */
-       if (mmie[0] != IEEE80211_ELEMID_MMIE || mmie[1] != 16)
-           return NULL;
-       kid = LE_READ_2(&mmie[2]);
+       kid = LE_READ_2(mmie + 2);
        if (kid != 4 && kid != 5)
            return NULL;
        k = &ic->ic_nw_keys[kid];
+       if (k->k_cipher != ni->ni_rsngroupmgmtcipher ||
+           !(k->k_flags & IEEE80211_KEY_IGTK))
+           return NULL;
    }
 
    return k;
@@ -299,9 +342,15 @@ ieee80211_encrypt(struct ieee80211com *ic, mbuf_t m0,
 		m0 = ieee80211_tkip_encrypt(ic, m0, k);
 		break;
 	case IEEE80211_CIPHER_CCMP:
+	case IEEE80211_CIPHER_CCMP_256:
+	case IEEE80211_CIPHER_GCMP:
+	case IEEE80211_CIPHER_GCMP_256:
 		m0 = ieee80211_ccmp_encrypt(ic, m0, k);
 		break;
 	case IEEE80211_CIPHER_BIP:
+	case IEEE80211_CIPHER_BIP_CMAC_256:
+	case IEEE80211_CIPHER_BIP_GMAC:
+	case IEEE80211_CIPHER_BIP_GMAC_256:
 		m0 = ieee80211_bip_encap(ic, m0, k);
 		break;
 	default:
@@ -333,9 +382,15 @@ ieee80211_decrypt(struct ieee80211com *ic, mbuf_t m0,
         m0 = ieee80211_tkip_decrypt(ic, m0, k);
         break;
     case IEEE80211_CIPHER_CCMP:
+    case IEEE80211_CIPHER_CCMP_256:
+    case IEEE80211_CIPHER_GCMP:
+    case IEEE80211_CIPHER_GCMP_256:
         m0 = ieee80211_ccmp_decrypt(ic, m0, k);
         break;
     case IEEE80211_CIPHER_BIP:
+    case IEEE80211_CIPHER_BIP_CMAC_256:
+    case IEEE80211_CIPHER_BIP_GMAC:
+    case IEEE80211_CIPHER_BIP_GMAC_256:
         m0 = ieee80211_bip_decap(ic, m0, k);
         break;
     default:
@@ -411,14 +466,26 @@ ieee80211_kdf(const u_int8_t *key, size_t key_len, const u_int8_t *label,
  * Derive Pairwise Transient Key (PTK) (see 8.5.1.2).
  */
 void
-ieee80211_derive_ptk(enum ieee80211_akm akm, const u_int8_t *pmk,
+ieee80211_derive_ptk(enum ieee80211_akm akm, enum ieee80211_cipher cipher,
+    const u_int8_t *pmk,
     const u_int8_t *aa, const u_int8_t *spa, const u_int8_t *anonce,
     const u_int8_t *snonce, struct ieee80211_ptk *ptk)
 {
-	void (*kdf)(const u_int8_t *, size_t, const u_int8_t *, size_t,
-        const u_int8_t *, size_t, u_int8_t *, size_t);
     u_int8_t buf[2 * IEEE80211_ADDR_LEN + 2 * EAPOL_KEY_NONCE_LEN];
     int ret;
+
+    if (akm == IEEE80211_AKM_FT_SAE) {
+        /* IEEE 802.11r uses PMK-R1 and ordered SNonce, ANonce, BSSID, STA. */
+        static const uint8_t ftLabel[] = "FT-PTK";
+        memcpy(buf, snonce, 32);
+        memcpy(buf + 32, anonce, 32);
+        memcpy(buf + 64, aa, 6);
+        memcpy(buf + 70, spa, 6);
+        memset(ptk, 0, sizeof(*ptk));
+        ieee80211_kdf(pmk, IEEE80211_PMK_LEN, ftLabel, sizeof(ftLabel) - 1,
+            buf, sizeof(buf), (uint8_t *)ptk, ieee80211_is_256_cipher(cipher) ? 64 : 48);
+        return;
+    }
 
     /* Min(AA,SPA) || Max(AA,SPA) */
     ret = memcmp(aa, spa, IEEE80211_ADDR_LEN) < 0;
@@ -430,9 +497,17 @@ ieee80211_derive_ptk(enum ieee80211_akm akm, const u_int8_t *pmk,
     memcpy(&buf[12], ret ? anonce : snonce, EAPOL_KEY_NONCE_LEN);
     memcpy(&buf[44], ret ? snonce : anonce, EAPOL_KEY_NONCE_LEN);
 
-    kdf = ieee80211_is_sha256_akm(akm) ? ieee80211_kdf : ieee80211_prf;
-    (*kdf)(pmk, IEEE80211_PMK_LEN, (const u_int8_t *)"Pairwise key expansion", 23,
-        buf, sizeof buf, (u_int8_t *)ptk, sizeof(*ptk));
+    static const u_int8_t label[] = "Pairwise key expansion";
+    /* The SHA-256 KDF encodes the requested length. KCK/KEK stay 128 bits. */
+    const size_t ptklen = sizeof(ptk->kck) + sizeof(ptk->kek) +
+        (ieee80211_is_256_cipher(cipher) || cipher == IEEE80211_CIPHER_TKIP ? 32 : 16);
+    memset(ptk, 0, sizeof(*ptk));
+    if (akm == IEEE80211_AKM_SAE || ieee80211_is_sha256_akm(akm))
+        ieee80211_kdf(pmk, IEEE80211_PMK_LEN, label, sizeof(label) - 1,
+            buf, sizeof(buf), (u_int8_t *)ptk, ptklen);
+    else
+        ieee80211_prf(pmk, IEEE80211_PMK_LEN, label, sizeof(label),
+            buf, sizeof(buf), (u_int8_t *)ptk, ptklen);
 }
 
 static void
@@ -514,6 +589,7 @@ ieee80211_eapol_key_mic(struct ieee80211_eapol_key *key, const u_int8_t *kck)
         /* truncate HMAC-SHA1 to its 128 MSBs */
         memcpy(key->mic, digest, EAPOL_KEY_MIC_LEN);
         break;
+    case EAPOL_KEY_DESC_AKM_DEFINED:
     case EAPOL_KEY_DESC_V3:
         AES_CMAC_Init(&ctx.cmac);
         AES_CMAC_SetKey(&ctx.cmac, kck);
@@ -521,6 +597,8 @@ ieee80211_eapol_key_mic(struct ieee80211_eapol_key *key, const u_int8_t *kck)
         AES_CMAC_Final(key->mic, &ctx.cmac);
         break;
     }
+    explicit_bzero(&ctx, sizeof(ctx));
+    explicit_bzero(digest, sizeof(digest));
 }
 
 /*
@@ -580,6 +658,7 @@ ieee80211_eapol_key_encrypt(struct ieee80211com *ic,
         rc4_crypt(&ctx.rc4, data, data, len);
         break;
     case EAPOL_KEY_DESC_V2:
+    case EAPOL_KEY_DESC_AKM_DEFINED:
     case EAPOL_KEY_DESC_V3:
         if (len < 16 || (len & 7) != 0) {
             /* insert padding */
@@ -633,13 +712,19 @@ ieee80211_eapol_key_decrypt(struct ieee80211_eapol_key *key,
         rc4_crypt(&ctx.rc4, data, data, len);
         return 0;
     case EAPOL_KEY_DESC_V2:
+    case EAPOL_KEY_DESC_AKM_DEFINED:
     case EAPOL_KEY_DESC_V3:
         /* Key Data Length must be a multiple of 8 */
         if (len < 16 + 8 || (len & 7) != 0)
             return 1;
         len -= 8;    /* AES Key Wrap adds 8 bytes */
         aes_key_wrap_set_key(&ctx.aes, kek, 16);
-        return aes_key_unwrap(&ctx.aes, data, data, len / 8);
+        const int error = aes_key_unwrap(&ctx.aes, data, data, len / 8);
+        explicit_bzero(&ctx, sizeof(ctx));
+        if (error) return 1;
+        /* The last eight encrypted bytes are not part of the unwrapped IEs. */
+        BE_WRITE_2(key->paylen, len);
+        return 0;
     }
 
     return 1;    /* unknown Key Descriptor Version */

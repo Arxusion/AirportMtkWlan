@@ -1915,12 +1915,15 @@ getCARD_CAPABILITIES(OSObject *object,
     cd->capabilities[9] |= (1 << 1);
     if (fHalService->getDriverInfo()->is5GBandSupport())
         cd->capabilities[3] |= 0x20;
-    /* PMF (byte 2 bit 0) and WPA3-SAE (byte 5 bit 3) read after version field. */
+#if __IO80211_TARGET == __MAC_26_0
+    AirportWCL::addTahoeSecurityCapabilities(cd->capabilities, caps & IEEE80211_C_MFP);
+#else
+    // Sequoia uses the 19-byte capability layout.
     if (caps & IEEE80211_C_MFP) {
         cd->capabilities[2] |= (1 << 0);
         cd->capabilities[5] |= (1 << 3);
     }
-
+#endif
     // Tahoe WCLDeviceConfiguration::isHeSupported reads byte 17, bit 7.
     // WCL uses this capability together with the BSS HE IE for PHY reporting.
     if (caps & IEEE80211_C_HE)

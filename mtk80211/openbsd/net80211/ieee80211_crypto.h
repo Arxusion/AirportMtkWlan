@@ -56,7 +56,13 @@ enum ieee80211_cipher {
 	IEEE80211_CIPHER_TKIP		= 0x00000004,
 	IEEE80211_CIPHER_CCMP		= 0x00000008,
 	IEEE80211_CIPHER_WEP104		= 0x00000010,
-	IEEE80211_CIPHER_BIP		= 0x00000020	/* 11w */
+	IEEE80211_CIPHER_BIP		= 0x00000020,	/* BIP-CMAC-128 */
+	IEEE80211_CIPHER_CCMP_256	= 0x00000040,
+	IEEE80211_CIPHER_GCMP		= 0x00000080,
+	IEEE80211_CIPHER_GCMP_256	= 0x00000100,
+	IEEE80211_CIPHER_BIP_CMAC_256	= 0x00000200,
+	IEEE80211_CIPHER_BIP_GMAC	= 0x00000400,
+	IEEE80211_CIPHER_BIP_GMAC_256	= 0x00000800
 };
 
 /*
@@ -73,6 +79,70 @@ enum ieee80211_akm {
 	IEEE80211_AKM_FT_PSK		= 0x00000040,	/* 802.11r FT PSK */
 	IEEE80211_AKM_FT_SAE		= 0x00000080	/* 802.11r FT SAE */
 };
+
+/* Masks are internal. RSN suite selectors are wire values, never masks. */
+#define IEEE80211_AES_CIPHERS (IEEE80211_CIPHER_CCMP | IEEE80211_CIPHER_CCMP_256 | \
+    IEEE80211_CIPHER_GCMP | IEEE80211_CIPHER_GCMP_256)
+#define IEEE80211_BIP_CIPHERS (IEEE80211_CIPHER_BIP | IEEE80211_CIPHER_BIP_CMAC_256 | \
+    IEEE80211_CIPHER_BIP_GMAC | IEEE80211_CIPHER_BIP_GMAC_256)
+
+static inline int
+ieee80211_is_aes_cipher(unsigned int c)
+{
+    return (c & IEEE80211_AES_CIPHERS) && !(c & (c - 1));
+}
+
+static inline int
+ieee80211_is_bip_cipher(unsigned int c)
+{
+    return (c & IEEE80211_BIP_CIPHERS) && !(c & (c - 1));
+}
+
+static inline int
+ieee80211_is_256_cipher(unsigned int c)
+{
+    return c == IEEE80211_CIPHER_CCMP_256 || c == IEEE80211_CIPHER_GCMP_256 ||
+        c == IEEE80211_CIPHER_BIP_CMAC_256 || c == IEEE80211_CIPHER_BIP_GMAC_256;
+}
+
+static inline unsigned int
+ieee80211_mmie_len(unsigned int c)
+{
+    /* Element header, Key ID, IPN and an 8- or 16-octet MIC. */
+    return c == IEEE80211_CIPHER_BIP ? 18 : (ieee80211_is_bip_cipher(c) ? 26 : 0);
+}
+
+static inline enum ieee80211_cipher
+ieee80211_choose_pairwise(unsigned int c)
+{
+    if (c & IEEE80211_CIPHER_GCMP_256) return IEEE80211_CIPHER_GCMP_256;
+    if (c & IEEE80211_CIPHER_CCMP_256) return IEEE80211_CIPHER_CCMP_256;
+    if (c & IEEE80211_CIPHER_GCMP) return IEEE80211_CIPHER_GCMP;
+    if (c & IEEE80211_CIPHER_CCMP) return IEEE80211_CIPHER_CCMP;
+    if (c & IEEE80211_CIPHER_TKIP) return IEEE80211_CIPHER_TKIP;
+    if (c & IEEE80211_CIPHER_USEGROUP) return IEEE80211_CIPHER_USEGROUP;
+    return IEEE80211_CIPHER_NONE;
+}
+
+static inline unsigned char
+ieee80211_rsn_cipher_type(enum ieee80211_cipher c)
+{
+    switch (c) {
+    case IEEE80211_CIPHER_USEGROUP: return 0;
+    case IEEE80211_CIPHER_WEP40: return 1;
+    case IEEE80211_CIPHER_TKIP: return 2;
+    case IEEE80211_CIPHER_CCMP: return 4;
+    case IEEE80211_CIPHER_WEP104: return 5;
+    case IEEE80211_CIPHER_BIP: return 6;
+    case IEEE80211_CIPHER_GCMP: return 8;
+    case IEEE80211_CIPHER_GCMP_256: return 9;
+    case IEEE80211_CIPHER_CCMP_256: return 10;
+    case IEEE80211_CIPHER_BIP_GMAC: return 11;
+    case IEEE80211_CIPHER_BIP_GMAC_256: return 12;
+    case IEEE80211_CIPHER_BIP_CMAC_256: return 13;
+    default: return 0xff;
+    }
+}
 
 #define IEEE80211_TKIP_HDRLEN	8
 #define IEEE80211_TKIP_MICLEN	8
@@ -95,24 +165,6 @@ enum ieee80211_akm {
 #define IEEE80211_PMK_LEN	32
 
 #ifdef _KERNEL 
-
-/*
- * One byte derived from a key, for the driver log: two log lines with
- * different values used different keys (equal values: almost surely the
- * same key). It cannot be turned back into the key.
- */
-static __inline u_int8_t
-ieee80211_key_check(const u_int8_t *key, size_t len)
-{
-	u_int32_t h = 2166136261U;
-	size_t i;
-
-	for (i = 0; i < len; i++) {
-		h ^= key[i];
-		h *= 16777619U;
-	}
-	return (u_int8_t)(h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24));
-}
 
 static __inline int
 ieee80211_is_8021x_akm(enum ieee80211_akm akm)
@@ -163,6 +215,7 @@ struct ieee80211_key {
 #define IEEE80211_KEY_GROUP	0x00000001	/* group data key */
 #define IEEE80211_KEY_TX	0x00000002	/* Tx+Rx */
 #define IEEE80211_KEY_IGTK	0x00000004	/* integrity group key */
+#define IEEE80211_KEY_PENDING	0x00000008	/* queued for firmware */
 #define IEEE80211_KEY_SWCRYPTO	0x00000080	/* loaded for software crypto */
 
 	u_int			k_len;
@@ -229,10 +282,13 @@ struct	ieee80211_pmk *ieee80211_pmksa_find(struct ieee80211com *,
 	    struct ieee80211_node *, const u_int8_t *);
 void	ieee80211_derive_pmkid(enum ieee80211_akm, const u_int8_t *,
 	    const u_int8_t *, const u_int8_t *, u_int8_t *);
-void	ieee80211_derive_ptk(enum ieee80211_akm, const u_int8_t *,
+void    ieee80211_kdf(const u_int8_t *, size_t, const u_int8_t *, size_t,
+        const u_int8_t *, size_t, u_int8_t *, size_t);
+void	ieee80211_derive_ptk(enum ieee80211_akm, enum ieee80211_cipher, const u_int8_t *,
 	    const u_int8_t *, const u_int8_t *, const u_int8_t *,
 	    const u_int8_t *, struct ieee80211_ptk *);
 int	ieee80211_cipher_keylen(enum ieee80211_cipher);
+int	ieee80211_rsn_keys_ready(const struct ieee80211com *, const struct ieee80211_node *);
 
 int	ieee80211_wep_set_key(struct ieee80211com *, struct ieee80211_key *);
 void	ieee80211_wep_delete_key(struct ieee80211com *,

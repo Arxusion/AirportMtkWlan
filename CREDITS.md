@@ -22,6 +22,16 @@ files.
 - OpenBSD `net80211`, PCI, crypto, and driver support code, including work by
   OpenBSD, NetBSD, FreeBSD, and individual contributors credited in the source
   headers.
+- [BearSSL 0.6](https://bearssl.org/bearssl-0.6.tar.gz) by Thomas Pornin.
+  The portable i31 arithmetic and NIST prime curve routines used for SAE are
+  included with their MIT license in `mtk80211/openbsd/crypto/sae_i31.h`.
+  The SAE-PK signature verifier also adapts the i31 ECDSA verification routine.
+- The optional offline test peers use a separate user-supplied copy of
+  [hostapd 2.11](https://w1.fi/releases/hostapd-2.11.tar.gz).
+  The SAE-PK tests use the published example passwords and SSID from
+  [hostap tests/hwsim/test_sae_pk.py](https://github.com/freebsd/freebsd-src/blob/f8262d7d8ac3000d0865826129738cd58a8fe1ab/tests/hwsim/test_sae_pk.py)
+  (Copyright 2020 The Linux Foundation, BSD-3-Clause). The test AP signing
+  keys stay in the external test tree. See the [hostap notice](tests/sae/hostap-NOTICE.txt).
 - MediaTek MT792x/OpenBSD `if_mwx` related driver code and definitions,
   including credits retained in `SimpleMtkWlan/hal_mwx/MtkMwx.cpp` and
   `SimpleMtkWlan/hal_mwx/if_mwxreg.h`.

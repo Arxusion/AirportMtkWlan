@@ -189,20 +189,6 @@ void AirportItlwmSkywalkInterface::associateSSID(uint8_t *ssid, uint32_t ssid_le
         ic->ic_flags &= ~IEEE80211_F_DESBSSID;
     }
 
-#ifndef AIRPORT_WCL
-    // AUTHTYPE_WPA3_SAE AUTHTYPE_WPA3_FT_SAE
-    // we don't really support WPA3, but we have announced we support WPA3 in card capability function. so we fake it as WPA2 to support some WPA2/WPA3 mix wifi connection.
-    if (authtype_upper == APPLE80211_AUTHTYPE_WPA3_SAE || authtype_upper == APPLE80211_AUTHTYPE_WPA3_FT_SAE) {
-        wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
-        authtype_upper |= APPLE80211_AUTHTYPE_WPA2_PSK;// hack
-    }
-    // AUTHTYPE_WPA3_ENTERPRISE AUTHTYPE_WPA3_FT_ENTERPRISE
-    if (authtype_upper == APPLE80211_AUTHTYPE_WPA3_ENTERPRISE || authtype_upper == APPLE80211_AUTHTYPE_WPA3_FT_ENTERPRISE) {
-        wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
-        authtype_upper |= APPLE80211_AUTHTYPE_WPA2;// hack
-    }
-    
-#endif
     if (authtype_upper & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2 | APPLE80211_AUTHTYPE_WPA2_PSK | APPLE80211_AUTHTYPE_FT_PSK | APPLE80211_AUTHTYPE_FT_8021X | APPLE80211_AUTHTYPE_SHA256_PSK | APPLE80211_AUTHTYPE_SHA256_8021X | APPLE80211_AUTHTYPE_WPA3_ENTERPRISE | APPLE80211_AUTHTYPE_WPA3_FT_ENTERPRISE)) {
         XYLog("%s %d\n", __FUNCTION__, __LINE__);
         wpa.i_protos = IEEE80211_WPA_PROTO_WPA1 | IEEE80211_WPA_PROTO_WPA2;
@@ -220,8 +206,6 @@ void AirportItlwmSkywalkInterface::associateSSID(uint8_t *ssid, uint32_t ssid_le
             explicit_bzero(passphrase, sizeof(passphrase));
         } else
             memcpy(ic->ic_psk, key, sizeof(ic->ic_psk));
-        XYLog("%s key len=%u, PSK key check %02x\n", __FUNCTION__, key_len,
-              ieee80211_key_check(ic->ic_psk, sizeof(ic->ic_psk)));
         ic->ic_flags |= IEEE80211_F_PSK;
         ieee80211_ioctl_setwpaparms(ic, &wpa);
     }
@@ -855,42 +839,55 @@ getNSS(struct apple80211_nss_data *data)
 IOReturn AirportItlwmSkywalkInterface::
 setASSOCIATE(struct apple80211_assoc_data *ad)
 {
-    XYLog("%s [%s] mode=%d ad_auth_lower=%d ad_auth_upper=%d rsn_ie_len=%d%s%s%s%s%s%s%s\n", __FUNCTION__, ad->ad_ssid, ad->ad_mode, ad->ad_auth_lower, ad->ad_auth_upper, ad->ad_rsn_ie_len,
-          (ad->ad_flags & 2) ? ", Instant Hotspot" : "",
-          (ad->ad_flags & 4) ? ", Auto Instant Hotspot" : "",
-          (ad->ad_rsn_ie[APPLE80211_MAX_RSN_IE_LEN] & 1) ? ", don't disassociate" : "",
-          (ad->ad_rsn_ie[APPLE80211_MAX_RSN_IE_LEN] & 2) ? ", don't blacklist" : "",
-          (ad->ad_rsn_ie[APPLE80211_MAX_RSN_IE_LEN] & 4) ? ", closed Network" : "",
-          (ad->ad_rsn_ie[APPLE80211_MAX_RSN_IE_LEN] & 8) ? ", 802.1X" : "",
-          (ad->ad_rsn_ie[APPLE80211_MAX_RSN_IE_LEN] & 0x20) ? ", force BSSID" : "");
-    
+    if (!ad || !ad->ad_ssid_len || ad->ad_ssid_len > sizeof(ad->ad_ssid) ||
+        ad->ad_key.key_len > sizeof(ad->ad_key.key) ||
+        ad->ad_rsn_ie_len > APPLE80211_MAX_RSN_IE_LEN)
+        return kIOReturnBadArgument;
+    if (ad->ad_mode == APPLE80211_AP_MODE_IBSS)
+        return kIOReturnUnsupported;
+    XYLog("%s ssid_len=%u mode=%d auth_lower=%d auth_upper=%d rsn_ie_len=%u\n",
+          __FUNCTION__, ad->ad_ssid_len, ad->ad_mode, ad->ad_auth_lower,
+          ad->ad_auth_upper, ad->ad_rsn_ie_len);
+    const unsigned sae = APPLE80211_AUTHTYPE_WPA3_SAE | APPLE80211_AUTHTYPE_WPA3_FT_SAE;
+    const unsigned psk = APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2_PSK |
+        APPLE80211_AUTHTYPE_FT_PSK | APPLE80211_AUTHTYPE_SHA256_PSK;
+#ifdef AIRPORT_WCL
+    // Keep the legacy request on the same serialized RSN path as WCL.
+    if (ad->ad_auth_upper & (sae | psk))
+        return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(16), ad);
+#else
+    if (ad->ad_auth_upper & sae)
+        return kIOReturnUnsupported;
+    if ((ad->ad_auth_upper & psk) && ad->ad_key.key_len < 8)
+        return kIOReturnBadArgument;
+#endif
+    if (!ad->ad_auth_upper && ad->ad_key.key_len &&
+        (ad->ad_key.key_index >= IEEE80211_WEP_NKID ||
+         (ad->ad_key.key_len != 5 && ad->ad_key.key_len != 13)))
+        return kIOReturnBadArgument;
+
     struct apple80211_rsn_ie_data rsn_ie_data;
     struct apple80211_authtype_data auth_type_data;
     struct ieee80211com *ic = fHalService->get80211Controller();
 
-    if (!ad)
-        return kIOReturnError;
-    
     if (ic->ic_state < IEEE80211_S_SCAN)
         return kIOReturnSuccess;
     
     if (ic->ic_state == IEEE80211_S_ASSOC || ic->ic_state == IEEE80211_S_AUTH)
         return kIOReturnSuccess;
 
-    if (ad->ad_mode != APPLE80211_AP_MODE_IBSS) {
-        ic->ic_apple_join_flags = ad->ad_flags;
-        disassocIsVoluntary = false;
-        auth_type_data.version = APPLE80211_VERSION;
-        auth_type_data.authtype_upper = ad->ad_auth_upper;
-        auth_type_data.authtype_lower = ad->ad_auth_lower;
-        setAUTH_TYPE(&auth_type_data);
-        rsn_ie_data.version = APPLE80211_VERSION;
-        rsn_ie_data.len = ad->ad_rsn_ie[1] + 2;
-        memcpy(rsn_ie_data.ie, ad->ad_rsn_ie, rsn_ie_data.len);
-        setRSN_IE(&rsn_ie_data);
+    ic->ic_apple_join_flags = ad->ad_flags;
+    disassocIsVoluntary = false;
+    auth_type_data.version = APPLE80211_VERSION;
+    auth_type_data.authtype_upper = ad->ad_auth_upper;
+    auth_type_data.authtype_lower = ad->ad_auth_lower;
+    setAUTH_TYPE(&auth_type_data);
+    rsn_ie_data.version = APPLE80211_VERSION;
+    rsn_ie_data.len = ad->ad_rsn_ie_len;
+    memcpy(rsn_ie_data.ie, ad->ad_rsn_ie, rsn_ie_data.len);
+    setRSN_IE(&rsn_ie_data);
 
-        associateSSID(ad->ad_ssid, ad->ad_ssid_len, ad->ad_bssid, ad->ad_auth_lower, ad->ad_auth_upper, ad->ad_key.key, ad->ad_key.key_len, ad->ad_key.key_index);
-    }
+    associateSSID(ad->ad_ssid, ad->ad_ssid_len, ad->ad_bssid, ad->ad_auth_lower, ad->ad_auth_upper, ad->ad_key.key, ad->ad_key.key_len, ad->ad_key.key_index);
     return kIOReturnSuccess;
 }
 

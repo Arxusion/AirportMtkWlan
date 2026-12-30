@@ -236,10 +236,24 @@ ieee80211_disable_wep(struct ieee80211com *ic)
 }
 
 void
+ieee80211_clear_sae_credentials(struct ieee80211com *ic)
+{
+    explicit_bzero(ic->ic_sae_password, sizeof(ic->ic_sae_password));
+    ic->ic_sae_password_len = 0;
+    explicit_bzero(ic->ic_sae_identifier, sizeof(ic->ic_sae_identifier));
+    ic->ic_sae_identifier_len = 0;
+#ifdef AIRPORT_WCL
+    ic->ic_wcl_personal_transition = false;
+#endif
+    ieee80211_ft_clear(ic);
+}
+
+void
 ieee80211_disable_rsn(struct ieee80211com *ic)
 {
 	ic->ic_flags &= ~(IEEE80211_F_PSK | IEEE80211_F_RSNON);
-	memset(ic->ic_psk, 0, sizeof(ic->ic_psk));
+	explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+    ieee80211_clear_sae_credentials(ic);
 	ic->ic_rsnprotos = 0;
 	ic->ic_rsnakms = 0;
 	ic->ic_rsngroupcipher = (enum ieee80211_cipher)0;
@@ -379,8 +393,8 @@ ieee80211_ioctl_setwpaparms(struct ieee80211com *ic,
 		ic->ic_rsngroupcipher = IEEE80211_CIPHER_WEP40;
 	else if (wpa->i_groupcipher == IEEE80211_WPA_CIPHER_TKIP)
 		ic->ic_rsngroupcipher = IEEE80211_CIPHER_TKIP;
-	else if (wpa->i_groupcipher == IEEE80211_WPA_CIPHER_CCMP)
-		ic->ic_rsngroupcipher = IEEE80211_CIPHER_CCMP;
+	else if (ieee80211_is_aes_cipher(wpa->i_groupcipher))
+		ic->ic_rsngroupcipher = (enum ieee80211_cipher)wpa->i_groupcipher;
 	else if (wpa->i_groupcipher == IEEE80211_WPA_CIPHER_WEP104)
 		ic->ic_rsngroupcipher = IEEE80211_CIPHER_WEP104;
 	else  {	/* set to default */
@@ -390,11 +404,7 @@ ieee80211_ioctl_setwpaparms(struct ieee80211com *ic,
 			ic->ic_rsngroupcipher = IEEE80211_CIPHER_CCMP;
 	}
 
-	ic->ic_rsnciphers = 0;
-	if (wpa->i_ciphers & IEEE80211_WPA_CIPHER_TKIP)
-		ic->ic_rsnciphers |= IEEE80211_CIPHER_TKIP;
-	if (wpa->i_ciphers & IEEE80211_WPA_CIPHER_CCMP)
-		ic->ic_rsnciphers |= IEEE80211_CIPHER_CCMP;
+	ic->ic_rsnciphers = wpa->i_ciphers & (IEEE80211_AES_CIPHERS | IEEE80211_CIPHER_TKIP);
 	if (wpa->i_ciphers & IEEE80211_WPA_CIPHER_USEGROUP)
 		ic->ic_rsnciphers = IEEE80211_CIPHER_USEGROUP;
 	if (ic->ic_rsnciphers == 0) { /* set to default (CCMP, TKIP if WPA1) */
@@ -442,18 +452,14 @@ ieee80211_ioctl_getwpaparms(struct ieee80211com *ic,
 		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_WEP40;
 	else if (ic->ic_rsngroupcipher == IEEE80211_CIPHER_TKIP)
 		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_TKIP;
-	else if (ic->ic_rsngroupcipher == IEEE80211_CIPHER_CCMP)
-		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_CCMP;
+	else if (ieee80211_is_aes_cipher(ic->ic_rsngroupcipher))
+		wpa->i_groupcipher = ic->ic_rsngroupcipher;
 	else if (ic->ic_rsngroupcipher == IEEE80211_CIPHER_WEP104)
 		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_WEP104;
 	else
 		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_NONE;
 
-	wpa->i_ciphers = 0;
-	if (ic->ic_rsnciphers & IEEE80211_CIPHER_TKIP)
-		wpa->i_ciphers |= IEEE80211_WPA_CIPHER_TKIP;
-	if (ic->ic_rsnciphers & IEEE80211_CIPHER_CCMP)
-		wpa->i_ciphers |= IEEE80211_WPA_CIPHER_CCMP;
+	wpa->i_ciphers = ic->ic_rsnciphers & (IEEE80211_AES_CIPHERS | IEEE80211_CIPHER_TKIP);
 	if (ic->ic_rsnciphers & IEEE80211_CIPHER_USEGROUP)
 		wpa->i_ciphers = IEEE80211_WPA_CIPHER_USEGROUP;
 
@@ -494,18 +500,14 @@ ieee80211_ess_getwpaparms(struct ieee80211_ess *ess,
 		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_WEP40;
 	else if (ess->rsngroupcipher == IEEE80211_CIPHER_TKIP)
 		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_TKIP;
-	else if (ess->rsngroupcipher == IEEE80211_CIPHER_CCMP)
-		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_CCMP;
+	else if (ieee80211_is_aes_cipher(ess->rsngroupcipher))
+		wpa->i_groupcipher = ess->rsngroupcipher;
 	else if (ess->rsngroupcipher == IEEE80211_CIPHER_WEP104)
 		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_WEP104;
 	else
 		wpa->i_groupcipher = IEEE80211_WPA_CIPHER_NONE;
 
-	wpa->i_ciphers = 0;
-	if (ess->rsnciphers & IEEE80211_CIPHER_TKIP)
-		wpa->i_ciphers |= IEEE80211_WPA_CIPHER_TKIP;
-	if (ess->rsnciphers & IEEE80211_CIPHER_CCMP)
-		wpa->i_ciphers |= IEEE80211_WPA_CIPHER_CCMP;
+	wpa->i_ciphers = ess->rsnciphers & (IEEE80211_AES_CIPHERS | IEEE80211_CIPHER_TKIP);
 	if (ess->rsnciphers & IEEE80211_CIPHER_USEGROUP)
 		wpa->i_ciphers = IEEE80211_WPA_CIPHER_USEGROUP;
 }

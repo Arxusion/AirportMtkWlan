@@ -63,10 +63,11 @@
 
 #include <crypto/aes.h>
 #include <crypto/cmac.h>
+#include "ieee80211_gcm.h"
 
 /* BIP software crypto context */
 struct ieee80211_bip_ctx {
-	AES_CMAC_CTX	cmac;
+	AES_CTX		aes;
 };
 
 /*
@@ -78,10 +79,17 @@ ieee80211_bip_set_key(struct ieee80211com *ic, struct ieee80211_key *k)
 {
 	struct ieee80211_bip_ctx *ctx;
 
+	if (!ieee80211_is_bip_cipher(k->k_cipher) ||
+	    k->k_len != ieee80211_cipher_keylen(k->k_cipher) ||
+	    (k->k_id != 4 && k->k_id != 5) || !(k->k_flags & IEEE80211_KEY_IGTK))
+		return EINVAL;
 	ctx = (struct ieee80211_bip_ctx *)malloc(sizeof(*ctx), 0, 0);
 	if (ctx == NULL)
 		return ENOMEM;
-	AES_CMAC_SetKey(&ctx->cmac, k->k_key);
+	if (AES_Setkey(&ctx->aes, k->k_key, k->k_len) != 0) {
+		free(ctx);
+		return EINVAL;
+	}
 	k->k_priv = ctx;
 	return 0;
 }
@@ -96,148 +104,125 @@ ieee80211_bip_delete_key(struct ieee80211com *ic, struct ieee80211_key *k)
 	k->k_priv = NULL;
 }
 
-/* pseudo-header used for BIP MIC computation */
-struct ieee80211_bip_frame {
-	u_int8_t	i_fc[2];
-	u_int8_t	i_addr1[IEEE80211_ADDR_LEN];
-	u_int8_t	i_addr2[IEEE80211_ADDR_LEN];
-	u_int8_t	i_addr3[IEEE80211_ADDR_LEN];
-} __packed;
-
-mbuf_t
-ieee80211_bip_encap(struct ieee80211com *ic, mbuf_t m0,
-    struct ieee80211_key *k)
+/*
+ * Authenticate the masked header, frame body and MMIE with its MIC zeroed.
+ * On RX, leave the original packet untouched until authentication succeeds.
+ */
+static int
+ieee80211_bip_mic(mbuf_t m, struct ieee80211_key *k, size_t body_end,
+    const uint8_t *mmie, size_t len, uint8_t mic[16])
 {
-	struct ieee80211_bip_ctx *ctx = (struct ieee80211_bip_ctx *)k->k_priv;
-	struct ieee80211_bip_frame aad;
-	struct ieee80211_frame *wh;
-	u_int8_t *mmie, mic[AES_CMAC_DIGEST_LENGTH];
-	mbuf_t m;
-    mbuf_t temp;
-
-	wh = mtod(m0, struct ieee80211_frame *);
-	_KASSERT((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) ==
-	    IEEE80211_FC0_TYPE_MGT);
-	/* clear Protected bit from group management frames */
-	wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
-
-	/* construct AAD (additional authenticated data) */
-	aad.i_fc[0] = wh->i_fc[0];
-	aad.i_fc[1] = wh->i_fc[1] & ~(IEEE80211_FC1_RETRY |
-	    IEEE80211_FC1_PWR_MGT | IEEE80211_FC1_MORE_DATA);
-	/* XXX 11n may require clearing the Order bit too */
-	IEEE80211_ADDR_COPY(aad.i_addr1, wh->i_addr1);
-	IEEE80211_ADDR_COPY(aad.i_addr2, wh->i_addr2);
-	IEEE80211_ADDR_COPY(aad.i_addr3, wh->i_addr3);
-
-	AES_CMAC_Init(&ctx->cmac);
-	AES_CMAC_Update(&ctx->cmac, (u_int8_t *)&aad, sizeof aad);
-	AES_CMAC_Update(&ctx->cmac, (u_int8_t *)&wh[1],
-	    mbuf_len(m0) - sizeof(*wh));
-
-	m = m0;
-	/* reserve trailing space for MMIE */
-	if (mbuf_trailingspace(m) < IEEE80211_MMIE_LEN) {
-        temp = NULL;
-        mbuf_mclget(MBUF_DONTWAIT, mbuf_type(m), &temp);
-		if (temp == NULL)
-			goto nospace;
-        mbuf_setnext(m, temp);
-		m = temp;
-        mbuf_setlen(m, 0);
-	}
-
-	/* construct Management MIC IE */
-	mmie = mtod(m, u_int8_t *) + mbuf_len(m);
-	mmie[0] = IEEE80211_ELEMID_MMIE;
-	mmie[1] = 16;
-	LE_WRITE_2(&mmie[2], k->k_id);
-	LE_WRITE_6(&mmie[4], k->k_tsc);
-	memset(&mmie[10], 0, 8);	/* MMIE MIC field set to 0 */
-
-	AES_CMAC_Update(&ctx->cmac, mmie, IEEE80211_MMIE_LEN);
-	AES_CMAC_Final(mic, &ctx->cmac);
-	/* truncate AES-128-CMAC to 64-bit */
-	memcpy(&mmie[10], mic, 8);
-
-    mbuf_setlen(m, mbuf_len(m) + IEEE80211_MMIE_LEN);
-    mbuf_pkthdr_setlen(m0, mbuf_pkthdr_len(m0) + IEEE80211_MMIE_LEN);
-
-	k->k_tsc++;
-
-	return m0;
- nospace:
-	ic->ic_stats.is_tx_nombuf++;
-	mbuf_freem(m0);
-	return NULL;
+    struct ieee80211_bip_ctx *key = (struct ieee80211_bip_ctx *)k->k_priv;
+    const struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+    const bool gmac = k->k_cipher == IEEE80211_CIPHER_BIP_GMAC ||
+        k->k_cipher == IEEE80211_CIPHER_BIP_GMAC_256;
+    struct ieee80211_gcm g;
+    AES_CMAC_CTX cmac;
+    uint8_t aad[20], data[128];
+    if (!key || body_end < sizeof(*wh) || mbuf_len(m) < sizeof(*wh) ||
+        (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_MGT ||
+        (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) ||
+        !IEEE80211_IS_MULTICAST(wh->i_addr1))
+        return EINVAL;
+    aad[0] = wh->i_fc[0];
+    aad[1] = wh->i_fc[1] & ~(IEEE80211_FC1_RETRY | IEEE80211_FC1_PWR_MGT |
+        IEEE80211_FC1_MORE_DATA);
+    IEEE80211_ADDR_COPY(aad + 2, wh->i_addr1);
+    IEEE80211_ADDR_COPY(aad + 8, wh->i_addr2);
+    IEEE80211_ADDR_COPY(aad + 14, wh->i_addr3);
+    if (gmac) {
+        uint8_t iv[12];
+        IEEE80211_ADDR_COPY(iv, wh->i_addr2);
+        for (unsigned i = 0; i < 6; ++i)
+            iv[6 + i] = mmie[9 - i];    /* A2 || IPN, most significant octet first */
+        ieee80211_gcm_init(&g, &key->aes, iv);
+        ieee80211_gcm_update(&g, aad, sizeof(aad));
+    } else {
+        cmac.aesctx = key->aes;
+        AES_CMAC_Init(&cmac);
+        AES_CMAC_Update(&cmac, aad, sizeof(aad));
+    }
+    int error = 0;
+    for (size_t pos = sizeof(*wh); pos < body_end; pos += sizeof(data)) {
+        const size_t n = body_end - pos < sizeof(data) ? body_end - pos : sizeof(data);
+        if (mbuf_copydata(m, pos, n, data)) {
+            error = EINVAL;
+            break;
+        }
+        if (gmac)
+            ieee80211_gcm_update(&g, data, n);
+        else
+            AES_CMAC_Update(&cmac, data, n);
+    }
+    if (gmac) {
+        ieee80211_gcm_update(&g, mmie, len);
+        ieee80211_gcm_final(&g, sizeof(aad) + body_end - sizeof(*wh) + len, 0, mic);
+    } else {
+        AES_CMAC_Update(&cmac, mmie, len);
+        AES_CMAC_Final(mic, &cmac);
+        explicit_bzero(&cmac, sizeof(cmac));
+    }
+    return error;
 }
 
 mbuf_t
-ieee80211_bip_decap(struct ieee80211com *ic, mbuf_t m0,
-    struct ieee80211_key *k)
+ieee80211_bip_encap(struct ieee80211com *ic, mbuf_t m, struct ieee80211_key *k)
 {
-	struct ieee80211_bip_ctx *ctx = (struct ieee80211_bip_ctx *)k->k_priv;
-	struct ieee80211_frame *wh;
-	struct ieee80211_bip_frame aad;
-	u_int8_t *mmie, mic0[8], mic[AES_CMAC_DIGEST_LENGTH];
-	u_int64_t ipn;
+    struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+    const size_t end = mbuf_pkthdr_len(m);
+    const size_t len = ieee80211_mmie_len(k->k_cipher);
+    uint8_t mmie[26] = {}, mic[16];
 
-	wh = mtod(m0, struct ieee80211_frame *);
-	_KASSERT((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) ==
-	    IEEE80211_FC0_TYPE_MGT);
+    if (!len || mbuf_len(m) < sizeof(*wh) || k->k_tsc >= 0xffffffffffffULL)
+        goto fail;
+    wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
+    mmie[0] = IEEE80211_ELEMID_MMIE;
+    mmie[1] = len - 2;
+    LE_WRITE_2(mmie + 2, k->k_id);
+    ++k->k_tsc;
+    LE_WRITE_6(mmie + 4, k->k_tsc);
+    if (ieee80211_bip_mic(m, k, end, mmie, len, mic))
+        goto fail;
+    memcpy(mmie + 10, mic, len - 10);
+    if (mbuf_copyback(m, end, len, mmie, MBUF_DONTWAIT)) {
+        ic->ic_stats.is_tx_nombuf++;
+        goto fail;
+    }
+    mbuf_pkthdr_setlen(m, end + len);
+    return m;
+fail:
+    mbuf_freem(m);
+    return NULL;
+}
 
-	/*
-	 * It is assumed that management frames are contiguous and that
-	 * the mbuf length has already been checked to contain at least
-	 * a header and a MMIE (checked in ieee80211_decrypt()).
-	 */
-	_KASSERT(m0->m_len >= sizeof(*wh) + IEEE80211_MMIE_LEN);
-	mmie = mtod(m0, u_int8_t *) + mbuf_len(m0) - IEEE80211_MMIE_LEN;
-
-	ipn = LE_READ_6(&mmie[4]);
-	if (ipn <= k->k_mgmt_rsc) {
-		/* replayed frame, discard */
-		ic->ic_stats.is_cmac_replays++;
-		mbuf_freem(m0);
-		return NULL;
-	}
-
-	/* save and mask MMIE MIC field to 0 */
-	memcpy(mic0, &mmie[10], 8);
-	memset(&mmie[10], 0, 8);
-
-	/* construct AAD (additional authenticated data) */
-	aad.i_fc[0] = wh->i_fc[0];
-	aad.i_fc[1] = wh->i_fc[1] & ~(IEEE80211_FC1_RETRY |
-	    IEEE80211_FC1_PWR_MGT | IEEE80211_FC1_MORE_DATA);
-	/* XXX 11n may require clearing the Order bit too */
-	IEEE80211_ADDR_COPY(aad.i_addr1, wh->i_addr1);
-	IEEE80211_ADDR_COPY(aad.i_addr2, wh->i_addr2);
-	IEEE80211_ADDR_COPY(aad.i_addr3, wh->i_addr3);
-
-	/* compute MIC */
-	AES_CMAC_Init(&ctx->cmac);
-	AES_CMAC_Update(&ctx->cmac, (u_int8_t *)&aad, sizeof aad);
-	AES_CMAC_Update(&ctx->cmac, (u_int8_t *)&wh[1],
-	    mbuf_len(m0) - sizeof(*wh));
-	AES_CMAC_Final(mic, &ctx->cmac);
-
-	/* check that MIC matches the one in MMIE */
-	if (timingsafe_bcmp(mic, mic0, 8) != 0) {
-		ic->ic_stats.is_cmac_icv_errs++;
-		mbuf_freem(m0);
-		return NULL;
-	}
-	/*
-	 * There is no need to trim the MMIE from the mbuf since it is
-	 * an information element and will be ignored by upper layers.
-	 * We do it anyway as it is cheap to do it here and because it
-	 * may be confused with fixed fields by upper layers.
-	 */
-	mbuf_adj(m0, -IEEE80211_MMIE_LEN);
-
-	/* update last seen packet number (MIC is validated) */
-	k->k_mgmt_rsc = ipn;
-
-	return m0;
+mbuf_t
+ieee80211_bip_decap(struct ieee80211com *ic, mbuf_t m, struct ieee80211_key *k)
+{
+    const size_t len = ieee80211_mmie_len(k->k_cipher);
+    const size_t total = mbuf_pkthdr_len(m);
+    uint8_t mmie[26], received[16], mic[16];
+    uint64_t ipn;
+    if (!len || total < sizeof(struct ieee80211_frame) + len ||
+        mbuf_copydata(m, total - len, len, mmie) ||
+        mmie[0] != IEEE80211_ELEMID_MMIE || mmie[1] != len - 2 ||
+        LE_READ_2(mmie + 2) != k->k_id)
+        goto fail;
+    ipn = LE_READ_6(mmie + 4);
+    if (ipn <= k->k_mgmt_rsc) {
+        ic->ic_stats.is_cmac_replays++;
+        goto fail;
+    }
+    memcpy(received, mmie + 10, len - 10);
+    memset(mmie + 10, 0, len - 10);
+    if (ieee80211_bip_mic(m, k, total - len, mmie, len, mic) ||
+        timingsafe_bcmp(mic, received, len - 10)) {
+        ic->ic_stats.is_cmac_icv_errs++;
+        goto fail;
+    }
+    mbuf_adj(m, -(int)len);
+    k->k_mgmt_rsc = ipn;
+    return m;
+fail:
+    mbuf_freem(m);
+    return NULL;
 }

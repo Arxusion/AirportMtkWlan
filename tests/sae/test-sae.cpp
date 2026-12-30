@@ -2,497 +2,250 @@
 #include <cstdio>
 #include <cstring>
 #include <cassert>
-#include <CommonCrypto/CommonDigest.h>
-#include <CommonCrypto/CommonHMAC.h>
+#include <cstdlib>
+#include <initializer_list>
+#include <cerrno>
+#include "host-hmac.hpp"
+#include <sys/types.h>
+#include "sha-driver.inc"
 
-typedef struct {
-    CCHmacContext ctx;
-} HMAC_SHA256_CTX;
-
-static void HMAC_SHA256_Init(HMAC_SHA256_CTX *c, const uint8_t *key, size_t len) {
-    CCHmacInit(&c->ctx, kCCHmacAlgSHA256, key, len);
-}
-
-static void HMAC_SHA256_Update(HMAC_SHA256_CTX *c, const uint8_t *data, size_t len) {
-    CCHmacUpdate(&c->ctx, data, len);
-}
-
-static void HMAC_SHA256_Final(uint8_t out[32], HMAC_SHA256_CTX *c) {
-    CCHmacFinal(&c->ctx, out);
-}
-
-// 256-bit unsigned integer (4 x 64-bit limbs, little-endian)
-struct u256 {
-    uint64_t w[4];
+// IEEE Std 802.11-2020 Annex J.10, as used in hostap common_module_tests.c.
+static const uint8_t addr1[] = {
+    0x4d, 0x3f, 0x2f, 0xff, 0xe3, 0x87,
+};
+static const uint8_t addr2[] = {
+    0xa5, 0xd8, 0xaa, 0x95, 0x8e, 0x3c,
+};
+static const uint8_t local_rand[] = {
+    0x99, 0x24, 0x65, 0xfd, 0x3d, 0xaa, 0x3c, 0x60, 0xaa, 0x65, 0x65, 0xb7,
+    0xf6, 0x2a, 0x2a, 0x7f, 0x2e, 0x12, 0xdd, 0x12, 0xf1, 0x98, 0xfa, 0xf4,
+    0xfb, 0xed, 0x89, 0xd7, 0xff, 0x1a, 0xce, 0x94,
+};
+static const uint8_t local_mask[] = {
+    0x95, 0x07, 0xa9, 0x0f, 0x77, 0x7a, 0x04, 0x4d, 0x6a, 0x08, 0x30, 0xb9,
+    0x1e, 0xa3, 0xd5, 0xdd, 0x70, 0xbe, 0xce, 0x44, 0xe1, 0xac, 0xff, 0xb8,
+    0x69, 0x83, 0xb5, 0xe1, 0xbf, 0x9f, 0xb3, 0x22,
+};
+static const uint8_t local_commit[] = {
+    0x13, 0x00, 0x2e, 0x2c, 0x0f, 0x0d, 0xb5, 0x24, 0x40, 0xad, 0x14, 0x6d,
+    0x96, 0x71, 0x14, 0xce, 0x00, 0x5c, 0xe1, 0xea, 0xb0, 0xaa, 0x2c, 0x2e,
+    0x5c, 0x28, 0x71, 0xb7, 0x74, 0xf6, 0xc2, 0x57, 0x5c, 0x65, 0xd5, 0xad,
+    0x9e, 0x00, 0x82, 0x97, 0x07, 0xaa, 0x36, 0xba, 0x8b, 0x85, 0x97, 0x38,
+    0xfc, 0x96, 0x1d, 0x08, 0x24, 0x35, 0x05, 0xf4, 0x7c, 0x03, 0x53, 0x76,
+    0xd7, 0xac, 0x4b, 0xc8, 0xd7, 0xb9, 0x50, 0x83, 0xbf, 0x43, 0x82, 0x7d,
+    0x0f, 0xc3, 0x1e, 0xd7, 0x78, 0xdd, 0x36, 0x71, 0xfd, 0x21, 0xa4, 0x6d,
+    0x10, 0x91, 0xd6, 0x4b, 0x6f, 0x9a, 0x1e, 0x12, 0x72, 0x62, 0x13, 0x25,
+    0xdb, 0xe1,
+};
+static const uint8_t peer_commit[] = {
+    0x13, 0x00, 0x59, 0x1b, 0x96, 0xf3, 0x39, 0x7f, 0xb9, 0x45, 0x10, 0x08,
+    0x48, 0xe7, 0xb5, 0x50, 0x54, 0x3b, 0x67, 0x20, 0xd8, 0x83, 0x37, 0xee,
+    0x93, 0xfc, 0x49, 0xfd, 0x6d, 0xf7, 0xe0, 0x8b, 0x52, 0x23, 0xe7, 0x1b,
+    0x9b, 0xb0, 0x48, 0xd3, 0x87, 0x3f, 0x20, 0x55, 0x69, 0x53, 0xa9, 0x6c,
+    0x91, 0x53, 0x6f, 0xd8, 0xee, 0x6c, 0xa9, 0xb4, 0xa6, 0x8a, 0x14, 0x8b,
+    0x05, 0x6a, 0x90, 0x9b, 0xe0, 0x3e, 0x83, 0xae, 0x20, 0x8f, 0x60, 0xf8,
+    0xef, 0x55, 0x37, 0x85, 0x80, 0x74, 0xdb, 0x06, 0x68, 0x70, 0x32, 0x39,
+    0x98, 0x62, 0x99, 0x9b, 0x51, 0x1e, 0x0a, 0x15, 0x52, 0xa5, 0xfe, 0xa3,
+    0x17, 0xc2,
+};
+static const uint8_t kck[] = {
+    0x1e, 0x73, 0x3f, 0x6d, 0x9b, 0xd5, 0x32, 0x56, 0x28, 0x73, 0x04, 0x33,
+    0x88, 0x31, 0xb0, 0x9a, 0x39, 0x40, 0x6d, 0x12, 0x10, 0x17, 0x07, 0x3a,
+    0x5c, 0x30, 0xdb, 0x36, 0xf3, 0x6c, 0xb8, 0x1a,
+};
+static const uint8_t pmk[] = {
+    0x4e, 0x4d, 0xfa, 0xb1, 0xa2, 0xdd, 0x8a, 0xc1, 0xa9, 0x17, 0x90, 0xf9,
+    0x53, 0xfa, 0xaa, 0x45, 0x2a, 0xe5, 0xc6, 0x87, 0x3a, 0xb7, 0x5b, 0x63,
+    0x60, 0x5b, 0xa6, 0x63, 0xf8, 0xa7, 0xfe, 0x59,
+};
+static const uint8_t pmkid[] = {
+    0x87, 0x47, 0xa6, 0x00, 0xee, 0xa3, 0xf9, 0xf2, 0x24, 0x75, 0xdf, 0x58,
+    0xca, 0x1e, 0x54, 0x98,
 };
 
-static const u256 p256 = {
-    { 0xFFFFFFFFFFFFFFFFULL, 0x00000000FFFFFFFFULL, 0x0000000000000000ULL, 0xFFFFFFFF00000001ULL }
+struct Packet { size_t len; uint8_t bytes[2048]; };
+using mbuf_t = Packet *;
+#include "ieee80211_sae.h"
+struct ieee80211_frame { uint8_t hdr[10], i_addr2[6], tail[8]; };
+struct ieee80211com {
+    uint8_t ic_myaddr[6], ic_psk[32];
+    char ic_sae_password[64];
+    uint8_t ic_sae_password_len, ic_sae_identifier[254], ic_sae_identifier_len;
+    unsigned commits;
+    int ic_assoc_status, ic_rsngroupmgmtcipher, state, transition;
+    unsigned confirms;
 };
-
-static const u256 q256 = {
-    { 0xF3B9CAC2FC632551ULL, 0xBCE6FAADA7179E84ULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFF00000000ULL }
+struct ieee80211_node {
+    ieee80211_sae *ni_sae;
+    uint8_t ni_bssid[6], ni_pmk[32], ni_pmkid[16];
+    int ni_flags, ni_rsngroupmgmtcipher;
+    int ni_rsnakms = 0x10;
+    uint8_t ni_essid[32], ni_esslen, ni_rsnxe[18];
+    bool ni_sae_h2e_only, ni_sae_pk, ni_sae_pk_required;
 };
+struct ieee80211_pmk { uint8_t pmk_pmkid[16]; } cache;
+#define IEEE80211_AKM_SAE 0x10
+#define ieee80211_pmksa_add(...) (&cache)
+#define IEEE80211_FC0_SUBTYPE_AUTH 0xb0
+#define ieee80211_new_state(ic,s,arg) do { (ic)->state = (s); (ic)->transition = (arg); } while (0)
+#define IEEE80211_SEND_MGMT(ic,ni,t,seq) do { \
+    assert((t) == IEEE80211_FC0_SUBTYPE_AUTH && ((seq) == 2 || (seq) == 1)); \
+    if ((seq) == 2) ++(ic)->confirms; else ++(ic)->commits; \
+} while (0)
+#define IEEE80211_S_ASSOC 3
+#define IEEE80211_NODE_PMK 0x0100
+#define IEEE80211_NODE_PMKID 0x0200
+#define IEEE80211_NODE_MFP 0x0080
+#define IEEE80211_CIPHER_BIP 0x20
+#define IEEE80211_AUTH_ALG_SAE 3
+#define IEEE80211_STATUS_SUCCESS 0
+#define IEEE80211_STATUS_UNSPECIFIED 1
+#define IEEE80211_PMK_LEN 32
+#define IEEE80211_PMKID_LEN 16
+#define XYLog(...) ((void)0)
+#define mbuf_allocpacket(a,n,c,p) ((*(p) = new Packet{}), 0)
+#define mbuf_pkthdr_setlen(m,n) ((void)0)
+#define mbuf_setlen(m,n) ((m)->len=(n))
+#define mbuf_len(m) ((m)->len)
+#define mtod(m,t) reinterpret_cast<t>((m)->bytes)
+#define LE_WRITE_2(p,v) do { (p)[0]=(v)&255; (p)[1]=(v)>>8; } while(0)
+#define LE_READ_2(p) ((p)[0] | ((p)[1]<<8))
+static int fail_after = -1;
+static void *test_alloc(size_t len) {
+    if (fail_after >= 0 && fail_after-- == 0) return nullptr;
+    return std::malloc(len);
+}
+#define malloc(n,...) test_alloc(n)
+#define explicit_bzero(p,n) memset(p,0,n)
+static bool fixtures;
+static unsigned draws;
+static void test_draw(void *out, size_t n) {
+    if (fixtures) {
+        ++draws;
+        for (size_t i = 0; i < n; ++i)
+            static_cast<uint8_t *>(out)[i] = (draws * 17 + i * 7) & 255;
+        return;
+    }
+    assert(n == 32 && draws < 2);
+    auto value = draws++ ? local_mask : local_rand;
+    for (size_t i = 0; i < n; ++i)
+        static_cast<uint8_t *>(out)[i] = value[i];
+}
+#define arc4random_buf test_draw
+#include "sae-driver.inc"
 
-static const u256 b256 = {
-    { 0x3BCE3C3E27D2604BULL, 0x651D06B0CC53B0F6ULL, 0xB3EBBD55769886BCULL, 0x5AC635D8AA3A93E7ULL }
-};
+static void receive_commit(ieee80211com &ic, ieee80211_node &ni, Packet &rx) {
+    rx.len = sizeof(ieee80211_frame) + 6 + sizeof(peer_commit);
+    memcpy(rx.bytes + 10, addr2, sizeof(addr2));
+    memcpy(rx.bytes + 30, peer_commit, sizeof(peer_commit));
+    ieee80211_sae_rx_auth(&ic, &rx, &ni, 1, 0);
+    assert(ic.state == 0 && ic.confirms == 1);
+    assert(ni.ni_sae->state == SAE_STATE_CONFIRMED);
+    assert(!memcmp(ni.ni_sae->kck, kck, sizeof(kck)));
+    assert(!memcmp(ni.ni_sae->pmk, pmk, sizeof(pmk)));
+}
 
-static const u256 gx256 = {
-    { 0xF4A13945D898C296ULL, 0x77037D812DEB33A0ULL, 0xF8BCE6E563A440F2ULL, 0x6B17D1F2E12C4247ULL }
-};
+#include "sae-peer.hpp"
 
-static const u256 gy256 = {
-    { 0xCBB6406837BF51F5ULL, 0x2BCE33576B315ECEULL, 0x8EE7EB4A7C0F9E16ULL, 0x4FE342E2FE1A7F9BULL }
-};
-
-static u256 u256_from_bytes(const uint8_t bytes[32]) {
-    u256 r = {};
-    for (int i = 0; i < 4; i++) {
-        uint64_t w = 0;
-        int byte_offset = 32 - (i + 1) * 8;
-        for (int b = 0; b < 8; b++) {
-            w = (w << 8) | bytes[byte_offset + b];
+int main(int argc, char **argv) {
+    if (argc > 2) return peer_test(argc, argv);
+    if (argc > 1) {
+        using namespace sae_crypto;
+        Curve c = {};
+        assert(c.init(19));
+        uint8_t input[64], result[32];
+        while (fread(input, sizeof(input), 1, stdin) == 1) {
+            Integer number = {};
+            br_i31_decode_reduce(number.v, input, sizeof(input), c.params->p);
+            br_i31_encode(result, sizeof(result), number.v);
+            fwrite(result, sizeof(result), 1, stdout);
         }
-        r.w[i] = w;
+        return 0;
     }
-    return r;
-}
-
-static void u256_to_bytes(const u256 &val, uint8_t bytes[32]) {
-    for (int i = 0; i < 4; i++) {
-        uint64_t w = val.w[i];
-        int byte_offset = 32 - (i + 1) * 8;
-        for (int b = 7; b >= 0; b--) {
-            bytes[byte_offset + b] = (uint8_t)w;
-            w >>= 8;
-        }
+    ieee80211com ic{};
+    ieee80211_node ni{};
+    memcpy(ic.ic_myaddr, addr1, sizeof(addr1));
+    memcpy(ni.ni_bssid, addr2, sizeof(addr2));
+    strcpy(ic.ic_sae_password, "mekmitasdigoat");
+    ic.ic_sae_password_len = strlen(ic.ic_sae_password);
+    ni.ni_sae_pk_required = true;
+    ni.ni_rsnxe[1] = 1;
+    for (unsigned flags : {0, 0x20, 0x60}) {
+        ni.ni_rsnxe[2] = flags;
+        assert(ieee80211_sae_start(&ic, &ni) == EINVAL && !ni.ni_sae);
     }
-}
-
-static int u256_cmp(const u256 &a, const u256 &b) {
-    for (int i = 3; i >= 0; i--) {
-        if (a.w[i] > b.w[i]) return 1;
-        if (a.w[i] < b.w[i]) return -1;
+    ni.ni_sae_pk_required = false;
+    memset(ni.ni_rsnxe, 0, sizeof(ni.ni_rsnxe));
+    for (int step = 0; step < 2; ++step) {
+        fail_after = step;
+        assert(ieee80211_sae_start(&ic, &ni) != 0 && !ni.ni_sae);
+        assert(!ni.ni_flags && !ic.state && !ic.confirms);
     }
-    return 0;
-}
+    assert(ieee80211_sae_start(&ic, &ni) == 0);
+    auto commit = ieee80211_sae_build_commit(&ic, &ni);
+    assert(commit && commit->len == 6 + sizeof(local_commit));
+    assert(!memcmp(commit->bytes + 6, local_commit, sizeof(local_commit)));
+    delete commit;
 
-static bool u256_is_zero(const u256 &a) {
-    return (a.w[0] | a.w[1] | a.w[2] | a.w[3]) == 0;
-}
+    // Ignore a different sender, a truncated message and our own Commit.
+    Packet rx{};
+    rx.len = 30 + sizeof(peer_commit);
+    memcpy(rx.bytes + 10, addr1, sizeof(addr1));
+    memcpy(rx.bytes + 30, peer_commit, sizeof(peer_commit));
+    ieee80211_sae_rx_auth(&ic, &rx, &ni, 1, 0);
+    assert(!ni.ni_sae->have_peer_commit && !ic.confirms);
+    memcpy(rx.bytes + 10, addr2, sizeof(addr2));
+    --rx.len;
+    ieee80211_sae_rx_auth(&ic, &rx, &ni, 1, 0);
+    assert(!ni.ni_sae->have_peer_commit && !ic.confirms);
+    ++rx.len;
+    memcpy(rx.bytes + 30, local_commit, sizeof(local_commit));
+    ieee80211_sae_rx_auth(&ic, &rx, &ni, 1, 0);
+    assert(!ni.ni_sae->have_peer_commit && !ic.confirms);
 
-static u256 u256_add(const u256 &a, const u256 &b, uint64_t *carry_out) {
-    u256 r;
-    unsigned __int128 c = 0;
-    for (int i = 0; i < 4; i++) {
-        c += (unsigned __int128)a.w[i] + b.w[i];
-        r.w[i] = (uint64_t)c;
-        c >>= 64;
-    }
-    if (carry_out) *carry_out = (uint64_t)c;
-    return r;
-}
+    memcpy(rx.bytes + 30, peer_commit, sizeof(peer_commit));
+    fail_after = 0;
+    ieee80211_sae_rx_auth(&ic, &rx, &ni, 1, 0);
+    assert(!ni.ni_sae->have_peer_commit && !ni.ni_flags && !ic.confirms);
+    receive_commit(ic, ni, rx);
+    // A repeat from this peer requests another Confirm without associating.
+    ieee80211_sae_rx_auth(&ic, &rx, &ni, 1, 0);
+    assert(ic.confirms == 2 && ic.state == 0);
+    assert(!memcmp(ni.ni_sae->kck, kck, sizeof(kck)));
+    auto confirm = ieee80211_sae_build_confirm(&ic, &ni);
+    uint8_t msg[194] = {1, 0}, token[32];
+    memcpy(msg + 2, local_commit + 2, 96);
+    memcpy(msg + 98, peer_commit + 2, 96);
+    CCHmac(kCCHmacAlgSHA256, kck, sizeof(kck), msg, sizeof(msg), token);
+    assert(confirm && confirm->len == 40);
+    assert(!memcmp(confirm->bytes + 8, token, sizeof(token)));
+    delete confirm;
 
-static u256 u256_sub(const u256 &a, const u256 &b, uint64_t *borrow_out) {
-    u256 r;
-    unsigned __int128 br = 0;
-    for (int i = 0; i < 4; i++) {
-        unsigned __int128 diff = (unsigned __int128)a.w[i] - b.w[i] - br;
-        r.w[i] = (uint64_t)diff;
-        br = (diff >> 127) & 1;
-    }
-    if (borrow_out) *borrow_out = (uint64_t)br;
-    return r;
-}
+    memcpy(msg + 2, peer_commit + 2, 96);
+    memcpy(msg + 98, local_commit + 2, 96);
+    rx.len = 64;
+    LE_WRITE_2(rx.bytes + 30, 1);
+    CCHmac(kCCHmacAlgSHA256, kck, sizeof(kck), msg, sizeof(msg), rx.bytes + 32);
+    ieee80211_sae_rx_auth(&ic, &rx, &ni, 2, 0);
+    assert(ic.state == IEEE80211_S_ASSOC && ic.transition == IEEE80211_FC0_SUBTYPE_AUTH);
+    assert(ni.ni_flags == (IEEE80211_NODE_PMK | IEEE80211_NODE_PMKID | IEEE80211_NODE_MFP));
+    assert(!memcmp(ni.ni_pmk, pmk, sizeof(pmk)));
+    assert(!memcmp(ni.ni_pmkid, pmkid, sizeof(pmkid)));
+    assert(!memcmp(cache.pmk_pmkid, pmkid, sizeof(pmkid)));
+    ieee80211_sae_free(&ni);
 
-static u256 u256_mod_add(const u256 &a, const u256 &b, const u256 &m) {
-    uint64_t c = 0;
-    u256 r = u256_add(a, b, &c);
-    if (c || u256_cmp(r, m) >= 0) {
-        r = u256_sub(r, m, nullptr);
-    }
-    return r;
-}
-
-static u256 u256_mod_sub(const u256 &a, const u256 &b, const u256 &m) {
-    uint64_t br = 0;
-    u256 r = u256_sub(a, b, &br);
-    if (br) {
-        r = u256_add(r, m, nullptr);
-    }
-    return r;
-}
-
-struct u512 {
-    uint64_t w[8];
-};
-
-static u512 u256_mul(const u256 &a, const u256 &b) {
-    u512 r = {};
-    for (int i = 0; i < 4; i++) {
-        unsigned __int128 c = 0;
-        for (int j = 0; j < 4; j++) {
-            c += (unsigned __int128)a.w[i] * b.w[j] + r.w[i + j];
-            r.w[i + j] = (uint64_t)c;
-            c >>= 64;
-        }
-        r.w[i + 4] += (uint64_t)c;
-    }
-    return r;
-}
-
-static u256 u512_mod(u512 a, const u256 &m) {
-    int m_bits = 0;
-    for (int i = 3; i >= 0; i--) {
-        if (m.w[i]) {
-            m_bits = (i + 1) * 64 - __builtin_clzll(m.w[i]);
-            break;
-        }
-    }
-    int a_bits = 0;
-    for (int i = 7; i >= 0; i--) {
-        if (a.w[i]) {
-            a_bits = (i + 1) * 64 - __builtin_clzll(a.w[i]);
-            break;
-        }
-    }
-    if (a_bits < m_bits) {
-        u256 r = { { a.w[0], a.w[1], a.w[2], a.w[3] } };
-        return r;
-    }
-    for (int shift = a_bits - m_bits; shift >= 0; shift--) {
-        int word_shift = shift / 64;
-        int bit_shift = shift % 64;
-        u512 sm = {};
-        unsigned __int128 c = 0;
-        for (int i = 0; i < 4; i++) {
-            unsigned __int128 val = (unsigned __int128)m.w[i] << bit_shift;
-            sm.w[word_shift + i] |= (uint64_t)val | (uint64_t)c;
-            c = val >> 64;
-        }
-        if (word_shift + 4 < 8) sm.w[word_shift + 4] |= (uint64_t)c;
-
-        bool greater_or_equal = true;
-        for (int i = 7; i >= 0; i--) {
-            if (a.w[i] > sm.w[i]) { greater_or_equal = true; break; }
-            if (a.w[i] < sm.w[i]) { greater_or_equal = false; break; }
-        }
-        if (greater_or_equal) {
-            unsigned __int128 br = 0;
-            for (int i = 0; i < 8; i++) {
-                unsigned __int128 diff = (unsigned __int128)a.w[i] - sm.w[i] - br;
-                a.w[i] = (uint64_t)diff;
-                br = (diff >> 127) & 1;
-            }
-        }
-    }
-    u256 rem = { { a.w[0], a.w[1], a.w[2], a.w[3] } };
-    return rem;
-}
-
-static u256 u256_mod_mul(const u256 &a, const u256 &b, const u256 &m) {
-    u512 prod = u256_mul(a, b);
-    return u512_mod(prod, m);
-}
-
-static u256 u256_mod_pow(u256 base, u256 exp, const u256 &m) {
-    u256 res = { { 1, 0, 0, 0 } };
-    while (!u256_is_zero(exp)) {
-        if (exp.w[0] & 1) {
-            res = u256_mod_mul(res, base, m);
-        }
-        base = u256_mod_mul(base, base, m);
-        for (int i = 0; i < 4; i++) {
-            exp.w[i] >>= 1;
-            if (i < 3 && (exp.w[i + 1] & 1)) exp.w[i] |= (1ULL << 63);
-        }
-    }
-    return res;
-}
-
-static u256 u256_mod_inv(const u256 &a, const u256 &m) {
-    u256 m_minus_2 = u256_sub(m, { { 2, 0, 0, 0 } }, nullptr);
-    return u256_mod_pow(a, m_minus_2, m);
-}
-
-struct PointJ {
-    u256 X, Y, Z;
-};
-
-struct PointA {
-    u256 x, y;
-};
-
-static PointJ point_double(const PointJ &P) {
-    if (u256_is_zero(P.Z)) return P;
-    u256 Z1_sq = u256_mod_mul(P.Z, P.Z, p256);
-    u256 A = u256_mod_mul(P.Y, P.Y, p256);
-    u256 B = u256_mod_mul(P.X, A, p256);
-    B = u256_mod_add(B, B, p256);
-    B = u256_mod_add(B, B, p256);
-    u256 C = u256_mod_mul(A, A, p256);
-    C = u256_mod_add(C, C, p256);
-    C = u256_mod_add(C, C, p256);
-    C = u256_mod_add(C, C, p256);
-    u256 t1 = u256_mod_sub(P.X, Z1_sq, p256);
-    u256 t2 = u256_mod_add(P.X, Z1_sq, p256);
-    u256 D = u256_mod_mul(t1, t2, p256);
-    u256 D3 = u256_mod_add(D, D, p256);
-    D3 = u256_mod_add(D3, D, p256);
-    u256 X3 = u256_mod_mul(D3, D3, p256);
-    X3 = u256_mod_sub(X3, B, p256);
-    X3 = u256_mod_sub(X3, B, p256);
-    u256 Y3 = u256_mod_sub(B, X3, p256);
-    Y3 = u256_mod_mul(D3, Y3, p256);
-    Y3 = u256_mod_sub(Y3, C, p256);
-    u256 Z3 = u256_mod_mul(P.Y, P.Z, p256);
-    Z3 = u256_mod_add(Z3, Z3, p256);
-    return { X3, Y3, Z3 };
-}
-
-static PointJ point_add(const PointJ &P, const PointJ &Q) {
-    if (u256_is_zero(P.Z)) return Q;
-    if (u256_is_zero(Q.Z)) return P;
-    u256 Z1_sq = u256_mod_mul(P.Z, P.Z, p256);
-    u256 Z2_sq = u256_mod_mul(Q.Z, Q.Z, p256);
-    u256 U1 = u256_mod_mul(P.X, Z2_sq, p256);
-    u256 U2 = u256_mod_mul(Q.X, Z1_sq, p256);
-    u256 S1 = u256_mod_mul(P.Y, Q.Z, p256);
-    S1 = u256_mod_mul(S1, Z2_sq, p256);
-    u256 S2 = u256_mod_mul(Q.Y, P.Z, p256);
-    S2 = u256_mod_mul(S2, Z1_sq, p256);
-    if (u256_cmp(U1, U2) == 0) {
-        if (u256_cmp(S1, S2) != 0) return { {}, { {1,0,0,0} }, {} };
-        return point_double(P);
-    }
-    u256 H = u256_mod_sub(U2, U1, p256);
-    u256 R = u256_mod_sub(S2, S1, p256);
-    u256 H_sq = u256_mod_mul(H, H, p256);
-    u256 H_cu = u256_mod_mul(H, H_sq, p256);
-    u256 X3 = u256_mod_mul(R, R, p256);
-    X3 = u256_mod_sub(X3, H_cu, p256);
-    u256 u1h2 = u256_mod_mul(U1, H_sq, p256);
-    X3 = u256_mod_sub(X3, u1h2, p256);
-    X3 = u256_mod_sub(X3, u1h2, p256);
-    u256 Y3 = u256_mod_sub(u1h2, X3, p256);
-    Y3 = u256_mod_mul(R, Y3, p256);
-    u256 s1h3 = u256_mod_mul(S1, H_cu, p256);
-    Y3 = u256_mod_sub(Y3, s1h3, p256);
-    u256 Z3 = u256_mod_mul(P.Z, Q.Z, p256);
-    Z3 = u256_mod_mul(Z3, H, p256);
-    return { X3, Y3, Z3 };
-}
-
-static PointJ point_mul(u256 k, PointJ P) {
-    PointJ R = { {}, { {1,0,0,0} }, {} };
-    while (!u256_is_zero(k)) {
-        if (k.w[0] & 1) R = point_add(R, P);
-        P = point_double(P);
-        for (int i = 0; i < 4; i++) {
-            k.w[i] >>= 1;
-            if (i < 3 && (k.w[i + 1] & 1)) k.w[i] |= (1ULL << 63);
-        }
-    }
-    return R;
-}
-
-static PointA to_affine(const PointJ &P) {
-    if (u256_is_zero(P.Z)) return { {}, {} };
-    u256 Z_inv = u256_mod_inv(P.Z, p256);
-    u256 Z_inv2 = u256_mod_mul(Z_inv, Z_inv, p256);
-    u256 Z_inv3 = u256_mod_mul(Z_inv2, Z_inv, p256);
-    return { u256_mod_mul(P.X, Z_inv2, p256), u256_mod_mul(P.Y, Z_inv3, p256) };
-}
-
-// Derive Password Element (PWE) via hunting-and-pecking
-static bool sae_derive_pwe(const char *password, size_t pwd_len,
-                           const uint8_t sta_mac[6], const uint8_t bssid[6],
-                           PointA &pwe_out) {
-    uint8_t salt[12];
-    if (memcmp(sta_mac, bssid, 6) > 0) {
-        memcpy(salt, sta_mac, 6);
-        memcpy(salt + 6, bssid, 6);
-    } else {
-        memcpy(salt, bssid, 6);
-        memcpy(salt + 6, sta_mac, 6);
-    }
-    u256 p_minus_1_div_2 = u256_sub(p256, { { 1, 0, 0, 0 } }, nullptr);
-    for (int i = 0; i < 4; i++) {
-        p_minus_1_div_2.w[i] >>= 1;
-        if (i < 3 && (p_minus_1_div_2.w[i + 1] & 1)) p_minus_1_div_2.w[i] |= (1ULL << 63);
-    }
-    u256 p_plus_1_div_4 = u256_add(p256, { { 1, 0, 0, 0 } }, nullptr);
-    for (int i = 0; i < 4; i++) {
-        p_plus_1_div_4.w[i] >>= 1;
-        if (i < 3 && (p_plus_1_div_4.w[i + 1] & 1)) p_plus_1_div_4.w[i] |= (1ULL << 63);
-    }
-    for (int i = 0; i < 4; i++) {
-        p_plus_1_div_4.w[i] >>= 1;
-        if (i < 3 && (p_plus_1_div_4.w[i + 1] & 1)) p_plus_1_div_4.w[i] |= (1ULL << 63);
-    }
-
-    u256 three = { { 3, 0, 0, 0 } };
-
-    for (uint8_t counter = 1; counter < 255; counter++) {
-        HMAC_SHA256_CTX ctx;
-        HMAC_SHA256_Init(&ctx, salt, sizeof(salt));
-        HMAC_SHA256_Update(&ctx, (const uint8_t *)password, (u_int)pwd_len);
-        HMAC_SHA256_Update(&ctx, &counter, 1);
-        uint8_t pwd_seed[32];
-        HMAC_SHA256_Final(pwd_seed, &ctx);
-
-        u256 x = u256_from_bytes(pwd_seed);
-        x = u512_mod({ { x.w[0], x.w[1], x.w[2], x.w[3], 0, 0, 0, 0 } }, p256);
-
-        // y^2 = (x^3 - 3x + b) mod p
-        u256 x3 = u256_mod_mul(x, x, p256);
-        x3 = u256_mod_mul(x3, x, p256);
-        u256 ax = u256_mod_mul(three, x, p256);
-        u256 y_sq = u256_mod_sub(x3, ax, p256);
-        y_sq = u256_mod_add(y_sq, b256, p256);
-
-        // Euler's criterion: y_sq^((p-1)/2) == 1 mod p
-        u256 qr = u256_mod_pow(y_sq, p_minus_1_div_2, p256);
-        if (qr.w[0] == 1 && qr.w[1] == 0 && qr.w[2] == 0 && qr.w[3] == 0) {
-            u256 y = u256_mod_pow(y_sq, p_plus_1_div_4, p256);
-            if ((y.w[0] & 1) != (pwd_seed[31] & 1)) {
-                y = u256_mod_sub(p256, y, p256);
-            }
-            pwe_out.x = x;
-            pwe_out.y = y;
-            return true;
-        }
-    }
-    return false;
-}
-
-// KDF-256 (IEEE 802.11-2016 11.5.17.2)
-static void sae_kdf_256(const uint8_t key[32], const char *label,
-                        const uint8_t context[32], uint8_t output[64]) {
-    uint16_t length_bits = 512;
-    uint8_t length_le[2] = { (uint8_t)(length_bits & 0xff), (uint8_t)(length_bits >> 8) };
-    size_t label_len = strlen(label);
-
-    for (uint16_t iter = 1; iter <= 2; iter++) {
-        uint8_t iter_le[2] = { (uint8_t)(iter & 0xff), (uint8_t)(iter >> 8) };
-        HMAC_SHA256_CTX ctx;
-        HMAC_SHA256_Init(&ctx, key, 32);
-        HMAC_SHA256_Update(&ctx, iter_le, sizeof(iter_le));
-        HMAC_SHA256_Update(&ctx, (const uint8_t *)label, (u_int)label_len);
-        HMAC_SHA256_Update(&ctx, context, 32);
-        HMAC_SHA256_Update(&ctx, length_le, sizeof(length_le));
-        HMAC_SHA256_Final(output + (iter - 1) * 32, &ctx);
-    }
-}
-
-int main() {
-    uint8_t sta_mac[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
-    uint8_t bssid[6] = { 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb };
-    const char *pwd = "TestWpa3Password!";
-
-    PointA pwe;
-    assert(sae_derive_pwe(pwd, strlen(pwd), sta_mac, bssid, pwe));
-    printf("PWE derived successfully!\n");
-
-    PointJ PWE_J = { pwe.x, pwe.y, { { 1, 0, 0, 0 } } };
-
-    // Station Commit:
-    u256 rand_sta = { { 0x12345678ULL, 0x9abcdef0ULL, 0x12345678ULL, 0x9abcdef0ULL } };
-    u256 mask_sta = { { 0x0fedcba9ULL, 0x87654321ULL, 0x0fedcba9ULL, 0x87654321ULL } };
-    u256 scalar_sta = u256_mod_add(rand_sta, mask_sta, q256);
-    PointA elem_sta_raw = to_affine(point_mul(mask_sta, PWE_J));
-    PointA elem_sta = { elem_sta_raw.x, u256_mod_sub(p256, elem_sta_raw.y, p256) };
-
-    // AP Commit:
-    u256 rand_ap = { { 0x55555555ULL, 0x55555555ULL, 0x55555555ULL, 0x55555555ULL } };
-    u256 mask_ap = { { 0x33333333ULL, 0x33333333ULL, 0x33333333ULL, 0x33333333ULL } };
-    u256 scalar_ap = u256_mod_add(rand_ap, mask_ap, q256);
-    PointA elem_ap_raw = to_affine(point_mul(mask_ap, PWE_J));
-    PointA elem_ap = { elem_ap_raw.x, u256_mod_sub(p256, elem_ap_raw.y, p256) };
-
-    // Station calculates shared secret K:
-    // term_sta = elem_ap + scalar_ap * PWE
-    PointJ term_sta_j = point_add({ elem_ap.x, elem_ap.y, { { 1, 0, 0, 0 } } }, point_mul(scalar_ap, PWE_J));
-    PointA K_sta = to_affine(point_mul(rand_sta, term_sta_j));
-
-    // AP calculates shared secret K:
-    // term_ap = elem_sta + scalar_sta * PWE
-    PointJ term_ap_j = point_add({ elem_sta.x, elem_sta.y, { { 1, 0, 0, 0 } } }, point_mul(scalar_sta, PWE_J));
-    PointA K_ap = to_affine(point_mul(rand_ap, term_ap_j));
-
-    assert(u256_cmp(K_sta.x, K_ap.x) == 0);
-    assert(u256_cmp(K_sta.y, K_ap.y) == 0);
-    printf("Station & AP Shared Secret Matched!\n");
-
-    // Key Derivation:
-    uint8_t z[32];
-    u256_to_bytes(K_sta.x, z);
-    uint8_t zeros[32] = {0};
-    uint8_t keyseed[32];
-    HMAC_SHA256_CTX hctx;
-    HMAC_SHA256_Init(&hctx, zeros, 32);
-    HMAC_SHA256_Update(&hctx, z, 32);
-    HMAC_SHA256_Final(keyseed, &hctx);
-
-    u256 sum_scalars = u256_mod_add(scalar_sta, scalar_ap, q256);
-    uint8_t context[32];
-    u256_to_bytes(sum_scalars, context);
-
-    uint8_t keys[64];
-    sae_kdf_256(keyseed, "SAE KCK and PMK", context, keys);
-    uint8_t kck[32], pmk[32];
-    memcpy(kck, keys, 32);
-    memcpy(pmk, keys + 32, 32);
-
-    // Compute Station Send-Confirm:
-    // HMAC-SHA256(KCK, send_confirm_counter || scalar_sta || elem_sta || scalar_ap || elem_ap)
-    uint16_t send_confirm_ctr = 1;
-    uint8_t scalar_sta_b[32], elem_sta_x[32], elem_sta_y[32];
-    uint8_t scalar_ap_b[32], elem_ap_x[32], elem_ap_y[32];
-    u256_to_bytes(scalar_sta, scalar_sta_b);
-    u256_to_bytes(elem_sta.x, elem_sta_x);
-    u256_to_bytes(elem_sta.y, elem_sta_y);
-    u256_to_bytes(scalar_ap, scalar_ap_b);
-    u256_to_bytes(elem_ap.x, elem_ap_x);
-    u256_to_bytes(elem_ap.y, elem_ap_y);
-
-    uint8_t sta_confirm[32];
-    HMAC_SHA256_Init(&hctx, kck, 32);
-    HMAC_SHA256_Update(&hctx, (const uint8_t *)&send_confirm_ctr, 2);
-    HMAC_SHA256_Update(&hctx, scalar_sta_b, 32);
-    HMAC_SHA256_Update(&hctx, elem_sta_x, 32);
-    HMAC_SHA256_Update(&hctx, elem_sta_y, 32);
-    HMAC_SHA256_Update(&hctx, scalar_ap_b, 32);
-    HMAC_SHA256_Update(&hctx, elem_ap_x, 32);
-    HMAC_SHA256_Update(&hctx, elem_ap_y, 32);
-    HMAC_SHA256_Final(sta_confirm, &hctx);
-
-    // AP verifies Station Confirm:
-    uint8_t ap_verify[32];
-    HMAC_SHA256_Init(&hctx, kck, 32);
-    HMAC_SHA256_Update(&hctx, (const uint8_t *)&send_confirm_ctr, 2);
-    HMAC_SHA256_Update(&hctx, scalar_sta_b, 32);
-    HMAC_SHA256_Update(&hctx, elem_sta_x, 32);
-    HMAC_SHA256_Update(&hctx, elem_sta_y, 32);
-    HMAC_SHA256_Update(&hctx, scalar_ap_b, 32);
-    HMAC_SHA256_Update(&hctx, elem_ap_x, 32);
-    HMAC_SHA256_Update(&hctx, elem_ap_y, 32);
-    HMAC_SHA256_Final(ap_verify, &hctx);
-    assert(memcmp(sta_confirm, ap_verify, 32) == 0);
-    printf("Confirm Token Verified 100%%!\n");
-
-    // Compute PMKID:
-    // HMAC-SHA256(KCK, "PMKID" || bssid || sta_mac)[:16]
-    uint8_t pmkid_full[32];
-    HMAC_SHA256_Init(&hctx, kck, 32);
-    HMAC_SHA256_Update(&hctx, (const uint8_t *)"PMKID", 5);
-    HMAC_SHA256_Update(&hctx, bssid, 6);
-    HMAC_SHA256_Update(&hctx, sta_mac, 6);
-    HMAC_SHA256_Final(pmkid_full, &hctx);
-    printf("PMKID generated successfully: %02x%02x%02x%02x...\n",
-           pmkid_full[0], pmkid_full[1], pmkid_full[2], pmkid_full[3]);
-
-    printf("ALL TESTS PASSED: Full Pure WPA3-SAE Dragonfly Handshake verified!\n");
-    return 0;
+    draws = 0;
+    ic.state = ic.transition = ic.confirms = 0;
+    ni.ni_flags = 0;
+    cache = {};
+    assert(ieee80211_sae_start(&ic, &ni) == 0);
+    receive_commit(ic, ni, rx);
+    rx.len = 64;
+    memset(rx.bytes + 30, 0, 34);
+    ieee80211_sae_rx_auth(&ic, &rx, &ni, 2, 0);
+    assert(!ic.state && !ic.transition && !ni.ni_flags);
+    assert(ni.ni_sae->state == SAE_STATE_NOTHING);
+    assert(ic.ic_assoc_status == IEEE80211_STATUS_UNSPECIFIED);
+    ieee80211_sae_free(&ni);
+    puts("PASS IEEE 802.11-2020 J.10 SAE Commit, KCK, PMK, Confirm and PMKID");
 }

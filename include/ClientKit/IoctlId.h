@@ -37,6 +37,7 @@ enum IOCTL_IDS {
     IOCTL_80211_SCAN_RESULT,
     IOCTL_80211_TX_POWER_LEVEL,
     IOCTL_80211_NW_BSSID,
+    IOCTL_80211_DISASSOCIATE_NWID,  /* Set with struct ioctl_nw_id. */
     
     IOCTL_ID_MAX
 };

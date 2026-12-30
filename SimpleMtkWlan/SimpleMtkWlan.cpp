@@ -19,6 +19,7 @@
 * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 * GNU General Public License for more details.
 */
+#include <IOKit/IOMessage.h>
 #include "SimpleMtkWlan.hpp"
 #include "MtkLog.hpp"
 #include <linux/types.h>
@@ -190,109 +191,86 @@ bool SimpleMtkWlan::createMediumTables(const IONetworkMedium **primary)
     return result;
 }
 
-void SimpleMtkWlan::joinSSID(const char *ssid_name, const char *ssid_pwd)
+/* ClientKit supplies an actual password, not a PMK. Keep both paths
+ * available for transition BSSes and choose the AKM from the scanned RSNE. */
+static bool preparePersonalNetwork(ieee80211com *ic, const char *ssid, size_t ssidLen,
+    const char *pwd, size_t passwordLen, ieee80211_join &join)
 {
-    struct ieee80211com *ic = fHalService->get80211Controller();
-    
-    if (strlen(ssid_pwd) == 0) {
-        memset(&nwkey, 0, sizeof(ieee80211_nwkey));
-        nwkey.i_wepon = IEEE80211_NWKEY_OPEN;
-        nwkey.i_defkid = 0;
-        memcpy(join.i_nwid, ssid_name, strlen(ssid_name));
-        join.i_len = strlen(ssid_name);
+    if (!ssid || !ssidLen || ssidLen > sizeof(join.i_nwid) ||
+        passwordLen > sizeof(ic->ic_sae_password) || (!pwd && passwordLen))
+        return false;
+    join.i_len = ssidLen;
+    memcpy(join.i_nwid, ssid, ssidLen);
+    if (!passwordLen) {
+        join.i_nwkey.i_wepon = IEEE80211_NWKEY_OPEN;
         join.i_flags = IEEE80211_JOIN_NWKEY;
-    } else {
-        memset(&wpa, 0, sizeof(ieee80211_wpaparams));
-        wpa.i_enabled = 1;
-        wpa.i_ciphers = 0;
-        wpa.i_groupcipher = 0;
-        wpa.i_protos = IEEE80211_WPA_PROTO_WPA1 | IEEE80211_WPA_PROTO_WPA2;
-        wpa.i_akms = IEEE80211_WPA_AKM_PSK | IEEE80211_WPA_AKM_8021X | IEEE80211_WPA_AKM_SHA256_PSK | IEEE80211_WPA_AKM_SHA256_8021X;
-        memcpy(wpa.i_name, "smtkw", strlen("smtkw"));
-        memset(&psk, 0, sizeof(ieee80211_wpapsk));
-        memcpy(psk.i_name, "smtkw", strlen("smtkw"));
-        psk.i_enabled = 1;
-        pbkdf2_sha1(ssid_pwd, (const uint8_t*)ssid_name, strlen(ssid_name),
-                    4096, psk.i_psk , 32);
-        memset(&nwkey, 0, sizeof(ieee80211_nwkey));
-        nwkey.i_wepon = 0;
-        nwkey.i_defkid = 0;
-        memset(&join, 0, sizeof(ieee80211_join));
-        join.i_wpaparams = wpa;
-        join.i_wpapsk = psk;
-        join.i_flags = IEEE80211_JOIN_WPAPSK | IEEE80211_JOIN_ANY | IEEE80211_JOIN_WPA | IEEE80211_JOIN_8021X;
-        join.i_nwkey = nwkey;
-        join.i_len = strlen(ssid_name);
-        memcpy(join.i_nwid, ssid_name, join.i_len);
+        return true;
     }
-    if (ieee80211_add_ess(ic, &join) == 0)
-        ic->ic_flags |= IEEE80211_F_AUTO_JOIN;
+    auto &wpa = join.i_wpaparams;
+    if (!(ic->ic_caps & IEEE80211_C_RSN)) return false;
+    wpa.i_enabled = 1;
+    wpa.i_ciphers = IEEE80211_AES_CIPHERS;
+    wpa.i_protos = IEEE80211_WPA_PROTO_WPA2;
+    join.i_flags = IEEE80211_JOIN_WPA;
+    if (ic->ic_caps & IEEE80211_C_MFP)
+        wpa.i_akms = IEEE80211_WPA_AKM_SAE | IEEE80211_WPA_AKM_FT_SAE;
+    /* PBKDF2 takes a C string. Counted SAE passwords need no conversion. */
+    if (passwordLen >= 8 && passwordLen <= 63 && strnlen(pwd, passwordLen) == passwordLen) {
+        char passphrase[64] = {};
+        memcpy(passphrase, pwd, passwordLen);
+        pbkdf2_sha1(passphrase, join.i_nwid, ssidLen, 4096,
+            join.i_wpapsk.i_psk, sizeof(join.i_wpapsk.i_psk));
+        explicit_bzero(passphrase, sizeof(passphrase));
+        join.i_wpapsk.i_enabled = 1;
+        join.i_flags |= IEEE80211_JOIN_WPAPSK;
+        wpa.i_protos |= IEEE80211_WPA_PROTO_WPA1;
+        wpa.i_ciphers |= IEEE80211_WPA_CIPHER_TKIP;
+        wpa.i_akms |= IEEE80211_WPA_AKM_PSK | IEEE80211_WPA_AKM_SHA256_PSK;
+    }
+    return wpa.i_akms != 0;
 }
 
-void SimpleMtkWlan::associateSSID(const char *ssid, const char *pwd)
+bool SimpleMtkWlan::joinSSID(const char *ssid, size_t ssidLen, const char *pwd, size_t passwordLen)
 {
-    struct ieee80211com *ic = fHalService->get80211Controller();
-    if (strlen(pwd) == 0) {
-        memcpy(nwid.i_nwid, ssid, 32);
-        nwid.i_len = strlen((char *)nwid.i_nwid);
-        memset(ic->ic_des_essid, 0, IEEE80211_NWID_LEN);
-        ic->ic_des_esslen = nwid.i_len;
-        memcpy(ic->ic_des_essid, nwid.i_nwid, nwid.i_len);
-        if (ic->ic_des_esslen > 0) {
-            /* 'nwid' disables auto-join magic */
-            ic->ic_flags &= ~IEEE80211_F_AUTO_JOIN;
-        } else if (!TAILQ_EMPTY(&ic->ic_ess)) {
-            /* '-nwid' re-enables auto-join */
-            ic->ic_flags |= IEEE80211_F_AUTO_JOIN;
+    auto *ic = fHalService->get80211Controller();
+    ieee80211_join join = {};
+    if (!preparePersonalNetwork(ic, ssid, ssidLen, pwd, passwordLen, join))
+        return false;
+    int error = ieee80211_add_ess_with_sae(ic, &join, pwd, passwordLen);
+    explicit_bzero(&join, sizeof(join));
+    if (error) return false;
+    ic->ic_flags |= IEEE80211_F_AUTO_JOIN;
+    return true;
+}
+
+bool SimpleMtkWlan::associateSSID(const char *ssid, size_t ssidLen, const char *pwd, size_t passwordLen)
+{
+    auto *ic = fHalService->get80211Controller();
+    ieee80211_join join = {};
+    if (!preparePersonalNetwork(ic, ssid, ssidLen, pwd, passwordLen, join))
+        return false;
+    memset(ic->ic_des_essid, 0, sizeof(ic->ic_des_essid));
+    ic->ic_des_esslen = ssidLen;
+    memcpy(ic->ic_des_essid, ssid, ssidLen);
+    ic->ic_flags &= ~IEEE80211_F_AUTO_JOIN;
+    ieee80211_disable_rsn(ic);
+    ieee80211_disable_wep(ic);
+    if (passwordLen) {
+        const int error = ieee80211_ioctl_setwpaparms(ic, &join.i_wpaparams);
+        if (error && error != ENETRESET) {
+            explicit_bzero(&join, sizeof(join));
+            return false;
         }
-        /* disable WPA/WEP */
-        ieee80211_disable_rsn(ic);
-        ieee80211_disable_wep(ic);
-    } else {
-        memset(&psk, 0, sizeof(psk));
-        memcpy(nwid.i_nwid, ssid, 32);
-        nwid.i_len = strlen((char *)nwid.i_nwid);
-        memset(ic->ic_des_essid, 0, IEEE80211_NWID_LEN);
-        ic->ic_des_esslen = nwid.i_len;
-        memcpy(ic->ic_des_essid, nwid.i_nwid, nwid.i_len);
-        if (ic->ic_des_esslen > 0) {
-            /* 'nwid' disables auto-join magic */
-            ic->ic_flags &= ~IEEE80211_F_AUTO_JOIN;
-        } else if (!TAILQ_EMPTY(&ic->ic_ess)) {
-            /* '-nwid' re-enables auto-join */
-            ic->ic_flags |= IEEE80211_F_AUTO_JOIN;
-        }
-        /* disable WPA/WEP */
-        ieee80211_disable_rsn(ic);
-        ieee80211_disable_wep(ic);
-        size_t passlen = strlen(pwd);
-        /* Parse a WPA passphrase */
-        if (passlen < 8 || passlen > 63)
-            XYLog("wpakey: passphrase must be between "
-                  "8 and 63 characters");
-        if (nwid.i_len == 0)
-            XYLog("wpakey: nwid not set");
-        pbkdf2_sha1(pwd, (const uint8_t*)ssid, nwid.i_len, 4096,
-                    psk.i_psk, 32);
-        psk.i_enabled = 1;
-        if (psk.i_enabled) {
+        if (join.i_wpapsk.i_enabled) {
+            memcpy(ic->ic_psk, join.i_wpapsk.i_psk, sizeof(ic->ic_psk));
             ic->ic_flags |= IEEE80211_F_PSK;
-            memcpy(ic->ic_psk, psk.i_psk, sizeof(ic->ic_psk));
-            if (ic->ic_flags & IEEE80211_F_WEPON)
-                ieee80211_disable_wep(ic);
-        } else {
-            ic->ic_flags &= ~IEEE80211_F_PSK;
-            memset(ic->ic_psk, 0, sizeof(ic->ic_psk));
         }
-        memset(&wpa, 0, sizeof(wpa));
-        ieee80211_ioctl_getwpaparms(ic, &wpa);
-        wpa.i_enabled = psk.i_enabled;
-        wpa.i_ciphers = 0;
-        wpa.i_groupcipher = 0;
-        wpa.i_protos = IEEE80211_WPA_PROTO_WPA1 | IEEE80211_WPA_PROTO_WPA2;
-        wpa.i_akms = IEEE80211_WPA_AKM_PSK | IEEE80211_WPA_AKM_8021X | IEEE80211_WPA_AKM_SHA256_PSK | IEEE80211_WPA_AKM_SHA256_8021X;
-        ieee80211_ioctl_setwpaparms(ic, &wpa);
+        if (join.i_wpaparams.i_akms & IEEE80211_WPA_AKM_SAE) {
+            memcpy(ic->ic_sae_password, pwd, passwordLen);
+            ic->ic_sae_password_len = passwordLen;
+        }
     }
+    explicit_bzero(&join, sizeof(join));
     if (ic->ic_state > IEEE80211_S_AUTH && ic->ic_bss != NULL)
         IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
     ieee80211_del_ess(ic, NULL, 0, 1);
@@ -311,6 +289,16 @@ void SimpleMtkWlan::associateSSID(const char *ssid, const char *pwd)
             }
         }
     }
+    return true;
+}
+
+void SimpleMtkWlan::systemWillShutdown(IOOptionBits specifier)
+{
+    if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
+        if (auto *hal = OSDynamicCast(MtkMwx, fHalService))
+            hal->shutdownWiFi();
+    }
+    super::systemWillShutdown(specifier);
 }
 
 bool SimpleMtkWlan::start(IOService *provider)
@@ -429,7 +417,8 @@ bool SimpleMtkWlan::startImpl(IOService *provider)
                 continue;
             }
             
-            joinSSID(ssidObj->getCStringNoCopy(), pwdObj->getCStringNoCopy());
+            joinSSID(ssidObj->getCStringNoCopy(), ssidObj->getLength(),
+                pwdObj->getCStringNoCopy(), pwdObj->getLength());
         }
         iterator->release();
     }

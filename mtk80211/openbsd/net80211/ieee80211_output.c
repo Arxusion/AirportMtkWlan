@@ -118,8 +118,7 @@ uint8_t *ieee80211_add_wme_info(uint8_t *, struct ieee80211com *);
 #ifndef IEEE80211_STA_ONLY
 uint8_t *ieee80211_add_wme_param(uint8_t *, struct ieee80211com *);
 #endif
-mbuf_t ieee80211_get_sa_query(struct ieee80211com *,
-	    struct ieee80211_node *, u_int8_t);
+mbuf_t ieee80211_get_sa_query(u_int8_t, u_int16_t);
 mbuf_t ieee80211_get_action(struct ieee80211com *,
 	    struct ieee80211_node *, u_int8_t, u_int8_t, int);
 
@@ -190,6 +189,43 @@ ieee80211_action_name(struct ieee80211_frame *wh)
     return "action";
 }
 
+/* Called with a complete management header and active PMF. Consume the
+ * packet on failure so it cannot be queued without the proper protection. */
+static mbuf_t
+ieee80211_protect_mgmt(struct ieee80211com *ic, struct ieee80211_node *ni,
+    mbuf_t m, int type)
+{
+    struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+    struct ieee80211_key *k;
+    uint8_t category = 0;
+    if (type == IEEE80211_FC0_SUBTYPE_ACTION &&
+        mbuf_copydata(m, sizeof(*wh), 1, &category))
+        goto fail;
+    if (!ieee80211_robust_mgmt(type, category, 0))
+        return m;
+    if (IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+        /* BIP authenticates group frames with Protected clear. */
+        if (ic->ic_igtk_kid != 4 && ic->ic_igtk_kid != 5)
+            goto fail;
+        k = &ic->ic_nw_keys[ic->ic_igtk_kid];
+        if (!(k->k_flags & IEEE80211_KEY_IGTK) || (k->k_flags & IEEE80211_KEY_PENDING) ||
+            k->k_id != ic->ic_igtk_kid || k->k_cipher != ni->ni_rsngroupmgmtcipher ||
+            !ieee80211_is_bip_cipher(k->k_cipher))
+            goto fail;
+        return ieee80211_encrypt(ic, m, k);
+    }
+    /* The TX engine owns the pairwise packet number. */
+    k = &ni->ni_pairwise_key;
+    if ((k->k_flags & IEEE80211_KEY_PENDING) || !ieee80211_is_aes_cipher(k->k_cipher) ||
+        k->k_cipher != ni->ni_rsncipher || k->k_len != ieee80211_cipher_keylen(k->k_cipher))
+        goto fail;
+    wh->i_fc[1] |= IEEE80211_FC1_PROTECTED;
+    return m;
+fail:
+    mbuf_freem(m);
+    return NULL;
+}
+
 /*
  * Send a management frame to the specified node.  The node pointer
  * must have a reference as the pointer will be passed to the driver
@@ -215,8 +251,7 @@ ieee80211_mgmt_output(struct _ifnet *ifp, struct ieee80211_node *ni,
          * for every frame so instead we stuff it in a special pkthdr
          * field.
          */
-    mbuf_prepend(&m, sizeof(struct ieee80211_frame), MBUF_DONTWAIT);
-        if (m == NULL)
+        if (mbuf_prepend(&m, sizeof(struct ieee80211_frame), MBUF_DONTWAIT) || m == NULL)
             return ENOMEM;
     mbuf_pkthdr_setrcvif(m, (ifnet_t)ni);
 
@@ -231,22 +266,11 @@ ieee80211_mgmt_output(struct _ifnet *ifp, struct ieee80211_node *ni,
         IEEE80211_ADDR_COPY(wh->i_addr2, ic->ic_myaddr);
         IEEE80211_ADDR_COPY(wh->i_addr3, ni->ni_bssid);
 
-        /* check if protection is required for this mgmt frame */
-        if ((ic->ic_caps & IEEE80211_C_MFP) &&
-            (type == IEEE80211_FC0_SUBTYPE_DISASSOC ||
-             type == IEEE80211_FC0_SUBTYPE_DEAUTH ||
-             type == IEEE80211_FC0_SUBTYPE_ACTION)) {
-            /*
-             * Hack: we should not set the Protected bit in outgoing
-             * group management frames, however it is used as an
-             * indication to the drivers that they must encrypt the
-             * frame.  Drivers should clear this bit from group
-             * management frames (software crypto code will do it).
-             * XXX could use an mbuf flag..
-             */
-            if (IEEE80211_IS_MULTICAST(wh->i_addr1) ||
-                (ni->ni_flags & IEEE80211_NODE_TXMGMTPROT))
-                wh->i_fc[1] |= IEEE80211_FC1_PROTECTED;
+        if (ni->ni_flags & IEEE80211_NODE_TXMGMTPROT) {
+            m = ieee80211_protect_mgmt(ic, ni, m, type);
+            if (!m)
+                return EINVAL;
+            wh = mtod(m, struct ieee80211_frame *);
         }
 
         if (ifp->if_flags & IFF_DEBUG) {
@@ -1022,40 +1046,24 @@ ieee80211_add_rsn_body(u_int8_t *frm, struct ieee80211com *ic,
 
     /* write Group Data Cipher Suite field (see 802.11-2012 Table 8-99) */
     memcpy(frm, oui, 3); frm += 3;
-    switch (ni->ni_rsngroupcipher) {
-    case IEEE80211_CIPHER_WEP40:
-        *frm++ = 1;
-        break;
-    case IEEE80211_CIPHER_TKIP:
-        *frm++ = 2;
-        break;
-    case IEEE80211_CIPHER_CCMP:
-        *frm++ = 4;
-        break;
-    case IEEE80211_CIPHER_WEP104:
-        *frm++ = 5;
-        break;
-    default:
-        /* can't get there */
-        panic("invalid group data cipher!");
-    }
+    *frm++ = ieee80211_rsn_cipher_type(ni->ni_rsngroupcipher);
 
     pcount = frm; frm += 2;
     count = 0;
     /* write Pairwise Cipher Suite List */
-    if (ni->ni_rsnciphers & IEEE80211_CIPHER_USEGROUP) {
+    static const enum ieee80211_cipher order[] = {
+        IEEE80211_CIPHER_GCMP_256, IEEE80211_CIPHER_CCMP_256,
+        IEEE80211_CIPHER_GCMP, IEEE80211_CIPHER_CCMP,
+        IEEE80211_CIPHER_TKIP, IEEE80211_CIPHER_USEGROUP
+    };
+    for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); ++i) {
+        if (!(ni->ni_rsnciphers & order[i]))
+            continue;
+        const u_int8_t type = ieee80211_rsn_cipher_type(order[i]);
+        if (wpa && type > 5)
+            continue;
         memcpy(frm, oui, 3); frm += 3;
-        *frm++ = 0;
-        count++;
-    }
-    if (ni->ni_rsnciphers & IEEE80211_CIPHER_TKIP) {
-        memcpy(frm, oui, 3); frm += 3;
-        *frm++ = 2;
-        count++;
-    }
-    if (ni->ni_rsnciphers & IEEE80211_CIPHER_CCMP) {
-        memcpy(frm, oui, 3); frm += 3;
-        *frm++ = 4;
+        *frm++ = type;
         count++;
     }
     /* write Pairwise Cipher Suite Count field */
@@ -1113,10 +1121,13 @@ ieee80211_add_rsn_body(u_int8_t *frm, struct ieee80211com *ic,
     /* write RSN Capabilities field */
     rsncaps = (ni->ni_rsncaps & (IEEE80211_RSNCAP_PTKSA_RCNT_MASK |
         IEEE80211_RSNCAP_GTKSA_RCNT_MASK));
-    if ((ni->ni_rsnakms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE)) ||
-        ((ic->ic_caps & IEEE80211_C_MFP) && (ni->ni_flags & IEEE80211_NODE_MFP))) {
+    /* WPA3 2.2/2.3: MFPR describes the configured profile. SAE always
+     * negotiates and enforces PMF, even with MFPR clear in transition mode. */
+    const bool sae = ieee80211_is_sae_akm((enum ieee80211_akm)ni->ni_rsnakms);
+    if (sae || ((ic->ic_caps & IEEE80211_C_MFP) &&
+        (ni->ni_personal_transition || (ni->ni_flags & IEEE80211_NODE_MFP)))) {
         rsncaps |= IEEE80211_RSNCAP_MFPC;
-        if ((ni->ni_rsnakms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE)) || (ic->ic_flags & IEEE80211_F_MFPR))
+        if ((sae && !ni->ni_personal_transition) || (ic->ic_flags & IEEE80211_F_MFPR))
             rsncaps |= IEEE80211_RSNCAP_MFPR;
     }
     if (ic->ic_flags & IEEE80211_F_PBAR)
@@ -1142,14 +1153,7 @@ ieee80211_add_rsn_body(u_int8_t *frm, struct ieee80211com *ic,
 
     /* write Group Integrity Cipher Suite field */
     memcpy(frm, oui, 3); frm += 3;
-    switch (ic->ic_rsngroupmgmtcipher) {
-    case IEEE80211_CIPHER_BIP:
-        *frm++ = 6;
-        break;
-    default:
-        /* can't get there */
-        panic("invalid integrity group cipher!");
-    }
+    *frm++ = ieee80211_rsn_cipher_type(ni->ni_rsngroupmgmtcipher);
     return frm;
 }
 
@@ -1165,6 +1169,18 @@ ieee80211_add_rsn(u_int8_t *frm, struct ieee80211com *ic,
 
     /* write length field */
     *plen = frm - plen - 1;
+    return frm;
+}
+
+/* Use precisely the same station RSNXE in association and EAPOL-Key M2. */
+u_int8_t *
+ieee80211_add_rsnxe(u_int8_t *frm, const struct ieee80211_node *ni)
+{
+    if (ieee80211_is_sae_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
+        *frm++ = IEEE80211_ELEMID_RSNXE;
+        *frm++ = 1;
+        *frm++ = 0x20 | (ni->ni_sae_pk ? 0x40 : 0); /* H2E, SAE-PK */
+    }
     return frm;
 }
 
@@ -1400,7 +1416,7 @@ ieee80211_getmgmt(int flags, int type, u_int pktlen)
 		if (!(mbuf_flags(m) & MBUF_EXT))
 			return mbuf_free(m);
 	}
-	mbuf_setdata(m, (u_int8_t*) mbuf_data(m) + sizeof(struct ieee80211_frame), mbuf_len(m) - sizeof(struct ieee80211_frame));
+	mbuf_setdata(m, (u_int8_t*) mbuf_data(m) + sizeof(struct ieee80211_frame), pktlen - sizeof(struct ieee80211_frame));
 	return m;
 }
 
@@ -1536,7 +1552,9 @@ mbuf_t
 ieee80211_get_auth(struct ieee80211com *ic, struct ieee80211_node *ni,
     u_int16_t status, u_int16_t seq)
 {
-    if (ni != NULL && (ni->ni_rsnakms & IEEE80211_AKM_SAE)) {
+    if (ni && ieee80211_is_sae_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
+        if (ic->ic_ft.phase == FT_AUTHENTICATING)
+            return seq == 1 ? ieee80211_ft_build_auth(ic, ni) : NULL;
         if (seq == 1) {
             return ieee80211_sae_build_commit(ic, ni);
         } else if (seq == 2) {
@@ -1606,7 +1624,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	u_int16_t capinfo;
 
 	m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA,
-	    2 + 2 +
+	    2 + 2 + (ni->ni_rsnakms == IEEE80211_AKM_FT_SAE ? 5 + 84 + 8 + 50 : 0) +
 	    ((type == IEEE80211_FC0_SUBTYPE_REASSOC_REQ) ?
 		IEEE80211_ADDR_LEN : 0) +
 	    2 + ni->ni_esslen +
@@ -1615,7 +1633,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		2 + rs->rs_nrates - IEEE80211_RATE_SIZE : 0) +
 	    (((ic->ic_flags & IEEE80211_F_RSNON) &&
 	      (ni->ni_rsnprotos & IEEE80211_PROTO_RSN)) ?
-		2 + IEEE80211_RSNIE_MAXLEN : 0) +
+		2 + IEEE80211_RSNIE_MAXLEN + 3 : 0) +
 	    ((ni->ni_flags & IEEE80211_NODE_QOS) ? 2 + 1 : 0) +
 	    (((ic->ic_flags & IEEE80211_F_RSNON) &&
 	      (ni->ni_rsnprotos & IEEE80211_PROTO_WPA)) ?
@@ -1640,7 +1658,9 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	LE_WRITE_2(frm, capinfo); frm += 2;
 	LE_WRITE_2(frm, ic->ic_lintval); frm += 2;
 	if (type == IEEE80211_FC0_SUBTYPE_REASSOC_REQ) {
-		IEEE80211_ADDR_COPY(frm, ic->ic_bss->ni_bssid);
+        const uint8_t *previous = ic->ic_ft.phase == FT_REASSOCIATING ?
+            ic->ic_ft.previous : ic->ic_bss->ni_bssid;
+        IEEE80211_ADDR_COPY(frm, previous);
 		frm += IEEE80211_ADDR_LEN;
 	}
 	frm = ieee80211_add_ssid(frm, ni->ni_essid, ni->ni_esslen);
@@ -1649,6 +1669,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		frm = ieee80211_add_xrates(frm, rs);
 	if ((ic->ic_flags & IEEE80211_F_RSNON) &&
 		(ni->ni_rsnprotos & IEEE80211_PROTO_RSN)) {
+        const uint8_t *rsn = frm;
 #ifdef USE_APPLE_SUPPLICANT
 		if (ic->ic_rsn_ie_override[1] > 0) {
 			memcpy(frm, ic->ic_rsn_ie_override, 2 + ic->ic_rsn_ie_override[1]);
@@ -1657,6 +1678,8 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		else
 #endif
 		frm = ieee80211_add_rsn(frm, ic, ni);
+        if (ni->ni_rsnakms == IEEE80211_AKM_FT_SAE)
+            frm = ieee80211_ft_add_request(ic, ni, frm, rsn);
 	}
 	if (ni->ni_flags & IEEE80211_NODE_QOS)
 		frm = ieee80211_add_qos_capability(frm, ic);
@@ -1679,6 +1702,9 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 
     if (ic->ic_flags & IEEE80211_F_HEON)
         frm = ieee80211_add_hecaps(frm, ic);
+
+    if ((ic->ic_flags & IEEE80211_F_RSNON) && (ni->ni_rsnprotos & IEEE80211_PROTO_RSN))
+        frm = ieee80211_add_rsnxe(frm, ni);
 
     /* Place WMM vendor IE after HT/VHT/HE elements to match mac80211 / iPhone AP expectations. */
 	if (ic->ic_flags & IEEE80211_F_HTON)
@@ -1999,8 +2025,7 @@ ieee80211_get_delba(struct ieee80211com *ic, struct ieee80211_node *ni,
  * [16] Transaction Identifier
  */
 mbuf_t
-ieee80211_get_sa_query(struct ieee80211com *ic, struct ieee80211_node *ni,
-    u_int8_t action)
+ieee80211_get_sa_query(u_int8_t action, u_int16_t trid)
 {
 	mbuf_t m;
 	u_int8_t *frm;
@@ -2012,7 +2037,7 @@ ieee80211_get_sa_query(struct ieee80211com *ic, struct ieee80211_node *ni,
 	frm = mtod(m, u_int8_t *);
 	*frm++ = IEEE80211_CATEG_SA_QUERY;
 	*frm++ = action;	/* ACTION_SA_QUERY_REQ/RESP */
-	LE_WRITE_2(frm, ni->ni_sa_query_trid); frm += 2;
+	LE_WRITE_2(frm, trid); frm += 2;
 
     size_t l = frm - mtod(m, u_int8_t *);
     mbuf_pkthdr_setlen(m, l);
@@ -2045,11 +2070,9 @@ ieee80211_get_action(struct ieee80211com *ic, struct ieee80211_node *ni,
 		break;
 	case IEEE80211_CATEG_SA_QUERY:
 		switch (action) {
-#ifndef IEEE80211_STA_ONLY
 		case IEEE80211_ACTION_SA_QUERY_REQ:
-#endif
 		case IEEE80211_ACTION_SA_QUERY_RESP:
-			m = ieee80211_get_sa_query(ic, ni, action);
+			m = ieee80211_get_sa_query(action, (u_int16_t)arg);
 			break;
 		}
 		break;

@@ -544,6 +544,7 @@ private:
     IOReturn leaveWCLNetwork(const char *reason);
     void finishWCLScan(IOReturn);
     void finishWCLJoin(uint16_t, uint16_t, IOReturn);
+    void reportWCLKeysIfReady();
     void replayWCLCachedScan(const AirportWCL::ScanRequest &);
     void publishWCLBeacon(const ieee80211_node *, const uint8_t *, size_t);
     IOTimerEventSource *joinTimer;
@@ -566,6 +567,7 @@ private:
     bool assocNotified;
     bool firstBeaconNotified;
     bool wclFirstBeaconPending = false;
+    bool wclRsnPending = false;
     bool portAuthorized;
     uint8_t wclPermanentMAC[6] = {};
     bool wclStopping;
