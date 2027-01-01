@@ -681,6 +681,99 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
                     kActiveDeviceDestroyReplMask, sizeof(kActiveDeviceDestroyReplMask))) {
                 SYSLOG(DRV_NAME, "[CS] Patched bluetoothd BTDeviceDestroy active teardown restart");
             }
+
+            // 3e. Disable HFP WBS (mSBC) and UWBS (AAC-ELD) for SRS chipsets (4000..5999):
+            //     Under BAM SRS_7922 mode, Controller::isWbsSupported() returns true for
+            //     chipset IDs 4000..5999, causing HFP eSCO bring-up to send SRS vendor
+            //     command BD_VSC_ENA_WBS (0xFDD0). Stock MT7922 firmware replies with a
+            //     short payload ("SubOpcodeChecker[0x0000FDD0], length is too short"), so
+            //     BD_VSC_ENA_WBS stalls for 15s until bluetoothd kills itself with
+            //     VSCommandStall (reason=3602). bluetoothd's HFP.DisableWBS pref is gated
+            //     behind os_variant_has_internal_diagnostics on release macOS.
+            //     Patching only the SRS (4000..5999) branch keeps standard CVSD SCO working
+            //     and leaves A2DP AAC stereo and Broadcom/Apple chipsets untouched.
+            static constexpr uint8_t kSrsWbsFind[] = {
+                0x8d, 0x91, 0x30, 0xf8, 0xff, 0xff,
+                0xb0, 0x01,
+                0x81, 0xfa, 0xd0, 0x07, 0x00, 0x00,
+                0x72, 0x0f,
+                0x81, 0xc1, 0x60, 0xf0, 0xff, 0xff,
+                0x81, 0xf9, 0xd0, 0x07, 0x00, 0x00,
+                0x0f, 0x92, 0xc0,
+                0x24, 0x01,
+                0x5d, 0xc3
+            };
+            static constexpr uint8_t kSrsWbsRepl[] = {
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x31, 0xc0, 0x90,
+                0x00, 0x00,
+                0x00, 0x00
+            };
+            static constexpr uint8_t kSrsWbsReplMask[] = {
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff, 0xff,
+                0x00, 0x00,
+                0x00, 0x00
+            };
+            if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
+                    kSrsWbsFind, sizeof(kSrsWbsFind), nullptr, 0,
+                    kSrsWbsRepl, sizeof(kSrsWbsRepl),
+                    kSrsWbsReplMask, sizeof(kSrsWbsReplMask))) {
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableSrsWbs");
+            }
+
+            static constexpr uint8_t kSrsUwbsFind[] = {
+                0x41, 0x8d, 0x86, 0x60, 0xf0, 0xff, 0xff,
+                0xb3, 0x01,
+                0x3d, 0xd0, 0x07, 0x00, 0x00,
+                0x72, 0x15,
+                0x41, 0x81, 0xc6, 0x48, 0xf4, 0xff, 0xff,
+                0x41, 0x81, 0xfe, 0xe8, 0x03, 0x00, 0x00,
+                0x0f, 0x92, 0xc3,
+                0xeb, 0x02,
+                0x31, 0xdb,
+                0x80, 0xe3, 0x01
+            };
+            static constexpr uint8_t kSrsUwbsRepl[] = {
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0xb3, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00
+            };
+            static constexpr uint8_t kSrsUwbsReplMask[] = {
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0xff, 0xff,
+                0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00,
+                0x00, 0x00, 0x00
+            };
+            if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
+                    kSrsUwbsFind, sizeof(kSrsUwbsFind), nullptr, 0,
+                    kSrsUwbsRepl, sizeof(kSrsUwbsRepl),
+                    kSrsUwbsReplMask, sizeof(kSrsUwbsReplMask))) {
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd DisableSrsUwbs");
+            }
         }
 
         // 4. Pre-Tahoe / fallback third-party USB controller bypass (adapted from BlueToolFixup).
