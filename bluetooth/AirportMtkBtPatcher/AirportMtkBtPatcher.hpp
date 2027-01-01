@@ -96,6 +96,7 @@ public:
     mach_vm_address_t oldFindQueueRequest {};
     mach_vm_address_t oldHostDeviceRequest {};
     mach_vm_address_t oldCsValidatePage {};
+    mach_vm_address_t oldApfsVnopVerify {};
     
 private:
     static bool _randomAddressInit;

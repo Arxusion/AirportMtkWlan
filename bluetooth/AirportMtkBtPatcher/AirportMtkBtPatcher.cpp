@@ -152,13 +152,26 @@ static KernelPatcher::KextInfo AirportMtkBtPatcher_IOBluetoothInfo {
 static const char *AirportMtkBtPatcher_IOUSBHostFamily[] {
     "/System/Library/Extensions/IOUSBHostFamily.kext/Contents/MacOS/IOUSBHostFamily" };
 
-static KernelPatcher::KextInfo AirportMtkBtPatcher_IOUsbHostInfo {
-    "com.apple.iokit.IOUSBHostFamily",
-    AirportMtkBtPatcher_IOUSBHostFamily,
-    1,
-    {true, true},
-    {},
-    KernelPatcher::KextInfo::Unloaded
+static const char *AirportMtkBtPatcher_APFS[] {
+    "/System/Library/Extensions/apfs.kext/Contents/MacOS/apfs" };
+
+static KernelPatcher::KextInfo AirportMtkBtPatcher_MontereyKexts[] {
+    {
+        "com.apple.iokit.IOUSBHostFamily",
+        AirportMtkBtPatcher_IOUSBHostFamily,
+        1,
+        {true, true},
+        {},
+        KernelPatcher::KextInfo::Unloaded
+    },
+    {
+        "com.apple.filesystems.apfs",
+        AirportMtkBtPatcher_APFS,
+        1,
+        {true, true},
+        {},
+        KernelPatcher::KextInfo::Unloaded
+    }
 };
 
 static IONotifier *gUsbIfNotifier = nullptr;
@@ -247,7 +260,10 @@ static bool onUsbInterfacePublished(void *target, void *refCon, IOService *newSe
  * patched bytes back once it passed. Mirrors BTLEAdvFixup's handling.
  */
 namespace {
-constexpr size_t kMaxPatchedPages = 16;
+constexpr size_t kMaxPatchedPages = 32;
+constexpr size_t kMaxTrackedVnodes = 8;
+constexpr size_t kVerifyScratchSize = 65536;
+constexpr size_t kVerifyMaxAllocSize = 1024 * 1024;
 struct PatchedPageRecord {
     vnode_t vp;
     uint32_t vid;
@@ -257,8 +273,27 @@ struct PatchedPageRecord {
 };
 PatchedPageRecord g_patchedPages[kMaxPatchedPages];
 size_t g_patchedPageNext = 0;
+vnode_t g_trackedVnodes[kMaxTrackedVnodes];
+size_t g_trackedVnodeNext = 0;
 IOLock *g_patchedPagesLock = nullptr;
+IOLock *g_verifyScratchLock = nullptr;
 uint8_t g_pageScratch[PAGE_SIZE];
+uint8_t g_verifyScratch[kVerifyScratchSize];
+uint32_t g_verifyShieldCount = 0;
+
+// ABI prefix of XNU's struct vnop_verify_args (stable across macOS 11-26).
+struct VnopVerifyArgs {
+    void        *a_desc;
+    vnode_t      a_vp;
+    off_t        a_foffset;
+    vm_address_t a_kaddr;
+    size_t       a_size;
+};
+static_assert(offsetof(VnopVerifyArgs, a_desc)    == 0x00, "vnop_verify_args.a_desc");
+static_assert(offsetof(VnopVerifyArgs, a_vp)      == 0x08, "vnop_verify_args.a_vp");
+static_assert(offsetof(VnopVerifyArgs, a_foffset) == 0x10, "vnop_verify_args.a_foffset");
+static_assert(offsetof(VnopVerifyArgs, a_kaddr)   == 0x18, "vnop_verify_args.a_kaddr");
+static_assert(offsetof(VnopVerifyArgs, a_size)    == 0x20, "vnop_verify_args.a_size");
 
 PatchedPageRecord *findPatchedPage(vnode_t vp, uint32_t vid, uint64_t offset)
 {
@@ -269,7 +304,146 @@ PatchedPageRecord *findPatchedPage(vnode_t vp, uint32_t vid, uint64_t offset)
     }
     return nullptr;
 }
+
+void recordTrackedVnode(vnode_t vp)
+{
+    for (size_t i = 0; i < kMaxTrackedVnodes; ++i) {
+        if (__atomic_load_n(&g_trackedVnodes[i], __ATOMIC_RELAXED) == vp)
+            return;
+    }
+    size_t slot = g_trackedVnodeNext;
+    g_trackedVnodeNext = (g_trackedVnodeNext + 1) % kMaxTrackedVnodes;
+    __atomic_store_n(&g_trackedVnodes[slot], vp, __ATOMIC_RELEASE);
+}
+
+bool hasOverlappingPatchedPageLocked(vnode_t vp, uint32_t vid, uint64_t uStart, uint64_t uEnd)
+{
+    for (size_t i = 0; i < kMaxPatchedPages; ++i) {
+        const auto &r = g_patchedPages[i];
+        if (r.vp == vp && r.vid == vid &&
+            r.offset >= uStart && r.offset <= uEnd - PAGE_SIZE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t overlayOriginalPagesLocked(vnode_t vp, uint32_t vid, uint64_t uStart, uint64_t uEnd, uint8_t *buf)
+{
+    size_t restored = 0;
+    for (size_t i = 0; i < kMaxPatchedPages; ++i) {
+        const auto &r = g_patchedPages[i];
+        if (r.vp == vp && r.vid == vid &&
+            r.offset >= uStart && r.offset <= uEnd - PAGE_SIZE) {
+            const size_t rel = static_cast<size_t>(r.offset - uStart);
+            if (memcmp(buf + rel, r.patched, PAGE_SIZE) == 0) {
+                memcpy(buf + rel, r.original, PAGE_SIZE);
+                ++restored;
+            }
+        }
+    }
+    return restored;
+}
 }  // namespace
+
+/*
+ * APFS decmpfs partial-chunk verification shield:
+ * /usr/sbin/bluetoothd is a decmpfs-compressed binary on the sealed APFS root
+ * volume, verified in 16 KiB (4 x 4 KiB) chunks by decmpfs_pagein_compressed()
+ * -> VNOP_VERIFY() -> apfs_vnop_verify(). When memory pressure evicts one of
+ * the unpatched sibling 4 KiB pages in a 16 KiB chunk while a patched 4 KiB
+ * page remains resident in the UBC cache (valid_pages > 0, invalid_pages > 0),
+ * APFS hashes all 4 pages in the UPL together and raises "Data hash mismatch"
+ * (EAUTH / error 94) -> SIGBUS, crash-looping bluetoothd until the patched
+ * page is evicted.
+ *
+ * Copy the verified range into a scratch buffer, restore original bytes only
+ * in that private copy (never touching live executing code pages), and point
+ * apfs_vnop_verify() at the clean copy for the duration of the call.
+ */
+static int patchedApfsVnopVerify(VnopVerifyArgs *ap)
+{
+    auto orig = FunctionCast(patchedApfsVnopVerify, callbackMtkBtPatcher->oldApfsVnopVerify);
+    if (!ap || !ap->a_vp || !ap->a_kaddr || ap->a_foffset < 0 ||
+        ap->a_size < PAGE_SIZE || ap->a_size > kVerifyMaxAllocSize ||
+        !g_patchedPagesLock || !g_verifyScratchLock) {
+        return orig(ap);
+    }
+
+    // Lock-free fast reject for all non-tracked vnodes (~2 ns).
+    vnode_t vp = ap->a_vp;
+    bool tracked = false;
+    for (size_t i = 0; i < kMaxTrackedVnodes; ++i) {
+        if (__atomic_load_n(&g_trackedVnodes[i], __ATOMIC_RELAXED) == vp) {
+            tracked = true;
+            break;
+        }
+    }
+    if (!tracked)
+        return orig(ap);
+
+    const uint64_t uStart = static_cast<uint64_t>(ap->a_foffset);
+    const size_t size = ap->a_size;
+    if (uStart > UINT64_MAX - size)
+        return orig(ap);
+    const uint64_t uEnd = uStart + size;
+    const uint32_t vid = vnode_vid(vp);
+
+    IOLockLock(g_patchedPagesLock);
+    const bool overlap = hasOverlappingPatchedPageLocked(vp, vid, uStart, uEnd);
+    IOLockUnlock(g_patchedPagesLock);
+    if (!overlap)
+        return orig(ap);
+
+    const void *src = reinterpret_cast<const void *>(ap->a_kaddr);
+    if (size <= kVerifyScratchSize) {
+        // Pre-allocated scratch buffer avoids IOMalloc inside VM page-in under memory pressure.
+        // Lock order is strictly g_verifyScratchLock -> g_patchedPagesLock.
+        IOLockLock(g_verifyScratchLock);
+        memcpy(g_verifyScratch, src, size);
+        IOLockLock(g_patchedPagesLock);
+        const size_t restored = overlayOriginalPagesLocked(vp, vid, uStart, uEnd, g_verifyScratch);
+        IOLockUnlock(g_patchedPagesLock);
+
+        if (restored == 0) {
+            IOLockUnlock(g_verifyScratchLock);
+            return orig(ap);
+        }
+
+        const vm_address_t savedKaddr = ap->a_kaddr;
+        ap->a_kaddr = reinterpret_cast<vm_address_t>(g_verifyScratch);
+        const int ret = orig(ap);
+        ap->a_kaddr = savedKaddr;
+        const uint32_t count = ++g_verifyShieldCount;
+        IOLockUnlock(g_verifyScratchLock);
+
+        if (count <= 8 || (count & (count - 1)) == 0) {
+            SYSLOG(DRV_NAME, "[APFS] Shielded decmpfs verify off=0x%llx size=0x%zx restored=%zu ret=%d (n=%u)",
+                   uStart, size, restored, ret, count);
+        }
+        return ret;
+    }
+
+    uint8_t *heapBuf = static_cast<uint8_t *>(IOMalloc(size));
+    if (!heapBuf)
+        return orig(ap);
+    memcpy(heapBuf, src, size);
+    IOLockLock(g_patchedPagesLock);
+    const size_t restored = overlayOriginalPagesLocked(vp, vid, uStart, uEnd, heapBuf);
+    IOLockUnlock(g_patchedPagesLock);
+
+    int ret;
+    if (restored > 0) {
+        const vm_address_t savedKaddr = ap->a_kaddr;
+        ap->a_kaddr = reinterpret_cast<vm_address_t>(heapBuf);
+        ret = orig(ap);
+        ap->a_kaddr = savedKaddr;
+    } else {
+        ret = orig(ap);
+    }
+    IOFree(heapBuf, size);
+    return ret;
+}
 
 static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_object_offset_t pageOffset,
                                   const void *data, int *validatedP, int *taintedP, int *nxP)
@@ -724,6 +898,7 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
             record.offset = pageOffset;
             memcpy(record.original, g_pageScratch, PAGE_SIZE);
             memcpy(record.patched, page, PAGE_SIZE);
+            recordTrackedVnode(vp);
         }
         IOLockUnlock(g_patchedPagesLock);
     }
@@ -747,6 +922,8 @@ bool CAirportMtkBtPatcher::init()
         gHciStateLock = IOLockAlloc();
     if (!g_patchedPagesLock)
         g_patchedPagesLock = IOLockAlloc();
+    if (!g_verifyScratchLock)
+        g_verifyScratchLock = IOLockAlloc();
     if (!g_btPatchLogLock)
         g_btPatchLogLock = IOLockAlloc();
     if (getKernelVersion() < KernelVersion::Monterey) {
@@ -758,7 +935,7 @@ bool CAirportMtkBtPatcher::init()
         lilu.onPatcherLoadForce([](void *user, KernelPatcher &patcher) {
             callbackMtkBtPatcher->processKernel(patcher);
         }, this);
-        lilu.onKextLoadForce(&AirportMtkBtPatcher_IOUsbHostInfo, 1,
+        lilu.onKextLoadForce(AirportMtkBtPatcher_MontereyKexts, arrsize(AirportMtkBtPatcher_MontereyKexts),
         [](void *user, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
             callbackMtkBtPatcher->processKext(patcher, index, address, size);
         }, this);
@@ -849,8 +1026,8 @@ void CAirportMtkBtPatcher::processKext(KernelPatcher &patcher, size_t index, mac
             routeIfSafe(patcher, index, findQueueRequestRequest, address, size);
         }
     } else {
-        if (AirportMtkBtPatcher_IOUsbHostInfo.loadIndex == index) {
-            SYSLOG(DRV_NAME, "%s", AirportMtkBtPatcher_IOUsbHostInfo.id);
+        if (AirportMtkBtPatcher_MontereyKexts[0].loadIndex == index) {
+            SYSLOG(DRV_NAME, "%s", AirportMtkBtPatcher_MontereyKexts[0].id);
             
             KernelPatcher::RouteRequest hostDeviceRequest {
                 "__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP18IOMemoryDescriptorRjP19IOUSBHostCompletionj",
@@ -876,6 +1053,14 @@ void CAirportMtkBtPatcher::processKext(KernelPatcher &patcher, size_t index, mac
                     SYSLOG(DRV_NAME, "[BAM] Registered IOUSBHostInterface publish notifier=%p", gUsbIfNotifier);
                 }
             }
+        } else if (AirportMtkBtPatcher_MontereyKexts[1].loadIndex == index) {
+            SYSLOG(DRV_NAME, "%s", AirportMtkBtPatcher_MontereyKexts[1].id);
+            KernelPatcher::RouteRequest apfsVerifyRequest {
+                "_apfs_vnop_verify",
+                patchedApfsVnopVerify,
+                oldApfsVnopVerify
+            };
+            routeIfSafe(patcher, index, apfsVerifyRequest, address, size);
         }
     }
 }
