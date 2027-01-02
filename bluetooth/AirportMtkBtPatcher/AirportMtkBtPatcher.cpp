@@ -681,6 +681,44 @@ static void patchedCsValidatePage(vnode_t vp, memory_object_t pager, memory_obje
                     kActiveDeviceDestroyReplMask, sizeof(kActiveDeviceDestroyReplMask))) {
                 SYSLOG(DRV_NAME, "[CS] Patched bluetoothd BTDeviceDestroy active teardown restart");
             }
+
+            // 3f. Fix Controller::maxAdvHandles() for SRS_7922 (chipset ID 4000):
+            //     After OI_HciIfc_Init_USB_SRS reads chip ID 0x7922, bluetoothd updates
+            //     this->chipset from SRS_7923 (5000) to SRS_7922 (4000). On cold boot
+            //     maxAdvHandles() runs before that update and returns 8, but on any
+            //     subsequent Bluetooth OFF -> ON toggle (SetPowerState PoweredOff ->
+            //     PoweredOn) the range check only accepts 5000..6000 (chipset - 0x1388
+            //     < 0x3e9), logs "Unknown chipset 4000", and returns 0. With
+            //     enableExtendedAdvertising=1 still enabled, LeBroadcaster falls back to
+            //     single-instance legacy advertising (0x2006), MT7922 rejects every
+            //     command with HCI 0x0C (STATUS 712 Command Disallowed), and bluetoothd
+            //     self-restarts with reason=654 ("Exceed max allowed consecutive command
+            //     disallowed events"). Widen the check to 4000..6000 (chipset - 0xfa0
+            //     < 0x7d1) so both SRS_7922 and SRS_7923 return 8 handles.
+            static constexpr uint8_t kSrsMaxAdvFind[] = {
+                0x41, 0x8d, 0x8e, 0x78, 0xec, 0xff, 0xff,
+                0xb0, 0x08,
+                0x81, 0xf9, 0xe9, 0x03, 0x00, 0x00,
+                0x0f, 0x82
+            };
+            static constexpr uint8_t kSrsMaxAdvRepl[] = {
+                0x00, 0x00, 0x00, 0x60, 0xf0, 0xff, 0xff,
+                0x00, 0x00,
+                0x00, 0x00, 0xd1, 0x07, 0x00, 0x00,
+                0x00, 0x00
+            };
+            static constexpr uint8_t kSrsMaxAdvReplMask[] = {
+                0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+                0x00, 0x00,
+                0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+                0x00, 0x00
+            };
+            if (KernelPatcher::findAndReplaceWithMask(page, PAGE_SIZE,
+                    kSrsMaxAdvFind, sizeof(kSrsMaxAdvFind), nullptr, 0,
+                    kSrsMaxAdvRepl, sizeof(kSrsMaxAdvRepl),
+                    kSrsMaxAdvReplMask, sizeof(kSrsMaxAdvReplMask))) {
+                SYSLOG(DRV_NAME, "[CS] Patched bluetoothd Srs7922MaxAdvHandles");
+            }
         }
 
         // 4. Pre-Tahoe / fallback third-party USB controller bypass (adapted from BlueToolFixup).
